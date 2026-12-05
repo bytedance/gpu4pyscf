@@ -26,7 +26,22 @@
 #define REMOTE_THRESHOLD 50
 #define GOUT_WIDTH      54
 
+// Keep each unrolled integral type in a separate kernel so its register
+// allocation is independent of the general evaluator.
+__device__ inline
+int int3c2e_kernel_type(int li, int lj, int lk)
+{
+    int type = lk*25 + li*5 + lj;
+    switch (type) {
+    case 0: case 5: case 6: case 25: case 30:
+        return type;
+    default:
+        return -1;
+    }
+}
+
 // lattice sum over j and k for (ij|k)
+template <int TYPE>
 __global__ static
 void pbc_int3c2e_latsum23_kernel(double *out, double omega, PBCIntEnvVars envs, uint32_t *img_pool,
                                  ShellTripletTaskInfo *task_pool, int shm_size,
@@ -115,6 +130,10 @@ while (1) {
     }
     __syncthreads();
 
+    if (int3c2e_kernel_type(li, lj, lk) != TYPE) {
+        continue;
+    }
+
     int nfi = c_nf[li];
     int nfj = c_nf[lj];
     int nfk = c_nf[lk];
@@ -157,11 +176,13 @@ while (1) {
         _select_sub_ijk(sub_task_idx, num_sub_tasks, img_not_processed, img_tile_size,
                         rem_task_idx, num_ijk_tasks, ijk_tasks_info, (int *)shared_memory);
         if (num_sub_tasks > 0) {
-        if (!int3c2e_unrolled(out, omega, envs, img_pool, sub_task_idx, num_sub_tasks,
-                              img_tile_size, ijk_tasks_info,
-                              shm_size, iprim, jprim, kprim, li, lj, lk,
-                              bas_ij_idx, ao_pair_loc, ao_pair_offset, aux_offset,
-                              nauxbas, naux, thread_id, worker_id, shared_memory)) {
+        if constexpr (TYPE >= 0) {
+            int3c2e_unrolled(out, omega, envs, img_pool, sub_task_idx, num_sub_tasks,
+                            img_tile_size, ijk_tasks_info,
+                            shm_size, iprim, jprim, kprim, TYPE/5%5, TYPE%5, TYPE/25,
+                            bas_ij_idx, ao_pair_loc, ao_pair_offset, aux_offset,
+                            nauxbas, naux, thread_id, worker_id, shared_memory);
+        } else {
             int gout_id = thread_id / nst_per_block;
             int st_id = thread_id - gout_id * nst_per_block;
             double *rjri = shared_memory + st_id;
@@ -478,20 +499,32 @@ int PBCsr_int3c2e_latsum23(double *out, double omega, PBCIntEnvVars *envs, uint3
     if (nbatches_shl_pair == 0 || nbatches_ksh == 0) {
         return 0;
     }
-    cudaFuncSetAttribute(pbc_int3c2e_latsum23_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, 0);
     int workers = prop.multiProcessorCount;
-    cudaMemsetAsync(head, 0, sizeof(int), stream);
     auto blocks = make_grid(workers);
     auto threads = make_block(THREADS);
-    LAUNCH_KERNEL( pbc_int3c2e_latsum23_kernel, blocks, threads, shm_size, stream,
-            out, omega, *envs, pool, task_pool, shm_size,
-            bas_ij_idx, shl_pair_offsets, ksh_offsets, img_idx, sp_img_offsets,
-            gout_stride_lookup, ao_pair_loc,
-            ao_pair_offset, aux_offset, nauxbas, naux,
-            diffuse_exps, diffuse_coefs, log_cutoff,
-            head, nbatches_shl_pair, nbatches_ksh);
+    // Each launch claims the same batches, skipping those of other types.
+    // Stream ordering lets the kernels reuse the worker pools and task counter.
+#define LAUNCH_INT3C2E(TYPE) { \
+    cudaFuncSetAttribute(pbc_int3c2e_latsum23_kernel<TYPE>, \
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size); \
+    cudaMemsetAsync(head, 0, sizeof(int), stream); \
+    LAUNCH_KERNEL( pbc_int3c2e_latsum23_kernel<TYPE>, blocks, threads, shm_size, stream, \
+            out, omega, *envs, pool, task_pool, shm_size, \
+            bas_ij_idx, shl_pair_offsets, ksh_offsets, img_idx, sp_img_offsets, \
+            gout_stride_lookup, ao_pair_loc, \
+            ao_pair_offset, aux_offset, nauxbas, naux, \
+            diffuse_exps, diffuse_coefs, log_cutoff, \
+            head, nbatches_shl_pair, nbatches_ksh); \
+}
+    LAUNCH_INT3C2E(0);
+    LAUNCH_INT3C2E(5);
+    LAUNCH_INT3C2E(6);
+    LAUNCH_INT3C2E(25);
+    LAUNCH_INT3C2E(30);
+    LAUNCH_INT3C2E(-1);
+#undef LAUNCH_INT3C2E
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in fill_int3c2e: %s\n", cudaGetErrorString(err));
