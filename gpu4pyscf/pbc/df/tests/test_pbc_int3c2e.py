@@ -400,7 +400,7 @@ C    D
     ref = cp.einsum('kpqr,r->kpq', j3c, cp.asarray(auxvec))  # auxvec is host data
     assert abs(vj - ref).max() < 1e-10
 
-def test_int3c2e_batch_evaluation():
+def test_int3c2e_batch_evaluation(supermol=False):
     cell = pyscf.M(
         atom='''C1   1.3    .2       .3
                 C2   .19   .1      1.1
@@ -436,8 +436,11 @@ C    D
     auxcell.build()
     omega = -0.2
     opt = int3c2e.SRInt3c2eOpt(cell, auxcell, omega).build()
-    eval_j3c, batches = opt.int3c2e_evaluator()[:2]
+    eval_j3c, batches = opt.int3c2e_evaluator(supermol=supermol)[:2]
     dat = eval_j3c()
+    if supermol:
+        image_ref = opt.int3c2e_evaluator()[0]()
+        assert abs(dat - image_ref).max() < 1e-9
 
     nao = cell.nao
     naux = auxcell.nao
@@ -462,7 +465,7 @@ C    D
 
     ref = dat
     batch_size = int(ref.shape[0] *.23)
-    eval_j3c, batches = opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)[:2]
+    eval_j3c, batches = opt.int3c2e_evaluator(ao_pair_batch_size=batch_size, supermol=supermol)[:2]
     counts = int3c2e._count_ao_pairs(
         opt.cell, batches, True, np.prod(opt.bvkmesh))
     ao_pair_offsets = np.append(0, np.cumsum(counts))
@@ -474,18 +477,21 @@ C    D
 
     batch_size = max(1, int(ref.shape[2] * 0.22))
     eval_j3c, _, aux_offsets = opt.int3c2e_evaluator(
-        aux_batch_size=batch_size)
+        aux_batch_size=batch_size, supermol=supermol)
     dat = cp.empty_like(ref)
     for i, (p0, p1) in enumerate(zip(aux_offsets[:-1], aux_offsets[1:])):
         dat[:,:,p0:p1] = eval_j3c(aux_batch_id=i)
     assert abs(dat - ref).max() < 2e-10
 
     opt = int3c2e.SRInt3c2eOpt(cell, auxcell, omega, bvkmesh=[3,1,2]).build()
-    eval_j3c = opt.int3c2e_evaluator()[0]
+    eval_j3c = opt.int3c2e_evaluator(supermol=supermol)[0]
     ref = eval_j3c()
+    if supermol:
+        image_ref = opt.int3c2e_evaluator()[0]()
+        assert abs(ref - image_ref).max() < 1e-9
     batch_size = int(ref.shape[0] *.23)
 
-    eval_j3c, batches = opt.int3c2e_evaluator(ao_pair_batch_size=batch_size)[:2]
+    eval_j3c, batches = opt.int3c2e_evaluator(ao_pair_batch_size=batch_size, supermol=supermol)[:2]
     counts = int3c2e._count_ao_pairs(
         opt.cell, batches, True, np.prod(opt.bvkmesh))
     ao_pair_offsets = np.append(0, np.cumsum(counts))
@@ -497,11 +503,14 @@ C    D
 
     batch_size = max(1, int(ref.shape[2] * 0.22))
     eval_j3c, _, aux_offsets = opt.int3c2e_evaluator(
-        aux_batch_size=batch_size)
+        aux_batch_size=batch_size, supermol=supermol)
     dat = cp.empty_like(ref)
     for i, (p0, p1) in enumerate(zip(aux_offsets[:-1], aux_offsets[1:])):
         dat[:,:,p0:p1] = eval_j3c(aux_batch_id=i)
     assert abs(dat - ref).max() < 1e-10
+
+def test_int3c2e_supermol_batch_evaluation():
+    test_int3c2e_batch_evaluation(supermol=True)
 
 def test_int2c2e_strain_deriv_vs_finite_difference():
     from gpu4pyscf.pbc.df import int2c2e

@@ -12,14 +12,16 @@
     int shm_size, int iprim, int jprim, int kprim, uint32_t *bas_ij_idx, \
     int *ao_pair_loc, int ao_pair_offset, int aux_offset, \
     int nauxbas, int naux, \
-    int thread_id, int worker_id, double *shared_memory
+    int thread_id, int worker_id, double *shared_memory, \
+    const int *shells = nullptr, const size_t *offsets = nullptr
 
 #define CALL_UNROLLED_KERNEL(KERNEL) \
-    KERNEL(out, envs, img_pool, rem_task_idx, num_ijk_tasks, img_tile_size, \
+    KERNEL<SUPMOL>(out, envs, img_pool, rem_task_idx, num_ijk_tasks, img_tile_size, \
     ijk_tasks_info, omega, shm_size, iprim, jprim, kprim, bas_ij_idx, ao_pair_loc, \
-    ao_pair_offset, aux_offset, nauxbas, naux, thread_id, worker_id, shared_memory)
+    ao_pair_offset, aux_offset, nauxbas, naux, thread_id, worker_id, shared_memory, shells, offsets)
 
 
+template <bool SUPMOL = false>
 __device__ __forceinline__
 void int3c2e_000(KERNEL_ARGS)
 {
@@ -32,15 +34,23 @@ void int3c2e_000(KERNEL_ARGS)
     int nimgs = envs.nimgs;
     double *rw = shared_memory;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
-        int ijk_id = rem_task_idx[task_id];
-        ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
-        int img_start = ijk_task->img_count;
-        int ksh = ijk_task->ksh;
-        int pair_ij = ijk_task->pair_ij;
-        uint32_t bas_ij = bas_ij_idx[pair_ij];
+        int ijk_id = 0, img_start = 0, pair_ij = 0;
         int bvk_nbas = envs.nbas * ncells;
-        int ish = bas_ij / bvk_nbas;
-        int jsh = bas_ij - bvk_nbas * ish;
+        int ish, jsh, ksh;
+        if constexpr (SUPMOL) {
+            ish = shells[task_id*3];
+            jsh = shells[task_id*3+1];
+            ksh = shells[task_id*3+2];
+        } else {
+            ijk_id = rem_task_idx[task_id];
+            ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
+            img_start = ijk_task->img_count;
+            ksh = ijk_task->ksh;
+            pair_ij = ijk_task->pair_ij;
+            uint32_t bas_ij = bas_ij_idx[pair_ij];
+            ish = bas_ij / bvk_nbas;
+            jsh = bas_ij - bvk_nbas * ish;
+        }
         int expi = bas[ish*BAS_SLOTS+PTR_EXP];
         int expj = bas[jsh*BAS_SLOTS+PTR_EXP];
         int expk = bas[ksh*BAS_SLOTS+PTR_EXP];
@@ -67,16 +77,16 @@ void int3c2e_000(KERNEL_ARGS)
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
-            for (int img = 0; img < img_tile_size; img++) {
-                int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
-                int jL = img_jk / nimgs;
+            for (int img = 0; img < (SUPMOL ? 1 : img_tile_size); img++) {
+                int img_jk = SUPMOL ? 0 : img_pool[ijk_id+POOL_SIZE*(img_start+img)];
+                int jL = SUPMOL ? 0 : img_jk / nimgs;
                 int kL = img_jk - nimgs * jL;
                 double xi = env[ri+0];
                 double yi = env[ri+1];
                 double zi = env[ri+2];
-                double xjxi = env[rj+0] - xi + img_coords[jL*3+0];
-                double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
-                double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
+                double xjxi = env[rj+0] - xi + (SUPMOL ? 0. : img_coords[jL*3+0]);
+                double yjyi = env[rj+1] - yi + (SUPMOL ? 0. : img_coords[jL*3+1]);
+                double zjzi = env[rj+2] - zi + (SUPMOL ? 0. : img_coords[jL*3+2]);
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
                 double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
@@ -84,9 +94,9 @@ void int3c2e_000(KERNEL_ARGS)
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
-                double xpq = xij - env[rk+0] - img_coords[kL*3+0];
-                double ypq = yij - env[rk+1] - img_coords[kL*3+1];
-                double zpq = zij - env[rk+2] - img_coords[kL*3+2];
+                double xpq = xij - env[rk+0] - (SUPMOL ? 0. : img_coords[kL*3+0]);
+                double ypq = yij - env[rk+1] - (SUPMOL ? 0. : img_coords[kL*3+1]);
+                double zpq = zij - env[rk+2] - (SUPMOL ? 0. : img_coords[kL*3+2]);
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
                 double theta_rr = theta * rr;
@@ -107,19 +117,29 @@ void int3c2e_000(KERNEL_ARGS)
         }
 
         int bvk_naux = naux * ncells;
-        int k_cell_id = (ksh - bvk_nbas) / nauxbas;
-        int ksh_cell0 = ksh - k_cell_id * nauxbas;
-        size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
-        int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
-        double *j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        double *j3c;
+        if constexpr (SUPMOL) {
+            j3c = out + offsets[task_id];
+        } else {
+            int k_cell_id = (ksh - bvk_nbas) / nauxbas;
+            int ksh_cell0 = ksh - k_cell_id * nauxbas;
+            size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
+            int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
+            j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        }
         for (int k = 0; k < 1; ++k) {
             for (int ij = 0; ij < 1; ++ij) {
-                j3c[ij*bvk_naux + k] += gout[k * 1 + ij];
+                if constexpr (SUPMOL) {
+                    atomicAdd(j3c + ij*bvk_naux + k, gout[k * 1 + ij]);
+                } else {
+                    j3c[ij*bvk_naux + k] += gout[k * 1 + ij];
+                }
             }
         }
     }
 }
 
+template <bool SUPMOL = false>
 __device__ __forceinline__
 void int3c2e_100(KERNEL_ARGS)
 {
@@ -132,15 +152,23 @@ void int3c2e_100(KERNEL_ARGS)
     int nimgs = envs.nimgs;
     double *rw = shared_memory;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
-        int ijk_id = rem_task_idx[task_id];
-        ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
-        int img_start = ijk_task->img_count;
-        int ksh = ijk_task->ksh;
-        int pair_ij = ijk_task->pair_ij;
-        uint32_t bas_ij = bas_ij_idx[pair_ij];
+        int ijk_id = 0, img_start = 0, pair_ij = 0;
         int bvk_nbas = envs.nbas * ncells;
-        int ish = bas_ij / bvk_nbas;
-        int jsh = bas_ij - bvk_nbas * ish;
+        int ish, jsh, ksh;
+        if constexpr (SUPMOL) {
+            ish = shells[task_id*3];
+            jsh = shells[task_id*3+1];
+            ksh = shells[task_id*3+2];
+        } else {
+            ijk_id = rem_task_idx[task_id];
+            ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
+            img_start = ijk_task->img_count;
+            ksh = ijk_task->ksh;
+            pair_ij = ijk_task->pair_ij;
+            uint32_t bas_ij = bas_ij_idx[pair_ij];
+            ish = bas_ij / bvk_nbas;
+            jsh = bas_ij - bvk_nbas * ish;
+        }
         int expi = bas[ish*BAS_SLOTS+PTR_EXP];
         int expj = bas[jsh*BAS_SLOTS+PTR_EXP];
         int expk = bas[ksh*BAS_SLOTS+PTR_EXP];
@@ -167,16 +195,16 @@ void int3c2e_100(KERNEL_ARGS)
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
-            for (int img = 0; img < img_tile_size; img++) {
-                int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
-                int jL = img_jk / nimgs;
+            for (int img = 0; img < (SUPMOL ? 1 : img_tile_size); img++) {
+                int img_jk = SUPMOL ? 0 : img_pool[ijk_id+POOL_SIZE*(img_start+img)];
+                int jL = SUPMOL ? 0 : img_jk / nimgs;
                 int kL = img_jk - nimgs * jL;
                 double xi = env[ri+0];
                 double yi = env[ri+1];
                 double zi = env[ri+2];
-                double xjxi = env[rj+0] - xi + img_coords[jL*3+0];
-                double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
-                double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
+                double xjxi = env[rj+0] - xi + (SUPMOL ? 0. : img_coords[jL*3+0]);
+                double yjyi = env[rj+1] - yi + (SUPMOL ? 0. : img_coords[jL*3+1]);
+                double zjzi = env[rj+2] - zi + (SUPMOL ? 0. : img_coords[jL*3+2]);
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
                 double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
@@ -184,9 +212,9 @@ void int3c2e_100(KERNEL_ARGS)
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
-                double xpq = xij - env[rk+0] - img_coords[kL*3+0];
-                double ypq = yij - env[rk+1] - img_coords[kL*3+1];
-                double zpq = zij - env[rk+2] - img_coords[kL*3+2];
+                double xpq = xij - env[rk+0] - (SUPMOL ? 0. : img_coords[kL*3+0]);
+                double ypq = yij - env[rk+1] - (SUPMOL ? 0. : img_coords[kL*3+1]);
+                double zpq = zij - env[rk+2] - (SUPMOL ? 0. : img_coords[kL*3+2]);
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
                 double theta_rr = theta * rr;
@@ -218,19 +246,29 @@ void int3c2e_100(KERNEL_ARGS)
         }
 
         int bvk_naux = naux * ncells;
-        int k_cell_id = (ksh - bvk_nbas) / nauxbas;
-        int ksh_cell0 = ksh - k_cell_id * nauxbas;
-        size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
-        int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
-        double *j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        double *j3c;
+        if constexpr (SUPMOL) {
+            j3c = out + offsets[task_id];
+        } else {
+            int k_cell_id = (ksh - bvk_nbas) / nauxbas;
+            int ksh_cell0 = ksh - k_cell_id * nauxbas;
+            size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
+            int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
+            j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        }
         for (int k = 0; k < 1; ++k) {
             for (int ij = 0; ij < 3; ++ij) {
-                j3c[ij*bvk_naux + k] += gout[k * 3 + ij];
+                if constexpr (SUPMOL) {
+                    atomicAdd(j3c + ij*bvk_naux + k, gout[k * 3 + ij]);
+                } else {
+                    j3c[ij*bvk_naux + k] += gout[k * 3 + ij];
+                }
             }
         }
     }
 }
 
+template <bool SUPMOL = false>
 __device__ __forceinline__
 void int3c2e_110(KERNEL_ARGS)
 {
@@ -243,15 +281,23 @@ void int3c2e_110(KERNEL_ARGS)
     int nimgs = envs.nimgs;
     double *rw = shared_memory;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
-        int ijk_id = rem_task_idx[task_id];
-        ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
-        int img_start = ijk_task->img_count;
-        int ksh = ijk_task->ksh;
-        int pair_ij = ijk_task->pair_ij;
-        uint32_t bas_ij = bas_ij_idx[pair_ij];
+        int ijk_id = 0, img_start = 0, pair_ij = 0;
         int bvk_nbas = envs.nbas * ncells;
-        int ish = bas_ij / bvk_nbas;
-        int jsh = bas_ij - bvk_nbas * ish;
+        int ish, jsh, ksh;
+        if constexpr (SUPMOL) {
+            ish = shells[task_id*3];
+            jsh = shells[task_id*3+1];
+            ksh = shells[task_id*3+2];
+        } else {
+            ijk_id = rem_task_idx[task_id];
+            ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
+            img_start = ijk_task->img_count;
+            ksh = ijk_task->ksh;
+            pair_ij = ijk_task->pair_ij;
+            uint32_t bas_ij = bas_ij_idx[pair_ij];
+            ish = bas_ij / bvk_nbas;
+            jsh = bas_ij - bvk_nbas * ish;
+        }
         int expi = bas[ish*BAS_SLOTS+PTR_EXP];
         int expj = bas[jsh*BAS_SLOTS+PTR_EXP];
         int expk = bas[ksh*BAS_SLOTS+PTR_EXP];
@@ -278,16 +324,16 @@ void int3c2e_110(KERNEL_ARGS)
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
-            for (int img = 0; img < img_tile_size; img++) {
-                int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
-                int jL = img_jk / nimgs;
+            for (int img = 0; img < (SUPMOL ? 1 : img_tile_size); img++) {
+                int img_jk = SUPMOL ? 0 : img_pool[ijk_id+POOL_SIZE*(img_start+img)];
+                int jL = SUPMOL ? 0 : img_jk / nimgs;
                 int kL = img_jk - nimgs * jL;
                 double xi = env[ri+0];
                 double yi = env[ri+1];
                 double zi = env[ri+2];
-                double xjxi = env[rj+0] - xi + img_coords[jL*3+0];
-                double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
-                double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
+                double xjxi = env[rj+0] - xi + (SUPMOL ? 0. : img_coords[jL*3+0]);
+                double yjyi = env[rj+1] - yi + (SUPMOL ? 0. : img_coords[jL*3+1]);
+                double zjzi = env[rj+2] - zi + (SUPMOL ? 0. : img_coords[jL*3+2]);
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
                 double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
@@ -295,9 +341,9 @@ void int3c2e_110(KERNEL_ARGS)
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
-                double xpq = xij - env[rk+0] - img_coords[kL*3+0];
-                double ypq = yij - env[rk+1] - img_coords[kL*3+1];
-                double zpq = zij - env[rk+2] - img_coords[kL*3+2];
+                double xpq = xij - env[rk+0] - (SUPMOL ? 0. : img_coords[kL*3+0]);
+                double ypq = yij - env[rk+1] - (SUPMOL ? 0. : img_coords[kL*3+1]);
+                double zpq = zij - env[rk+2] - (SUPMOL ? 0. : img_coords[kL*3+2]);
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
                 double theta_rr = theta * rr;
@@ -345,19 +391,29 @@ void int3c2e_110(KERNEL_ARGS)
         }
 
         int bvk_naux = naux * ncells;
-        int k_cell_id = (ksh - bvk_nbas) / nauxbas;
-        int ksh_cell0 = ksh - k_cell_id * nauxbas;
-        size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
-        int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
-        double *j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        double *j3c;
+        if constexpr (SUPMOL) {
+            j3c = out + offsets[task_id];
+        } else {
+            int k_cell_id = (ksh - bvk_nbas) / nauxbas;
+            int ksh_cell0 = ksh - k_cell_id * nauxbas;
+            size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
+            int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
+            j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        }
         for (int k = 0; k < 1; ++k) {
             for (int ij = 0; ij < 9; ++ij) {
-                j3c[ij*bvk_naux + k] += gout[k * 9 + ij];
+                if constexpr (SUPMOL) {
+                    atomicAdd(j3c + ij*bvk_naux + k, gout[k * 9 + ij]);
+                } else {
+                    j3c[ij*bvk_naux + k] += gout[k * 9 + ij];
+                }
             }
         }
     }
 }
 
+template <bool SUPMOL = false>
 __device__ __forceinline__
 void int3c2e_001(KERNEL_ARGS)
 {
@@ -370,15 +426,23 @@ void int3c2e_001(KERNEL_ARGS)
     int nimgs = envs.nimgs;
     double *rw = shared_memory;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
-        int ijk_id = rem_task_idx[task_id];
-        ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
-        int img_start = ijk_task->img_count;
-        int ksh = ijk_task->ksh;
-        int pair_ij = ijk_task->pair_ij;
-        uint32_t bas_ij = bas_ij_idx[pair_ij];
+        int ijk_id = 0, img_start = 0, pair_ij = 0;
         int bvk_nbas = envs.nbas * ncells;
-        int ish = bas_ij / bvk_nbas;
-        int jsh = bas_ij - bvk_nbas * ish;
+        int ish, jsh, ksh;
+        if constexpr (SUPMOL) {
+            ish = shells[task_id*3];
+            jsh = shells[task_id*3+1];
+            ksh = shells[task_id*3+2];
+        } else {
+            ijk_id = rem_task_idx[task_id];
+            ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
+            img_start = ijk_task->img_count;
+            ksh = ijk_task->ksh;
+            pair_ij = ijk_task->pair_ij;
+            uint32_t bas_ij = bas_ij_idx[pair_ij];
+            ish = bas_ij / bvk_nbas;
+            jsh = bas_ij - bvk_nbas * ish;
+        }
         int expi = bas[ish*BAS_SLOTS+PTR_EXP];
         int expj = bas[jsh*BAS_SLOTS+PTR_EXP];
         int expk = bas[ksh*BAS_SLOTS+PTR_EXP];
@@ -405,16 +469,16 @@ void int3c2e_001(KERNEL_ARGS)
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
-            for (int img = 0; img < img_tile_size; img++) {
-                int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
-                int jL = img_jk / nimgs;
+            for (int img = 0; img < (SUPMOL ? 1 : img_tile_size); img++) {
+                int img_jk = SUPMOL ? 0 : img_pool[ijk_id+POOL_SIZE*(img_start+img)];
+                int jL = SUPMOL ? 0 : img_jk / nimgs;
                 int kL = img_jk - nimgs * jL;
                 double xi = env[ri+0];
                 double yi = env[ri+1];
                 double zi = env[ri+2];
-                double xjxi = env[rj+0] - xi + img_coords[jL*3+0];
-                double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
-                double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
+                double xjxi = env[rj+0] - xi + (SUPMOL ? 0. : img_coords[jL*3+0]);
+                double yjyi = env[rj+1] - yi + (SUPMOL ? 0. : img_coords[jL*3+1]);
+                double zjzi = env[rj+2] - zi + (SUPMOL ? 0. : img_coords[jL*3+2]);
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
                 double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
@@ -422,9 +486,9 @@ void int3c2e_001(KERNEL_ARGS)
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
-                double xpq = xij - env[rk+0] - img_coords[kL*3+0];
-                double ypq = yij - env[rk+1] - img_coords[kL*3+1];
-                double zpq = zij - env[rk+2] - img_coords[kL*3+2];
+                double xpq = xij - env[rk+0] - (SUPMOL ? 0. : img_coords[kL*3+0]);
+                double ypq = yij - env[rk+1] - (SUPMOL ? 0. : img_coords[kL*3+1]);
+                double zpq = zij - env[rk+2] - (SUPMOL ? 0. : img_coords[kL*3+2]);
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
                 double theta_rr = theta * rr;
@@ -456,19 +520,29 @@ void int3c2e_001(KERNEL_ARGS)
         }
 
         int bvk_naux = naux * ncells;
-        int k_cell_id = (ksh - bvk_nbas) / nauxbas;
-        int ksh_cell0 = ksh - k_cell_id * nauxbas;
-        size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
-        int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
-        double *j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        double *j3c;
+        if constexpr (SUPMOL) {
+            j3c = out + offsets[task_id];
+        } else {
+            int k_cell_id = (ksh - bvk_nbas) / nauxbas;
+            int ksh_cell0 = ksh - k_cell_id * nauxbas;
+            size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
+            int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
+            j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        }
         for (int k = 0; k < 3; ++k) {
             for (int ij = 0; ij < 1; ++ij) {
-                j3c[ij*bvk_naux + k] += gout[k * 1 + ij];
+                if constexpr (SUPMOL) {
+                    atomicAdd(j3c + ij*bvk_naux + k, gout[k * 1 + ij]);
+                } else {
+                    j3c[ij*bvk_naux + k] += gout[k * 1 + ij];
+                }
             }
         }
     }
 }
 
+template <bool SUPMOL = false>
 __device__ __forceinline__
 void int3c2e_101(KERNEL_ARGS)
 {
@@ -481,15 +555,23 @@ void int3c2e_101(KERNEL_ARGS)
     int nimgs = envs.nimgs;
     double *rw = shared_memory;
     for (int task_id = st_id; task_id < num_ijk_tasks; task_id += nst_per_block) {
-        int ijk_id = rem_task_idx[task_id];
-        ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
-        int img_start = ijk_task->img_count;
-        int ksh = ijk_task->ksh;
-        int pair_ij = ijk_task->pair_ij;
-        uint32_t bas_ij = bas_ij_idx[pair_ij];
+        int ijk_id = 0, img_start = 0, pair_ij = 0;
         int bvk_nbas = envs.nbas * ncells;
-        int ish = bas_ij / bvk_nbas;
-        int jsh = bas_ij - bvk_nbas * ish;
+        int ish, jsh, ksh;
+        if constexpr (SUPMOL) {
+            ish = shells[task_id*3];
+            jsh = shells[task_id*3+1];
+            ksh = shells[task_id*3+2];
+        } else {
+            ijk_id = rem_task_idx[task_id];
+            ShellTripletTaskInfo *ijk_task = ijk_tasks_info + ijk_id;
+            img_start = ijk_task->img_count;
+            ksh = ijk_task->ksh;
+            pair_ij = ijk_task->pair_ij;
+            uint32_t bas_ij = bas_ij_idx[pair_ij];
+            ish = bas_ij / bvk_nbas;
+            jsh = bas_ij - bvk_nbas * ish;
+        }
         int expi = bas[ish*BAS_SLOTS+PTR_EXP];
         int expj = bas[jsh*BAS_SLOTS+PTR_EXP];
         int expk = bas[ksh*BAS_SLOTS+PTR_EXP];
@@ -516,16 +598,16 @@ void int3c2e_101(KERNEL_ARGS)
             double cijk = env[ci+ip] * env[cj+jp] * env[ck+kp];
             double fac = PI_FAC * cijk / (aij*ak*sqrt(aij+ak));
             double aj_aij = aj / aij;
-            for (int img = 0; img < img_tile_size; img++) {
-                int img_jk = img_pool[ijk_id+POOL_SIZE*(img_start+img)];
-                int jL = img_jk / nimgs;
+            for (int img = 0; img < (SUPMOL ? 1 : img_tile_size); img++) {
+                int img_jk = SUPMOL ? 0 : img_pool[ijk_id+POOL_SIZE*(img_start+img)];
+                int jL = SUPMOL ? 0 : img_jk / nimgs;
                 int kL = img_jk - nimgs * jL;
                 double xi = env[ri+0];
                 double yi = env[ri+1];
                 double zi = env[ri+2];
-                double xjxi = env[rj+0] - xi + img_coords[jL*3+0];
-                double yjyi = env[rj+1] - yi + img_coords[jL*3+1];
-                double zjzi = env[rj+2] - zi + img_coords[jL*3+2];
+                double xjxi = env[rj+0] - xi + (SUPMOL ? 0. : img_coords[jL*3+0]);
+                double yjyi = env[rj+1] - yi + (SUPMOL ? 0. : img_coords[jL*3+1]);
+                double zjzi = env[rj+2] - zi + (SUPMOL ? 0. : img_coords[jL*3+2]);
                 double rr_ij = xjxi*xjxi + yjyi*yjyi + zjzi*zjzi;
                 double theta_ij = ai * aj_aij;
                 double Kab = theta_ij * rr_ij;
@@ -533,9 +615,9 @@ void int3c2e_101(KERNEL_ARGS)
                 double xij = xjxi * aj_aij + xi;
                 double yij = yjyi * aj_aij + yi;
                 double zij = zjzi * aj_aij + zi;
-                double xpq = xij - env[rk+0] - img_coords[kL*3+0];
-                double ypq = yij - env[rk+1] - img_coords[kL*3+1];
-                double zpq = zij - env[rk+2] - img_coords[kL*3+2];
+                double xpq = xij - env[rk+0] - (SUPMOL ? 0. : img_coords[kL*3+0]);
+                double ypq = yij - env[rk+1] - (SUPMOL ? 0. : img_coords[kL*3+1]);
+                double zpq = zij - env[rk+2] - (SUPMOL ? 0. : img_coords[kL*3+2]);
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double theta = aij * ak / (aij + ak);
                 double theta_rr = theta * rr;
@@ -584,19 +666,29 @@ void int3c2e_101(KERNEL_ARGS)
         }
 
         int bvk_naux = naux * ncells;
-        int k_cell_id = (ksh - bvk_nbas) / nauxbas;
-        int ksh_cell0 = ksh - k_cell_id * nauxbas;
-        size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
-        int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
-        double *j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        double *j3c;
+        if constexpr (SUPMOL) {
+            j3c = out + offsets[task_id];
+        } else {
+            int k_cell_id = (ksh - bvk_nbas) / nauxbas;
+            int ksh_cell0 = ksh - k_cell_id * nauxbas;
+            size_t pair_offset = ao_pair_loc[pair_ij] - ao_pair_offset;
+            int k0 = envs.ao_loc[ksh_cell0] - envs.ao_loc[bvk_nbas];
+            j3c = out + (pair_offset * ncells + k_cell_id) * naux + k0 - aux_offset;
+        }
         for (int k = 0; k < 3; ++k) {
             for (int ij = 0; ij < 3; ++ij) {
-                j3c[ij*bvk_naux + k] += gout[k * 3 + ij];
+                if constexpr (SUPMOL) {
+                    atomicAdd(j3c + ij*bvk_naux + k, gout[k * 3 + ij]);
+                } else {
+                    j3c[ij*bvk_naux + k] += gout[k * 3 + ij];
+                }
             }
         }
     }
 }
 
+template <bool SUPMOL = false>
 __device__ inline
 int int3c2e_unrolled(double *out, double omega, PBCIntEnvVars& envs, uint32_t *img_pool,
                      uint32_t *rem_task_idx, int num_ijk_tasks, int img_tile_size,
@@ -604,7 +696,8 @@ int int3c2e_unrolled(double *out, double omega, PBCIntEnvVars& envs, uint32_t *i
                      int shm_size, int iprim, int jprim, int kprim, int li, int lj, int lk,
                      uint32_t *bas_ij_idx, int *ao_pair_loc,
                      int ao_pair_offset, int aux_offset, int nauxbas, int naux,
-                     int thread_id, int worker_id, double *shared_memory)
+                     int thread_id, int worker_id, double *shared_memory,
+                     const int *shells = nullptr, const size_t *offsets = nullptr)
 {
     int kij_type = lk*25 + li*5 + lj;
     switch (kij_type) {

@@ -543,7 +543,8 @@ class SRInt3c2eOpt:
             batches.append((bas_ij_idx[p0:p1], shl_pair_offsets[b0:b1+1]-int(p0)))
         return batches
 
-    def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None):
+    def int3c2e_evaluator(self, ao_pair_batch_size=None, aux_batch_size=None,
+                         supermol=False):
         '''Return the SR evaluator, primitive shell-pair batches and aux offsets.
 
         evaluate_j3c(shl_pair_batch_id, aux_batch_id, out=None) returns a
@@ -551,6 +552,7 @@ class SRInt3c2eOpt:
         aux_offsets delimit each auxiliary batch in the sorted auxiliary basis.
         aux_batch_size limits Cartesian auxiliary AOs, keeping shells whole.
         Pair recontraction is set up separately with _pair_recontraction_info.
+        supermol selects the experimental translated-shell atomic evaluator.
         '''
         if self.bvkmesh_Ls is None:
             self.build()
@@ -593,6 +595,13 @@ class SRInt3c2eOpt:
         diffuse_exps = cp.asarray(self.diffuse_exps)
         diffuse_coefs = cp.asarray(self.diffuse_coefs)
         log_cutoff = math.log(self.cutoff)
+
+        if supermol:
+            from gpu4pyscf.pbc.df.int3c2e_supmol import supermol_evaluator
+            evaluate = supermol_evaluator(
+                self, bas_ij_batches, shl_pair_batch_offsets, ao_pair_counts,
+                aux_groups, gout_stride, shm_size_max)
+            return evaluate, bas_ij_batches, aux_offsets
 
         workers = gpu_specs['multiProcessorCount']
         pool = cp.empty(workers * POOL_SIZE*(MAX_IMGS_PER_TASK+2) + 1, dtype=np.uint32)
