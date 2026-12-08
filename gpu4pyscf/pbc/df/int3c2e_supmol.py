@@ -24,6 +24,9 @@ from gpu4pyscf.lib.cupy_helper import ndarray
 from gpu4pyscf.pbc.df.ft_ao import libpbc
 from gpu4pyscf.__config__ import props as gpu_specs
 
+# Must match QUEUE_DEPTH in lib/pbc/fill_int3c2e_supmol.cu.
+QUEUE_DEPTH = 4096
+
 
 def supermol_evaluator(opt, batches, batch_offsets, ao_pair_counts,
                        aux_groups, gout_stride, shm_size):
@@ -89,8 +92,10 @@ def supermol_evaluator(opt, batches, batch_offsets, ao_pair_counts,
 
     workers = gpu_specs['multiProcessorCount']
     head = cp.empty(1, dtype=np.int32)
-    shell_pool = cp.empty((workers, 256, 3), dtype=np.int32)
-    offset_pool = cp.empty((workers, 256), dtype=np.uint64)
+    # Persistent blocks accumulate survivors across shell pairs. Keep the
+    # queue off shared memory, which is reserved for recurrence intermediates.
+    shell_pool = cp.empty((workers, QUEUE_DEPTH, 3), dtype=np.int32)
+    offset_pool = cp.empty((workers, QUEUE_DEPTH), dtype=np.uint64)
     strides = gout_stride.get()
     exps, coefs = cp.asarray(opt.diffuse_exps), cp.asarray(opt.diffuse_coefs)
     kernel = libpbc.PBCsr_int3c2e_supmol
@@ -106,6 +111,11 @@ def supermol_evaluator(opt, batches, batch_offsets, ao_pair_counts,
         out.fill(0.)
         for (li, lj, ip, jp), pairs, pair_loc in pair_batches[shl_pair_batch_id]:
             for (lk, kp), aux_shells, offsets in aux_batches[aux_batch_id]:
+                # Include each worker's terminal claim in the signed counter
+                # bound. Pool capacity does not bound the candidate work count.
+                ntiles = len(pairs) * ((len(aux_shells) + 255) // 256)
+                if ntiles + workers >= np.iinfo(np.int32).max:
+                    raise OverflowError('supermol candidate tile counter exceeds int32')
                 scheme = np.array([li, lj, lk, ip, jp, kp, strides[lk, li, lj]], dtype=np.int32)
                 err = kernel(
                     ptr(out), ctypes.c_double(-opt.omega), ctypes.byref(sup_env),

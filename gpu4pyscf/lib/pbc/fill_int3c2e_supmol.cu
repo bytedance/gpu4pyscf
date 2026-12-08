@@ -25,9 +25,11 @@
 
 #define REMOTE_THRESHOLD 50
 #define GOUT_WIDTH      54
+#define QUEUE_DEPTH     4096
 
 
-// One translated orbital pair and a tile of translated auxiliary shells.
+// Each block fills a survivor queue from multiple translated-pair/aux tiles,
+// then consumes complete integral rounds before refilling (as in rys_k_kernel).
 // The original BvK shells remain at the start of envs.bas for the estimator.
 template <int TYPE>
 __global__ static
@@ -36,13 +38,14 @@ void int3c2e_supmol_kernel(double *out, double omega, PBCIntEnvVars envs,
         const int *aux_shells, const size_t *aux_offsets, int naux_shells,
         float *exps, float *coefs, float log_cutoff, int naux,
         int li, int lj, int lk, int iprim, int jprim, int kprim,
-        int gout_stride, int shm_size, int *head, int *shell_pool, size_t *offset_pool)
+        int gout_stride, int shm_size,
+        int *head, int *shell_pool, size_t *offset_pool)
 {
     setup_context();
     int thread_id = threadIdx_x;
     int worker_id = blockIdx_x;
-    int *shells = shell_pool + worker_id * THREADS * 3;
-    size_t *offsets = offset_pool + worker_id * THREADS;
+    int *shells = shell_pool + (size_t)worker_id * QUEUE_DEPTH * 3;
+    size_t *offsets = offset_pool + (size_t)worker_id * QUEUE_DEPTH;
     DECLARE_SHARED(int, batch);
     DECLARE_SHARED(int, num_sub_tasks);
     DYNAMIC_SHARED_PTR(double, shared_memory);
@@ -70,64 +73,79 @@ void int3c2e_supmol_kernel(double *out, double omega, PBCIntEnvVars envs,
     if (thread_id < nfk*3) {
         idx_k[thread_id] = lex_xyz_address(lk, thread_id)*(li+1)*(lj+1)*nst_per_block;
     }
-    int nktiles = (naux_shells+THREADS-1)/THREADS;
+    int nktiles = (naux_shells-1)/THREADS + 1;
+    int queued = 0;
+    bool exhausted = false;
     while (1) {
-        __syncthreads();
-        if (thread_id == 0) batch = atomicAdd(head, 1);
-        __syncthreads();
-        int pair = batch / nktiles;
-        if (pair >= npairs) return;
-        int kidx = (batch % nktiles)*THREADS + thread_id;
-        int ish = pairs[pair*3];
-        int jsh = pairs[pair*3+1];
-        int jref = pairs[pair*3+2];
-        int ksh = 0;
-        int keep = 0;
-        if (kidx < naux_shells) {
-            ksh = aux_shells[kidx*2];
-            int kref = aux_shells[kidx*2+1];
-            float ai = exps[ish], aj = exps[jref], ak = exps[kref];
-            float aij = ai+aj;
-            float aj_aij = aj/aij;
-            float omega2 = omega == 0 ? .01f : omega*omega;
-            float theta = aij*ak*omega2/(aij*ak+(aij+ak)*omega2);
-            float log_fac = logf(fabsf(coefs[ish]*coefs[jref]*coefs[kref]))
-                          + 1.717f*2 - 1.5f*logf(aij*ak)
-                          + .5f - logf(omega2)/4 + .25f*logf(.6366f*aij);
-            float cutoff = log_cutoff-log_fac;
-            float r_estimate = sqrtf(fabsf(cutoff)/theta);
-            int ri = bas[ish*BAS_SLOTS+PTR_BAS_COORD];
-            int rj = bas[jsh*BAS_SLOTS+PTR_BAS_COORD];
-            int rjr = bas[jref*BAS_SLOTS+PTR_BAS_COORD];
-            int rk = bas[ksh*BAS_SLOTS+PTR_BAS_COORD];
-            // Preserve the reference-cell distance in the existing threshold.
-            float dx = float(env[rjr])-float(env[ri]);
-            float dy = float(env[rjr+1])-float(env[ri+1]);
-            float dz = float(env[rjr+2])-float(env[ri+2]);
-            float dri = sqrtf(dx*dx+dy*dy+dz*dz)/2
-                      + omega2/(omega2+aij)*r_estimate;
-            float drk = omega2/(omega2+ak)*r_estimate;
-            float threshold = .5f*(li+lj)*max(0.f,logf(dri*dri+(li+lj)*.5f/aij))
-                            + .5f*lk*max(0.f,logf(drk*drk+lk/(2*ak))) - cutoff;
-            dx = env[rj]-env[ri];
-            dy = env[rj+1]-env[ri+1];
-            dz = env[rj+2]-env[ri+2];
-            float rr_ij = dx*dx+dy*dy+dz*dz;
-            float xpq = dx*aj_aij + env[ri]-env[rk];
-            float ypq = dy*aj_aij + env[ri+1]-env[rk+1];
-            float zpq = dz*aj_aij + env[ri+2]-env[rk+2];
-            keep = theta*(xpq*xpq+ypq*ypq+zpq*zpq) + ai*aj_aij*rr_ij < threshold;
+        // Reserve space for an entirely surviving screening tile. The queue
+        // spans different orbital pairs, but a launch has one (l,nprim) pattern.
+        while (queued <= QUEUE_DEPTH - THREADS) {
+            __syncthreads();
+            if (thread_id == 0) batch = atomicAdd(head, 1);
+            __syncthreads();
+            int pair = batch / nktiles;
+            if (pair >= npairs) {
+                exhausted = true;
+                break;
+            }
+            int kidx = (batch % nktiles)*THREADS + thread_id;
+            int ish = pairs[pair*3];
+            int jsh = pairs[pair*3+1];
+            int jref = pairs[pair*3+2];
+            int ksh = 0;
+            int keep = 0;
+            if (kidx < naux_shells) {
+                ksh = aux_shells[kidx*2];
+                int kref = aux_shells[kidx*2+1];
+                float ai = exps[ish], aj = exps[jref], ak = exps[kref];
+                float aij = ai+aj;
+                float aj_aij = aj/aij;
+                float omega2 = omega == 0 ? .01f : omega*omega;
+                float theta = aij*ak*omega2/(aij*ak+(aij+ak)*omega2);
+                float log_fac = logf(fabsf(coefs[ish]*coefs[jref]*coefs[kref]))
+                              + 1.717f*2 - 1.5f*logf(aij*ak)
+                              + .5f - logf(omega2)/4 + .25f*logf(.6366f*aij);
+                float cutoff = log_cutoff-log_fac;
+                float r_estimate = sqrtf(fabsf(cutoff)/theta);
+                int ri = bas[ish*BAS_SLOTS+PTR_BAS_COORD];
+                int rj = bas[jsh*BAS_SLOTS+PTR_BAS_COORD];
+                int rjr = bas[jref*BAS_SLOTS+PTR_BAS_COORD];
+                int rk = bas[ksh*BAS_SLOTS+PTR_BAS_COORD];
+                // Preserve the reference-cell distance in the existing threshold.
+                float dx = float(env[rjr])-float(env[ri]);
+                float dy = float(env[rjr+1])-float(env[ri+1]);
+                float dz = float(env[rjr+2])-float(env[ri+2]);
+                float dri = sqrtf(dx*dx+dy*dy+dz*dz)/2
+                          + omega2/(omega2+aij)*r_estimate;
+                float drk = omega2/(omega2+ak)*r_estimate;
+                float threshold = .5f*(li+lj)*max(0.f,logf(dri*dri+(li+lj)*.5f/aij))
+                                + .5f*lk*max(0.f,logf(drk*drk+lk/(2*ak))) - cutoff;
+                dx = env[rj]-env[ri];
+                dy = env[rj+1]-env[ri+1];
+                dz = env[rj+2]-env[ri+2];
+                float rr_ij = dx*dx+dy*dy+dz*dz;
+                float xpq = dx*aj_aij + env[ri]-env[rk];
+                float ypq = dy*aj_aij + env[ri+1]-env[rk+1];
+                float zpq = dz*aj_aij + env[ri+2]-env[rk+2];
+                keep = theta*(xpq*xpq+ypq*ypq+zpq*zpq) + ai*aj_aij*rr_ij < threshold;
+            }
+            int slot = queued + mask_to_index(keep, (int*)shared_memory, THREADS, thread_id);
+            if (keep) {
+                shells[slot*3] = ish;
+                shells[slot*3+1] = jsh;
+                shells[slot*3+2] = ksh;
+                offsets[slot] = pair_offsets[pair]*ncells*naux + aux_offsets[kidx];
+            }
+            queued += ((int*)shared_memory)[THREADS-1];
+            __syncthreads();
         }
-        int slot = mask_to_index(keep, (int*)shared_memory, THREADS, thread_id);
-        if (keep) {
-            shells[slot*3] = ish;
-            shells[slot*3+1] = jsh;
-            shells[slot*3+2] = ksh;
-            offsets[slot] = pair_offsets[pair]*ncells*naux + aux_offsets[kidx];
+        // All integral task widths divide THREADS. Carry an incomplete round
+        // into the next fill; only the final drain may pad a generic round.
+        if (thread_id == 0) {
+            num_sub_tasks = exhausted ? queued : queued / THREADS * THREADS;
         }
-        if (thread_id == 0) num_sub_tasks = ((int*)shared_memory)[THREADS-1];
         __syncthreads();
-        if (num_sub_tasks == 0) continue;
+        if (num_sub_tasks == 0) return;
         if constexpr (TYPE >= 0) {
             int3c2e_unrolled<true>(out, omega, envs, nullptr, nullptr, num_sub_tasks,
                     1, nullptr, shm_size, iprim, jprim, kprim,
@@ -258,6 +276,17 @@ void int3c2e_supmol_kernel(double *out, double omega, PBCIntEnvVars envs,
                 }
             }
         }
+        __syncthreads();
+        if (exhausted) return;
+        int remaining = queued - num_sub_tasks;
+        if (thread_id < remaining) {
+            int src = num_sub_tasks + thread_id;
+            shells[thread_id*3  ] = shells[src*3  ];
+            shells[thread_id*3+1] = shells[src*3+1];
+            shells[thread_id*3+2] = shells[src*3+2];
+            offsets[thread_id] = offsets[src];
+        }
+        queued = remaining;
     }
 }
 
