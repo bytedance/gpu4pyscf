@@ -1550,6 +1550,42 @@ def _density_to_real_space(rhoG, tauG, Gv_bases, xctype, out=None):
     out[0] = ifft_in_place(work).real
     return out.reshape(nvar, -1)
 
+def get_mesh_for_xc_eval(ni, xctype):
+    mesh = np.asarray(ni.mesh, dtype=np.int32)
+    xc_mesh = getattr(ni, 'xc_mesh', None)
+    if xc_mesh is not None:
+        return np.maximum(mesh, np.asarray(xc_mesh, dtype=np.int32))
+    factor = getattr(ni, 'xc_mesh_factor', None)
+    if factor is None:
+        if xctype == 'MGGA':
+            factor = 4
+        elif xctype == 'GGA':
+            factor = 2
+        else:
+            factor = 1
+    return np.ceil(mesh * factor).astype(np.int32)
+
+def _interpolate_fft_supermesh(value, old_mesh, new_mesh):
+    if np.array_equal(old_mesh, new_mesh):
+        return value
+    out = cp.zeros(tuple(new_mesh), dtype=np.complex128)
+    _inv_take_fft_submesh(out, value, old_mesh)
+    return out
+
+def _vxc_to_reciprocal_space_on_multiple_meshes(vxc, accumulated_output, Gv_bases_for_xc_eval, mesh, mesh_for_xc_eval, work=None):
+    if np.array_equal(mesh, mesh_for_xc_eval):
+        return _vxc_to_reciprocal_space(vxc, accumulated_output, Gv_bases_for_xc_eval, work=work)
+
+    output = cp.zeros(tuple(mesh_for_xc_eval), dtype=np.complex128)
+    vxc_g = _vxc_to_reciprocal_space(vxc, output, Gv_bases_for_xc_eval)
+    if isinstance(vxc_g, tuple):
+        vrhoG = _take_fft_submesh(vxc_g[0], mesh) + accumulated_output
+        vtauG = _take_fft_submesh(vxc_g[1], mesh)
+        return vrhoG, vtauG
+    else:
+        vrhoG = _take_fft_submesh(vxc_g, mesh) + accumulated_output
+        return vrhoG
+
 def _vxc_to_reciprocal_space(vxc, out, Gv_bases=None, work=None):
     '''
     Perform
@@ -1817,32 +1853,41 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
         xc_energy_sum = None
 
     else:
+        mesh_for_xc_eval = get_mesh_for_xc_eval(ni, xctype)
+        if_same_mesh_for_xc_eval = np.array_equal(mesh, mesh_for_xc_eval)
+        ngrids_for_xc_eval = int(np.prod(mesh_for_xc_eval))
+        weight_for_xc_eval = vol / ngrids_for_xc_eval
+        Gv_bases_for_xc_eval = Gv_bases if if_same_mesh_for_xc_eval else _get_Gv_bases(mesh_for_xc_eval, cell.reciprocal_vectors())
+
         # dm_sc is represented in primitive bases (by sorted_cell). Its size can be
         # much larger than the input dm_kpts. Release its memory if remaining memory
         # is insufficient.
-        if (nvar+4)*ngrids*10 > get_avail_mem():
+        if (nvar+4)*ngrids_for_xc_eval*10 > get_avail_mem():
             dm_sc = None
 
-        density = cp.empty((nvar, ngrids))
-        _density_to_real_space(rhoG, tauG, Gv_bases, xctype, out=density)
-        # *(1./weight) because rhoR is scaled by weight in _eval_density. If
+        density_on_xc_eval_grids = cp.empty((nvar, ngrids_for_xc_eval))
+        rhoG_on_xc_eval_grids = _interpolate_fft_supermesh(rhoG, mesh, mesh_for_xc_eval)
+        tauG_on_xc_eval_grids = _interpolate_fft_supermesh(tauG, mesh, mesh_for_xc_eval) if tauG is not None else None
+        _density_to_real_space(rhoG_on_xc_eval_grids, tauG_on_xc_eval_grids, Gv_bases_for_xc_eval, xctype, out=density_on_xc_eval_grids)
+        del rhoG_on_xc_eval_grids, tauG_on_xc_eval_grids
+        # *(1./weight_for_xc_eval) because rhoR is scaled by weight in _eval_density. If
         # computing rhoR with IFFT, the weight factor is not needed.
-        density *= 1/weight
+        density_on_xc_eval_grids *= 1/weight_for_xc_eval
 
         if dm_sc is None:
             tauG = None
-        rho_sf = ndarray(ngrids, dtype=np.float64, buffer=tauG)
-        rho_sf[:] = density[0].real
+        rho_sf = ndarray(ngrids_for_xc_eval, dtype=np.float64, buffer=tauG if if_same_mesh_for_xc_eval else None)
+        rho_sf[:] = density_on_xc_eval_grids[0].real
         t0 = log.timer_debug1("density", *t0)
 
         # eval_xc_eff supports float64 only
         xc_for_energy, xc_for_fock = ni.eval_xc_eff(
-            xc_code, density, deriv=1, xctype=xctype, spin=0, inplace=True)[:2]
+            xc_code, density_on_xc_eval_grids, deriv=1, xctype=xctype, spin=0, inplace=True)[:2]
 
-        xc_for_fock = xc_for_fock.reshape(nvar, *mesh)
+        xc_for_fock = xc_for_fock.reshape(nvar, *mesh_for_xc_eval)
 
-        xc_energy_sum = float(vec_dot(rho_sf, xc_for_energy).get()) * weight
-        xc_for_energy = density = rho_sf = None
+        xc_energy_sum = float(vec_dot(rho_sf, xc_for_energy).get()) * weight_for_xc_eval
+        xc_for_energy = density_on_xc_eval_grids = rho_sf = None
         log.debug("Multigrid exc %s  nelec %s", xc_energy_sum, n_electrons)
         t0 = log.timer_debug1("eval_xc_eff", *t0)
 
@@ -1856,10 +1901,11 @@ def nr_rks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
             coulomb_on_g_mesh.fill(0)
         rhoG = None
 
-        xc_for_fock *= weight
+        xc_for_fock *= weight_for_xc_eval
         # Now xc_for_fock represents xc on G space
-        xc_for_fock = _vxc_to_reciprocal_space(
-            xc_for_fock, coulomb_on_g_mesh, Gv_bases, work=tauG)
+        xc_for_fock = _vxc_to_reciprocal_space_on_multiple_meshes(
+            xc_for_fock, coulomb_on_g_mesh, Gv_bases_for_xc_eval, mesh, mesh_for_xc_eval,
+            work=tauG if if_same_mesh_for_xc_eval else None)
         coulomb_on_g_mesh = tauG = None
 
     if kpts_band is None:
@@ -1941,41 +1987,53 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
     n_electrons_b = rhoGb[0,0,0].real.get()
     n_electrons = np.array([n_electrons_a, n_electrons_b])
 
+    mesh_for_xc_eval = get_mesh_for_xc_eval(ni, xctype)
+    if_same_mesh_for_xc_eval = np.array_equal(mesh, mesh_for_xc_eval)
+    ngrids_for_xc_eval = int(np.prod(mesh_for_xc_eval))
+    weight_for_xc_eval = vol / ngrids_for_xc_eval
+    Gv_bases_for_xc_eval = Gv_bases if if_same_mesh_for_xc_eval else _get_Gv_bases(mesh_for_xc_eval, cell.reciprocal_vectors())
+
     # dm_sc is represented in primitive bases (by sorted_cell). Its size can be
     # much larger than the input dm_kpts. Release its memory if remaining memory
     # is insufficient.
-    if (2*nvar+4)*ngrids*10 > get_avail_mem():
+    if (2*nvar+4)*ngrids_for_xc_eval*10 > get_avail_mem():
         dm_sc = [None, None]
 
-    density = cp.empty((2, nvar, ngrids))
-    _density_to_real_space(rhoG , tauG , Gv_bases, xctype, out=density[0])
-    _density_to_real_space(rhoGb, tauGb, Gv_bases, xctype, out=density[1])
+    density_on_xc_eval_grids = cp.empty((2, nvar, ngrids_for_xc_eval))
+    rhoG_on_xc_eval_grids = _interpolate_fft_supermesh(rhoG, mesh, mesh_for_xc_eval)
+    tauG_on_xc_eval_grids = _interpolate_fft_supermesh(tauG, mesh, mesh_for_xc_eval) if tauG is not None else None
+    _density_to_real_space(rhoG_on_xc_eval_grids, tauG_on_xc_eval_grids, Gv_bases_for_xc_eval, xctype, out=density_on_xc_eval_grids[0])
+    del rhoG_on_xc_eval_grids, tauG_on_xc_eval_grids
+    rhoGb_on_xc_eval_grids = _interpolate_fft_supermesh(rhoGb, mesh, mesh_for_xc_eval)
+    tauGb_on_xc_eval_grids = _interpolate_fft_supermesh(tauGb, mesh, mesh_for_xc_eval) if tauGb is not None else None
+    _density_to_real_space(rhoGb_on_xc_eval_grids, tauGb_on_xc_eval_grids, Gv_bases_for_xc_eval, xctype, out=density_on_xc_eval_grids[1])
+    del rhoGb_on_xc_eval_grids, tauGb_on_xc_eval_grids
     rhoG += rhoGb # rhoG now stores the spin-free density
     # release tauG's memory, keep rhoG. rhoG will be used as the workspace for
     # _get_coulomb_in_place
     tauG = tauGb = None
 
-    # *(1./weight) because rhoR is scaled by weight in _eval_density. If
+    # *(1./weight_for_xc_eval) because rhoR is scaled by weight in _eval_density. If
     # computing rhoR with IFFT, the weight factor is not needed.
-    density *= 1./weight
+    density_on_xc_eval_grids *= 1./weight_for_xc_eval
 
-    rho_sf = ndarray(ngrids, dtype=np.float64, buffer=rhoGb)
-    rho_sf[:] = density[0,0].real
-    rho_sf[:] += density[1,0].real
+    rho_sf = ndarray(ngrids_for_xc_eval, dtype=np.float64, buffer=rhoGb if if_same_mesh_for_xc_eval else None)
+    rho_sf[:] = density_on_xc_eval_grids[0,0].real
+    rho_sf[:] += density_on_xc_eval_grids[1,0].real
     t0 = log.timer_debug1("density", *t0)
 
     # eval_xc_eff supports float64 only
     xc_for_energy, xc_for_fock = ni.eval_xc_eff(
-        xc_code, density, deriv=1, xctype=xctype, spin=1, inplace=True)[:2]
+        xc_code, density_on_xc_eval_grids, deriv=1, xctype=xctype, spin=1, inplace=True)[:2]
 
-    xc_for_fock = xc_for_fock.reshape(2, nvar, *mesh)
+    xc_for_fock = xc_for_fock.reshape(2, nvar, *mesh_for_xc_eval)
 
-    xc_energy_sum = float(vec_dot(rho_sf, xc_for_energy).get()) * weight
+    xc_energy_sum = float(vec_dot(rho_sf, xc_for_energy).get()) * weight_for_xc_eval
     xc_for_energy = density = rho_sf = None
     log.debug("Multigrid exc %s  nelec %s", xc_energy_sum, n_electrons)
     t0 = log.timer_debug1("eval_xc_eff", *t0)
 
-    xc_for_fock *= weight
+    xc_for_fock *= weight_for_xc_eval
     coulomb_a, coulomb_b = rhoG, rhoGb
     if with_j:
         ecoul, coulomb_a = _get_coulomb_in_place(cell, rhoG, Gv_bases)
@@ -1988,11 +2046,8 @@ def nr_uks(ni, cell, grids, xc_code, dm_kpts, relativity=0, hermi=1,
         coulomb_b.fill(0)
     rhoG = rhoGb = None
 
-    # maximum memory usage = (2,nvar,ngrids) float64s + 3(or 4 for MGGA)*ngrids complex128s
-    # The 3*ngrids complex128s consist of coulomb_a, coulomb_b and the
-    # workspace required by _vxc_to_reciprocal_space.
-    vxc_a = _vxc_to_reciprocal_space(xc_for_fock[0], coulomb_a, Gv_bases)
-    vxc_b = _vxc_to_reciprocal_space(xc_for_fock[1], coulomb_b, Gv_bases)
+    vxc_a = _vxc_to_reciprocal_space_on_multiple_meshes(xc_for_fock[0], coulomb_a, Gv_bases_for_xc_eval, mesh, mesh_for_xc_eval)
+    vxc_b = _vxc_to_reciprocal_space_on_multiple_meshes(xc_for_fock[1], coulomb_b, Gv_bases_for_xc_eval, mesh, mesh_for_xc_eval)
     xc_for_fock = coulomb_a = coulomb_b = None # release memory
 
     if kpts_band is None:
@@ -2442,9 +2497,13 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
         mesh = self.mesh
         ngrids = np.prod(mesh)
         vol = cell.vol
-        weight = vol / ngrids
+        mesh_for_xc_eval = get_mesh_for_xc_eval(self, xctype)
+        if_same_mesh_for_xc_eval = np.array_equal(mesh, mesh_for_xc_eval)
+        ngrids_for_xc_eval = int(np.prod(mesh_for_xc_eval))
+        weight_for_xc_eval = vol / ngrids_for_xc_eval
 
         Gv_bases = _get_Gv_bases(mesh, cell.reciprocal_vectors())
+        Gv_bases_for_xc_eval = Gv_bases if if_same_mesh_for_xc_eval else _get_Gv_bases(mesh_for_xc_eval, cell.reciprocal_vectors())
 
         grad_sigma = cp.zeros([cell.natm+3, 3])
         sigma = grad_sigma[-3:]
@@ -2454,43 +2513,52 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
                 dm_sc = dm_sc[0] + dm_sc[1]
                 n_dm = 1
             rhoG, tauG = _eval_density(self, dm_sc)
-            vxc = cp.zeros(ngrids)
+            vxc = cp.zeros(ngrids_for_xc_eval)
 
         elif n_dm == 1: # RHF
             assert spin is None or spin == 0
             rhoG, tauG = _eval_density(self, dm_sc, with_tau=xctype=='MGGA')
-            density = _density_to_real_space(rhoG, tauG, Gv_bases, xctype)
+            rhoG_on_xc_eval_grids = _interpolate_fft_supermesh(rhoG, mesh, mesh_for_xc_eval)
+            tauG_on_xc_eval_grids = _interpolate_fft_supermesh(tauG, mesh, mesh_for_xc_eval) if tauG is not None else None
+            density_on_xc_eval_grids = _density_to_real_space(rhoG_on_xc_eval_grids, tauG_on_xc_eval_grids, Gv_bases_for_xc_eval, xctype)
+            del rhoG_on_xc_eval_grids, tauG_on_xc_eval_grids
             spin = 0
 
-            density *= 1/weight
-            rho_sf = ndarray(ngrids, dtype=np.float64, buffer=tauG)
-            rho_sf[:] = density[0].real
+            density_on_xc_eval_grids *= 1/weight_for_xc_eval
+            rho_sf = ndarray(ngrids_for_xc_eval, dtype=np.float64, buffer=tauG if if_same_mesh_for_xc_eval else None)
+            rho_sf[:] = density_on_xc_eval_grids[0].real
 
         else: # UHF
             assert spin is None or spin == 1
             rhoG , tauG  = _eval_density(self, dm_sc[0], with_tau=xctype=='MGGA')
             rhoGb, tauGb = _eval_density(self, dm_sc[1], with_tau=xctype=='MGGA')
-            density = cp.empty((2, nvar, ngrids))
-            _density_to_real_space(rhoG , tauG , Gv_bases, xctype, out=density[0])
-            _density_to_real_space(rhoGb, tauGb, Gv_bases, xctype, out=density[1])
+            density_on_xc_eval_grids = cp.empty((2, nvar, ngrids_for_xc_eval))
+            rhoG_on_xc_eval_grids = _interpolate_fft_supermesh(rhoG, mesh, mesh_for_xc_eval)
+            tauG_on_xc_eval_grids = _interpolate_fft_supermesh(tauG, mesh, mesh_for_xc_eval) if tauG is not None else None
+            _density_to_real_space(rhoG_on_xc_eval_grids, tauG_on_xc_eval_grids, Gv_bases_for_xc_eval, xctype, out=density_on_xc_eval_grids[0])
+            del rhoG_on_xc_eval_grids, tauG_on_xc_eval_grids
+            rhoGb_on_xc_eval_grids = _interpolate_fft_supermesh(rhoGb, mesh, mesh_for_xc_eval)
+            tauGb_on_xc_eval_grids = _interpolate_fft_supermesh(tauGb, mesh, mesh_for_xc_eval) if tauGb is not None else None
+            _density_to_real_space(rhoGb_on_xc_eval_grids, tauGb_on_xc_eval_grids, Gv_bases_for_xc_eval, xctype, out=density_on_xc_eval_grids[1])
+            del rhoGb_on_xc_eval_grids, tauGb_on_xc_eval_grids
             rhoG += rhoGb
             rhoGb = tauGb = None
             spin = 1
 
-            density *= 1/weight
-            rho_sf = ndarray(ngrids, dtype=np.float64, buffer=tauG)
-            rho_sf[:] = density[0,0].real
-            rho_sf[:] += density[1,0].real
+            density_on_xc_eval_grids *= 1/weight_for_xc_eval
+            rho_sf = ndarray(ngrids_for_xc_eval, dtype=np.float64, buffer=tauG if if_same_mesh_for_xc_eval else None)
+            rho_sf[:] = density_on_xc_eval_grids[0,0].real
+            rho_sf[:] += density_on_xc_eval_grids[1,0].real
         t0 = log.timer_debug1("density", *t0)
 
         if xctype != 'HF':
             exc, vxc = self.eval_xc_eff(
-                xc_code, density, deriv=1, xctype=xctype, spin=spin)[:2]
-            vxc *= weight
+                xc_code, density_on_xc_eval_grids, deriv=1, xctype=xctype, spin=spin)[:2]
+            vxc *= weight_for_xc_eval
             t0 = log.timer_debug1("eval_xc_eff", *t0)
 
             # grid weight response
-            sigma += vec_dot(rho_sf, exc.ravel()) * weight * cp.eye(3)
+            sigma += vec_dot(rho_sf, exc.ravel()) * weight_for_xc_eval * cp.eye(3)
 
         if xctype == 'GGA' or xctype == 'MGGA':
             # The response of grids wrt the lattice vectors introduces an
@@ -2501,14 +2569,14 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
             # additional term in the integral:
             #     sigma_st ~ \sum_i (nabla_s rho) Vxc[r]_i \nabla_i r_t
             #                 = (nabla_s rho) Vxc[r]_t
-            vxc = vxc.reshape(n_dm, nvar, ngrids)
-            density = density.reshape(n_dm, nvar, ngrids)
+            vxc = vxc.reshape(n_dm, nvar, ngrids_for_xc_eval)
+            density_on_xc_eval_grids = density_on_xc_eval_grids.reshape(n_dm, nvar, ngrids_for_xc_eval)
             for s in range(n_dm):
-                sigma -= cp.einsum('xg,yg->xy', density[s,1:4], vxc[s,1:4])
+                sigma -= cp.einsum('xg,yg->xy', density_on_xc_eval_grids[s,1:4], vxc[s,1:4])
 
-        vxc = vxc.reshape(n_dm, nvar, *mesh)
+        vxc = vxc.reshape(n_dm, nvar, *mesh_for_xc_eval)
 
-        density = exc = rho_sf = None
+        density_on_xc_eval_grids = exc = rho_sf = None
 
         coulomb_on_g_mesh = cp.zeros_like(rhoG)
         if with_nuc:
@@ -2551,13 +2619,13 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
                 self, bas_ij_idx, init_ke, self.ke_cutoff, precision, xctype, log)
 
         if n_dm == 1: # RHF
-            vxc = _vxc_to_reciprocal_space(vxc[0], coulomb_on_g_mesh, Gv_bases)
+            vxc = _vxc_to_reciprocal_space_on_multiple_meshes(vxc[0], coulomb_on_g_mesh, Gv_bases_for_xc_eval, mesh, mesh_for_xc_eval)
             grad_sigma += _eval_gradients(self, dm_sc, vxc, fft_buckets)
         else:
             vxc_a, coulomb_on_g_mesh = coulomb_on_g_mesh, None
             vxc_b = vxc_a.copy()
-            vxc_a = _vxc_to_reciprocal_space(vxc[0], vxc_a, Gv_bases)
-            vxc_b = _vxc_to_reciprocal_space(vxc[1], vxc_b, Gv_bases)
+            vxc_a = _vxc_to_reciprocal_space_on_multiple_meshes(vxc[0], vxc_a, Gv_bases_for_xc_eval, mesh, mesh_for_xc_eval)
+            vxc_b = _vxc_to_reciprocal_space_on_multiple_meshes(vxc[1], vxc_b, Gv_bases_for_xc_eval, mesh, mesh_for_xc_eval)
             vxc = None
             grad_sigma += _eval_gradients(self, dm_sc[0], vxc_a, fft_buckets)
             grad_sigma += _eval_gradients(self, dm_sc[1], vxc_b, fft_buckets)
