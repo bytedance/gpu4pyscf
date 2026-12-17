@@ -112,6 +112,15 @@ class _VHFOpt(jk._VHFOpt):
 
         self.bas_pair_cache = _cache_q_cond_and_non0pairs(
             mol, self.rys_envs, self.direct_scf_tol)
+        # Reordering pairs within angular-momentum groups preserves their sizes.
+        counts = [pair.size for pair, _ in self.bas_pair_cache.values()]
+        orders = np.array([i+j for i, j in self.bas_pair_cache], dtype=np.int32)
+        sizes = (orders+1)*(orders+2)*(orders+3)//6
+        pair_loc = np.empty(sum(counts)+1, dtype=np.int32)
+        pair_loc[0] = 0
+        np.cumsum(np.repeat(sizes, counts), out=pair_loc[1:])
+        self.pair_loc = cp.asarray(pair_loc)
+        self.dm_xyz_size = int(pair_loc[-1])
         log.timer('Initialize q_cond', *cput0)
         return self
 
@@ -130,7 +139,8 @@ class _VHFOpt(jk._VHFOpt):
         n_groups = len(l_counts)
         l_ctr_bas_loc = np.cumsum(np.append(0, l_counts))
         l_symb = lib.param.ANGULAR
-        pair_mappings = _make_pair_qd_cond(mol, self.bas_pair_cache, dm_cond)
+        group_by_density = n_dm == 1 and self.mol.omega == 0
+        pair_mappings = _make_pair_qd_cond(group_by_density, self.bas_pair_cache, dm_cond)
         dm_cond = None
 
         pair_lst = []
@@ -145,16 +155,8 @@ class _VHFOpt(jk._VHFOpt):
         pair_mapping_size = p1
         pair_lst = cp.asarray(cp.hstack(pair_lst), dtype=np.int32)
 
-        ls = cp.asarray(mol._bas[:,ANG_OF], dtype=np.int32)
-        ll = ls[:,None] + ls
-        ll = ll.ravel()[pair_lst] # drops the pairs that do not contribute to integrals
-        xyz_size = (ll+1)*(ll+2)*(ll+3)//6
-        pair_loc = cp.cumsum(cp.append(cp.zeros(1, dtype=np.int32), xyz_size.ravel()), dtype=np.int32)
-        xyz_size = ls = ll = None
-
-        _env = _scale_sp_ctr_coeff(mol)
-
-        dm_xyz_size = int(pair_loc[-1])
+        pair_loc = self.pair_loc
+        dm_xyz_size = self.dm_xyz_size
         log.debug1('dm_xyz_size = %s, nao = %s, pair_mapping_size = %s',
                    dm_xyz_size, nao, pair_mapping_size)
 
@@ -222,7 +224,7 @@ class _VHFOpt(jk._VHFOpt):
                     ctypes.cast(q_cond_kl.data.ptr, ctypes.c_void_p),
                     ctypes.c_float(log_cutoff),
                     mol._atm.ctypes, ctypes.c_int(mol.natm),
-                    mol._bas.ctypes, ctypes.c_int(mol.nbas), _env.ctypes,
+                    mol._bas.ctypes, ctypes.c_int(mol.nbas), mol._env.ctypes,
                     ctypes.c_void_p(stream.ptr))
 
                 llll = f'({l_symb[i]}{l_symb[j]}|{l_symb[k]}{l_symb[l]})'
@@ -244,7 +246,6 @@ class _VHFOpt(jk._VHFOpt):
             jk._TimingCollector.summary(log.debug1, (x[2] for x in results))
 
         vj_xyz = multi_gpu.array_reduce([x[0] for x in results], inplace=True)
-        vj_xyz = vj_xyz.get()
 
         h_shls = self.h_shls
         if h_shls:
@@ -284,15 +285,30 @@ def _cache_q_cond_and_non0pairs(mol, rys_envs, precision):
         out[li, lj] = pair_ij[idx], q_cond[idx]
     return out
 
-def _make_pair_qd_cond(mol, bas_pair_cache, dm_cond):
+def _make_pair_qd_cond(group_by_density, bas_pair_cache, dm_cond):
     dm_cond = dm_cond.ravel()
     out = {}
     for k, (pair, q_cond) in bas_pair_cache.items():
-        if len(pair) != 0:
-            sub_q = q_cond + dm_cond[pair]
-            qd_batch_max = _make_tile_max_hierarchy(sub_q)
-        else:
+        if len(pair) == 0:
             qd_batch_max = q_cond
+        elif group_by_density:
+            if len(pair) >= 2048:
+                # Group similar density bounds while keeping a descending
+                # upper bound on the Schwarz estimate for each tile.
+                q_cond = cp.ceil(q_cond)
+                # Finite log densities span less than 2048.
+                idx = cp.argsort(q_cond*2048 + dm_cond[pair])[::-1]
+                pair = pair[idx]
+            # One warp writes 32 + 16 + 8 + 4 + 2 + 1 maxima.
+            qd_batch_max = cp.empty(((pair.size+31)//32)*63, dtype=np.float32)
+            err = libvhf_md.MD_qd_max(
+                ctypes.c_void_p(qd_batch_max.data.ptr), ctypes.c_void_p(pair.data.ptr),
+                ctypes.c_void_p(q_cond.data.ptr), ctypes.c_void_p(dm_cond.data.ptr),
+                ctypes.c_int(pair.size), ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+            if err:
+                raise RuntimeError('MD_qd_max failed')
+        else:
+            qd_batch_max = _make_tile_max_hierarchy(q_cond + dm_cond[pair])
         out[k] = pair, q_cond, qd_batch_max
     return out
 
@@ -349,15 +365,19 @@ def _md_j_engine_quartets_scheme(ls, shm_size=SHM_SIZE, n_dm=1):
     if cache_Rt2_idx:
         shm_size -= nf3ij * nf3kl * 2
 
-    tilex = 32
-    # Guess number of batches for kl indices
-    tiley = (shm_size//8 - nsq*unit - (ij*4+ij*nf3ij*n_dm)) // (kl*4+kl*nf3kl*n_dm)
-    tiley = min(tilex, tiley)
-    tiley = tiley // 4 * 4
-    if tiley < 4:
-        tiley = 4
-    if li == lk and lj == ll:
-        tilex = tiley
+    # Small high-angular-momentum pair lists need enough blocks to fill the GPU.
+    if n_dm == 1:
+        tilex = tiley = 1 if order >= 10 else 2
+    else:
+        tilex = 32
+        # Guess number of batches for kl indices
+        tiley = (shm_size//8 - nsq*unit - (ij*4+ij*nf3ij*n_dm)) // (kl*4+kl*nf3kl*n_dm)
+        tiley = min(tilex, tiley)
+        tiley = tiley // 4 * 4
+        if tiley < 4:
+            tiley = 4
+        if li == lk and lj == ll:
+            tilex = tiley
     # vj_cache reuses the space which was used by ij*4+ij*nf3ij*n_dm+nsq*unit
     vj_cache_reserve = n_dm * threads - nsq*unit
     cache_size = max(ij*4 + ij*nf3ij*n_dm, vj_cache_reserve) + kl*tiley*4 + kl*nf3kl*tiley*n_dm
@@ -401,7 +421,6 @@ def _dm_to_Rt(mol, dm, shl_pair_idx, pair_loc, envs=None, out=None):
     else:
         dm = cp.asarray(dm)
         pair_loc = cp.asarray(pair_loc, dtype=np.int32)
-        ao_loc = cp.asarray(ao_loc, dtype=np.int32)
         shl_pair_idx = cp.asarray(shl_pair_idx, dtype=np.int32)
         err = libvhf_md.dm_to_Rt(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
@@ -410,7 +429,7 @@ def _dm_to_Rt(mol, dm, shl_pair_idx, pair_loc, envs=None, out=None):
             ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
             ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
             ctypes.c_int(len(shl_pair_idx)),
-            ctypes.cast(ao_loc.data.ptr, ctypes.c_void_p),
+            ctypes.c_void_p(envs.ao_loc),
             ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
         if err != 0:
             raise RuntimeError('dm_to_Rt kernel failed')
@@ -423,7 +442,7 @@ def _Rt_to_dm(mol, dm_xyz, shl_pair_idx, pair_loc, envs=None, out=None):
     ao_loc = mol.ao_loc
     nao = ao_loc[-1]
     dm_ndim = dm_xyz.ndim
-    dm_xyz_size = int(pair_loc[-1])
+    dm_xyz_size = dm_xyz.shape[-1]
     dm_xyz = dm_xyz.reshape(-1,dm_xyz_size)
     n_dm = len(dm_xyz)
     out = ndarray((n_dm, nao, nao), buffer=out)
@@ -446,7 +465,6 @@ def _Rt_to_dm(mol, dm_xyz, shl_pair_idx, pair_loc, envs=None, out=None):
     else:
         dm_xyz = cp.asarray(dm_xyz)
         pair_loc = cp.asarray(pair_loc, dtype=np.int32)
-        ao_loc = cp.asarray(ao_loc, dtype=np.int32)
         shl_pair_idx = cp.asarray(shl_pair_idx, dtype=np.int32)
         err = libvhf_md.Rt_to_dm(
             ctypes.cast(out.data.ptr, ctypes.c_void_p),
@@ -455,7 +473,7 @@ def _Rt_to_dm(mol, dm_xyz, shl_pair_idx, pair_loc, envs=None, out=None):
             ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
             ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
             ctypes.c_int(len(shl_pair_idx)),
-            ctypes.cast(ao_loc.data.ptr, ctypes.c_void_p),
+            ctypes.c_void_p(envs.ao_loc),
             ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
         if err != 0:
             raise RuntimeError('Rt_to_dm kernel failed')

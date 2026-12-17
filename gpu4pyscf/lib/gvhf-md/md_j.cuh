@@ -16,6 +16,16 @@
 
 #pragma once
 
+#include "warp_size.h"
+
+// Lane mask of a group of threadsx lanes for __shfl_down_sync. The group can
+// start at lane 32 or above on 64-wide wavefronts, which needs a 64-bit mask.
+#if WARP_SIZE == 64
+typedef unsigned long long lane_mask_t;
+#else
+typedef unsigned int lane_mask_t;
+#endif
+
 // =====================================================================
 // Per-kernel-family constants for the md_j contraction.
 //
@@ -65,6 +75,42 @@ typedef struct {
     float *q_cond;
     float cutoff; // cutoff to screening schwarz estimation q_ij+q_kl
 } MDBoundsInfo;
+
+// CUDA limits grid.y to 65535. Spread longer lists across grid.z.
+static inline auto md_j_grid(int nij, int nkl)
+{
+    int nz = (nkl + 65534) / 65535;
+    return make_grid(nij, (nkl + nz - 1) / nz, nz);
+}
+
+// Stage the product center and either the inverse square root of the
+// exponent or its square and cube for the unrolled quartet prefactors.
+template<bool powers=false>
+__device__ static inline void load_pair(double *cache, int stride, RysIntEnvVars envs,
+                                 int *pairs, int task, int npairs)
+{
+    if (task >= npairs) {
+        cache[0] = cache[stride] = cache[2*stride] = 2e5;
+        cache[3*stride] = 1.;
+        if (powers) cache[4*stride] = 0.; // zero prefactor for padded lanes
+        return;
+    }
+    int ij = pairs[task];
+    int *bi = envs.bas + (ij / envs.nbas) * BAS_SLOTS;
+    int *bj = envs.bas + (ij % envs.nbas) * BAS_SLOTS;
+    double ai = envs.env[bi[PTR_EXP]];
+    double aj = envs.env[bj[PTR_EXP]];
+    double *ri = envs.env + bi[PTR_BAS_COORD];
+    double *rj = envs.env + bj[PTR_BAS_COORD];
+    double p = rsqrt(ai + aj);
+    double weight = aj * (p * p);
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+        cache[d*stride] = ri[d] + weight * (rj[d] - ri[d]);
+    }
+    cache[3*stride] = powers ? p*p : p;
+    if (powers) cache[4*stride] = p*p*p;
+}
 
 int offset_for_Rt2_idx(int lij, int lkl);
 int qd_offset_for_threads(int npairs, int threads);

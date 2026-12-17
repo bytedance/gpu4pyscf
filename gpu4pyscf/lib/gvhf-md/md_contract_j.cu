@@ -31,14 +31,6 @@
 #define RT_TMP_SIZE 31
 #define RT2_IDX_CACHE_SIZE (35*56)
 
-// Lane mask of a group of threadsx lanes for __shfl_down_sync. The group can
-// start at lane 32 or above on 64-wide wavefronts, which needs a 64-bit mask.
-#if WARP_SIZE == 64
-typedef unsigned long long lane_mask_t;
-#else
-typedef unsigned int lane_mask_t;
-#endif
-
 #define ADDR(l, t, u, v) \
         ((l+1)*(l+2)*(l+3)/6 - ((l)-(t)+1)*((l)-(t)+2)*((l)-(t)+3)/6 + \
          ((l)-(t)+1)*((l)-(t)+2)/2 - ((l)-(t)-(u)+1)*((l)-(t)-(u)+2)/2 + (v))
@@ -91,7 +83,9 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
     int bsizex = threadsx * tilex;
     int bsizey = threadsy * tiley;
     int task_ij0 = blockIdx_x * bsizex;
-    int task_kl0 = blockIdx_y * bsizey;
+    int kl_block = blockIdx_y + gridDim_y * blockIdx_z;
+    int task_kl0 = kl_block * bsizey;
+    if (task_kl0 >= bounds.npairs_kl) return;
     if (q_cond_ij[task_ij0] + q_cond_kl[task_kl0] < bounds.cutoff) {
         return;
     }
@@ -119,11 +113,8 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
     int yslots = gout_stride * threadsy;
     int yslot_id = gout_id * threadsy + ty;
     int order = bounds.order;
-    int *bas = envs.bas;
     int *pair_ij_loc = bounds.pair_ij_loc;
     int *pair_kl_loc = bounds.pair_kl_loc;
-    int nbas = envs.nbas;
-    double *env = envs.env;
     double *dm = jk.dm;
     double *vj = jk.vj;
     int nf3ij = bounds.nf3ij;
@@ -154,29 +145,8 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
     }
     __syncthreads();
     for (int n = t_id; n < bsizey; n += threads) {
-        int task_kl = blockIdx_y * bsizey + n;
-        if (task_kl < npairs_kl) {
-            int pair_kl = pair_kl_mapping[task_kl];
-            int ksh = pair_kl / nbas;
-            int lsh = pair_kl % nbas;
-            double ak = env[bas[ksh*BAS_SLOTS+PTR_EXP]];
-            double al = env[bas[lsh*BAS_SLOTS+PTR_EXP]];
-            double *rk = env + bas[ksh*BAS_SLOTS+PTR_BAS_COORD];
-            double *rl = env + bas[lsh*BAS_SLOTS+PTR_BAS_COORD];
-            double akl = ak + al;
-            double xkl = (ak * rk[0] + al * rl[0]) / akl;
-            double ykl = (ak * rk[1] + al * rl[1]) / akl;
-            double zkl = (ak * rk[2] + al * rl[2]) / akl;
-            Rq_cache[n+0*bsizey] = xkl;
-            Rq_cache[n+1*bsizey] = ykl;
-            Rq_cache[n+2*bsizey] = zkl;
-            Rq_cache[n+3*bsizey] = akl;
-        } else {
-            Rq_cache[n+0*bsizey] = 1e5;
-            Rq_cache[n+1*bsizey] = 1e5;
-            Rq_cache[n+2*bsizey] = 1e5;
-            Rq_cache[n+3*bsizey] = 1.;
-        }
+        int task_kl = kl_block * bsizey + n;
+        load_pair(Rq_cache+n, bsizey, envs, pair_kl_mapping, task_kl, npairs_kl);
     }
 
     for (int batch_ij = 0; batch_ij < tilex; ++batch_ij) {
@@ -187,28 +157,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
         __syncthreads();
         if (t_id < threadsx) {
             int task_ij = task_ij0 + t_id;
-            if (task_ij < npairs_ij) {
-                int pair_ij = pair_ij_mapping[task_ij];
-                int ish = pair_ij / nbas;
-                int jsh = pair_ij % nbas;
-                double ai = env[bas[ish*BAS_SLOTS+PTR_EXP]];
-                double aj = env[bas[jsh*BAS_SLOTS+PTR_EXP]];
-                double *ri = env + bas[ish*BAS_SLOTS+PTR_BAS_COORD];
-                double *rj = env + bas[jsh*BAS_SLOTS+PTR_BAS_COORD];
-                double aij = ai + aj;
-                double xij = (ai * ri[0] + aj * rj[0]) / aij;
-                double yij = (ai * ri[1] + aj * rj[1]) / aij;
-                double zij = (ai * ri[2] + aj * rj[2]) / aij;
-                Rp_cache[t_id+0*threadsx] = xij;
-                Rp_cache[t_id+1*threadsx] = yij;
-                Rp_cache[t_id+2*threadsx] = zij;
-                Rp_cache[t_id+3*threadsx] = aij;
-            } else {
-                Rp_cache[t_id+0*threadsx] = 2e5;
-                Rp_cache[t_id+1*threadsx] = 2e5;
-                Rp_cache[t_id+2*threadsx] = 2e5;
-                Rp_cache[t_id+3*threadsx] = 1.; // aij
-            }
+            load_pair(Rp_cache+t_id, threadsx, envs, pair_ij_mapping, task_ij, npairs_ij);
         }
         int task_ij = task_ij0 + tx;
         if (task_ij >= npairs_ij) {
@@ -224,7 +173,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
             vj_ij[n] = 0.;
         }
         for (int batch_kl = 0; batch_kl < tiley; ++batch_kl) {
-            int task_kl0 = (blockIdx_y * tiley + batch_kl) * threadsy;
+            int task_kl0 = (kl_block * tiley + batch_kl) * threadsy;
             if (task_kl0 >= npairs_kl) {
                 break;
             }
@@ -232,7 +181,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
                 break;
             }
             if (qd_ij_max[blockIdx_x*tilex+batch_ij] + q_cond_kl[task_kl0] < bounds.cutoff &&
-                qd_kl_max[blockIdx_y*tiley+batch_kl] + q_cond_ij[task_ij0] < bounds.cutoff) {
+                qd_kl_max[kl_block*tiley+batch_kl] + q_cond_ij[task_ij0] < bounds.cutoff) {
                 continue;
             }
 
@@ -252,20 +201,21 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
             double xij = Rp_cache[tx+0*threadsx];
             double yij = Rp_cache[tx+1*threadsx];
             double zij = Rp_cache[tx+2*threadsx];
-            double aij = Rp_cache[tx+3*threadsx];
+            double p = Rp_cache[tx+3*threadsx];
             double xkl = Rq_cache[sq_kl+0*bsizey];
             double ykl = Rq_cache[sq_kl+1*bsizey];
             double zkl = Rq_cache[sq_kl+2*bsizey];
-            double akl = Rq_cache[sq_kl+3*bsizey];
+            double q = Rq_cache[sq_kl+3*bsizey];
             double xpq = xij - xkl;
             double ypq = yij - ykl;
             double zpq = zij - zkl;
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-            double theta = aij * akl / (aij + akl);
             if (gout_id == 0) {
-                double omega = jk.omega;
-                boys_fn(gamma_inc, theta, rr, omega, fac/(aij*akl*sqrt(aij+akl)),
-                        order, 0, nsq_per_block);
+                double sqrt_theta = rsqrt(p*p + q*q);
+                double theta = sqrt_theta * sqrt_theta;
+                double pq = p * q;
+                fac *= (pq * pq) * (pq * sqrt_theta);
+                boys_fn(gamma_inc, theta, rr, jk.omega, fac, order, 0, nsq_per_block);
                 Rt[0] = gamma_inc[order*nsq_per_block];
                 if (order >= 1) {
                     double _Rt_0 = Rt[0];
@@ -400,7 +350,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
             int kl = n / tiley;
             int batch_kl = n  - kl * tiley;
             int sq_kl = ty + batch_kl * threadsy;
-            int task_kl = blockIdx_y * bsizey + sq_kl;
+            int task_kl = kl_block * bsizey + sq_kl;
             if (task_kl < npairs_kl) {
                 int kl_loc0 = pair_kl_loc[task_kl];
                 atomicAdd(vj+kl_loc0+kl, vj_kl_cache[sq_kl+kl*bsizey]);
@@ -940,7 +890,40 @@ int md_j_unrolled(RysIntEnvVars *envs, JKMatrix *jk, MDBoundsInfo *bounds,
 int md_j_4dm_unrolled(RysIntEnvVars *envs, JKMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, double omega, int dm_size, cudaStream_t stream);
 
+// Build the same hierarchy as qd_offset_for_threads in one warp per 32 pairs.
+__global__ static
+void md_qd_max_kernel(float *out, const uint32_t *pairs, const float *q_cond,
+                      const float *dm_cond, int npairs)
+{
+    setup_context();
+    int i = global_x;
+    int aligned = (npairs + 31) & ~31;
+    if (i >= aligned) return;
+    float v = i < npairs ? q_cond[i] + dm_cond[pairs[i]] : -700.f;
+    out[i] = v;
+    // Each 32-pair group may be the final half of a wider wavefront.
+    lane_mask_t mask = (lane_mask_t)0xffffffffU << (threadIdx_x % WARP_SIZE / 32 * 32);
+#pragma unroll
+    for (int width = 1; width < 32; width *= 2) {
+        v = fmaxf(v, __shfl_down_sync(mask, v, width, 32));
+        out += aligned / width;
+        if (i % (2*width) == 0) {
+            out[i / (2*width)] = v;
+        }
+    }
+}
+
 extern "C" {
+int MD_qd_max(float *out, const uint32_t *pairs, const float *q_cond,
+              const float *dm_cond, int npairs, cudaStream_t stream)
+{
+    auto blocks = make_grid((npairs + 255)/256);
+    auto threads = make_block(256);
+    LAUNCH_KERNEL(md_qd_max_kernel, blocks, threads, 0, stream,
+                  out, pairs, q_cond, dm_cond, npairs);
+    return cudaGetLastError() != cudaSuccess;
+}
+
 int MD_build_j(double *vj, double *dm, int n_dm, int dm_size,
                 RysIntEnvVars *envs, int *scheme, int *shls_slice,
                 int npairs_ij, int npairs_kl,
@@ -989,7 +972,8 @@ int MD_build_j(double *vj, double *dm, int n_dm, int dm_size,
     int blocks_ij = (npairs_ij + bsizex - 1) / bsizex;
     int blocks_kl = (npairs_kl + bsizey - 1) / bsizey;
     auto threads = make_block(nsq_per_block, gout_stride);
-    auto blocks = make_grid(blocks_ij, blocks_kl);
+    auto blocks = n_dm == 1 ? md_j_grid(blocks_ij, blocks_kl)
+                            : make_grid(blocks_ij, blocks_kl);
     // Table pointers cannot be formed on the host (device-only addresses),
     // so the host passes offsets and each kernel derives its own pointers.
     const int rt2_off = offset_for_Rt2_idx(lij, lkl);

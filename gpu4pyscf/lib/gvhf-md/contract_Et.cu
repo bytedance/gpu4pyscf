@@ -149,8 +149,14 @@ void dm_to_Rt_kernel(double *out, double *dm, int n_dm, RysIntEnvVars envs,
             for (int ix = li, i = 0; ix >= 0; ix--) {
             for (int iy = li-ix; iy >= 0; iy--, i++) {
                 int iz = li - ix - iy;
-                for (int jx = lj, j = 0; jx >= 0; jx--) {
-                for (int jy = lj-jx; jy >= 0; jy--, j++) {
+                // Skip powers for which any of t,u,v exceeds the combined
+                // Cartesian degree along its axis.
+                int jx_min = t > ix ? t-ix : 0;
+                int jy_min = u > iy ? u-iy : 0;
+                int jz_min = v > iz ? v-iz : 0;
+                for (int jx = lj-jy_min-jz_min; jx >= jx_min; jx--) {
+                int j = (lj-jx)*(lj-jx+1)/2 + jz_min;
+                for (int jy = lj-jx-jz_min; jy >= jy_min; jy--, j++) {
                     int jz = lj - jx - jy;
                     double Et = Ex_at(ix,jx,t) * Ey_at(iy,jy,u) * Ez_at(iz,jz,v);
 #pragma unroll
@@ -290,18 +296,25 @@ void Rt_to_dm_kernel(double *dm, double *Rt, int n_dm, RysIntEnvVars envs,
                     if (m + m0 >= n_dm) break;
                     res[m] = 0;
                 }
-                int n = 0;
-                // products subject to t+u+v <= li+lj
-                for (int t = 0; t <= lij; t++) {
-                for (int u = 0; u <= lij-t; u++) {
-                for (int v = 0; v <= lij-t-u; v++, n++) {
-                    double Et = Ex_at(ix,jx,t) * Ey_at(iy,jy,u) * Ez_at(iz,jz,v);
+                // E_t(i,j) vanishes for t > i+j. Keep the offsets in the
+                // full tetrahedral Rt array while traversing the nonzero box.
+                int plane = 0;
+                for (int t = 0; t <= ix+jx; t++) {
+                    int n = plane;
+                    plane += (lij-t+1)*(lij-t+2)/2;
+                    for (int u = 0; u <= iy+jy; u++) {
+                        double Exy = Ex_at(ix,jx,t) * Ey_at(iy,jy,u);
+                        for (int v = 0; v <= iz+jz; v++) {
+                            double Et = Exy * Ez_at(iz,jz,v);
 #pragma unroll
-                    for (int m = 0; m < DM_BLOCK; m++) {
-                        if (m0 + m >= n_dm) break;
-                        res[m] += Et * Rt[(m0+m)*dm_xyz_size+n];
+                            for (int m = 0; m < DM_BLOCK; m++) {
+                                if (m0 + m >= n_dm) break;
+                                res[m] += Et * Rt[(m0+m)*dm_xyz_size+n+v];
+                            }
+                        }
+                        n += lij-t-u+1;
                     }
-                } } }
+                }
 #pragma unroll
                 for (int m = 0; m < DM_BLOCK; m++) {
                     if (m + m0 >= n_dm) break;
