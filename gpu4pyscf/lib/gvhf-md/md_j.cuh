@@ -53,6 +53,11 @@ typedef unsigned int lane_mask_t;
 #define MD_J_QD_ALIGN     32
 #endif
 
+// One row of _VHFOpt._qd_groups, stored as six int32 values per shell group.
+struct MDPairGroup {
+    int pair0, qd0, count, tile0, li, lj;
+};
+
 typedef struct {
     int li;
     int lj;

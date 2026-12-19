@@ -496,6 +496,217 @@ void aux_to_Rt_kernel(double *out, double *aux, RysIntEnvVars envs,
     }
 }
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+// Each row of the sparse AO transform is one Cartesian (or contracted)
+// function. Compute the lower triangle of C A C^T and write both halves.
+__global__ static void ao_symmetric(double *out, const double *mat, const int *ptr,
+                                     const int *idx, const double *coeff, int n, int m)
+{
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || j > i) return;
+    double sum = 0.;
+    for (int p = ptr[i]; p < ptr[i+1]; ++p) {
+        const double *row = mat + (size_t)idx[p]*m;
+        double tmp = 0.;
+        for (int q = ptr[j]; q < ptr[j+1]; ++q) {
+            tmp += row[idx[q]] * coeff[q];
+        }
+        sum += coeff[p] * tmp;
+    }
+    out[(size_t)i*n+j] = sum;
+    if (i != j) out[(size_t)j*n+i] = sum;
+}
+
+extern "C" int MD_j_ao(double *out, double *mat, int *ptr, int *idx, double *coeff,
+                       int n, int m, cudaStream_t stream)
+{
+    auto block = make_block(32, 8);
+    auto grid = make_grid((n+31)/32, (n+7)/8);
+    LAUNCH_KERNEL(ao_symmetric, grid, block, 0, stream, out, mat, ptr, idx, coeff, n, m);
+    return cudaGetLastError() != cudaSuccess;
+}
+
+// Store only E_t(i,j) with t <= i+j. The 1D table has (L+1)^3
+// entries, so s,p,d pairs require only 27 doubles per axis.
+template<int L>
+__device__ static inline int et_idx(int i, int j, int t)
+{
+    return ((L+1)*i*(i+L+1) + j*(2*i+j+1))/2 + t;
+}
+
+// Decode a Cartesian function in descending x, then descending y.
+__device__ static inline void et_component(int l, int f, int &x, int &y, int &z)
+{
+    int n = 0;
+    while (f > n) {
+        ++n;
+        f -= n;
+    }
+    x = l - n;
+    y = n - f;
+    z = f;
+}
+
+// A W-lane group owns one pair. Three lanes generate the Hermite
+// coefficients along independent axes, then all lanes contract outputs.
+// L is the maximum order of either shell, not their sum.
+template<bool INVERSE, int W, int L>
+__global__ static void et_single(double *dm, double *Rt, RysIntEnvVars envs,
+                                uint32_t *bas_ij_idx, int *pair_loc,
+                                int npairs, int *ao_loc)
+{
+    int pair_ij = (blockIdx.x * blockDim.x + threadIdx.x) / W;
+    if (pair_ij >= npairs) return;
+    int lane = threadIdx.x % W;
+    double *env = envs.env;
+    int *bas = envs.bas;
+    int nbas = envs.nbas;
+    uint32_t bas_ij = bas_ij_idx[pair_ij];
+    int ish = bas_ij / nbas;
+    int jsh = bas_ij % nbas;
+    int li = bas[ish*BAS_SLOTS+ANG_OF];
+    int lj = bas[jsh*BAS_SLOTS+ANG_OF];
+    int ri = bas[ish*BAS_SLOTS+PTR_BAS_COORD];
+    int rj = bas[jsh*BAS_SLOTS+PTR_BAS_COORD];
+    double ai = env[bas[ish*BAS_SLOTS+PTR_EXP]];
+    double aj = env[bas[jsh*BAS_SLOTS+PTR_EXP]];
+    double ci = env[bas[ish*BAS_SLOTS+PTR_COEFF]];
+    double cj = env[bas[jsh*BAS_SLOTS+PTR_COEFF]];
+    double aij = ai + aj;
+    double aj_aij = aj / aij;
+    double dx = env[rj]   - env[ri];
+    double dy = env[rj+1] - env[ri+1];
+    double dz = env[rj+2] - env[ri+2];
+    double rr_ij = dx*dx + dy*dy + dz*dz;
+    double cc = exp(-(ai*aj/aij) * rr_ij) * ci * cj;
+    if (ish == jsh) cc *= .5;
+    Rt += pair_loc[pair_ij];
+    int i0 = ao_loc[ish];
+    int j0 = ao_loc[jsh];
+    size_t Nao = ao_loc[nbas];
+    dm += i0 * Nao + j0;
+
+    int lij = li + lj;
+    extern __shared__ double work[];
+    constexpr int stride = (L+1)*(L+1)*(L+1);
+    double *ex = work + threadIdx.x/W*stride*3;
+    double *ey = ex + stride;
+    double *ez = ey + stride;
+    if (lane < 3) {
+        double *e = ex + lane*stride;
+        double delta = lane == 0 ? dx : lane == 1 ? dy : dz;
+        double pa = delta * aj_aij;
+        double pb = pa - delta;
+        e[0] = lane == 2 ? cc : 1.;
+        double a2 = .5/aij;
+        for (int i = 0; i <= li; ++i) {
+            // E(0,0,0) was initialized above.
+            for (int j = (i == 0 ? 1 : 0); j <= lj; ++j) {
+                double *v = e + et_idx<L>(i,j,0);
+                double *p = e + (j ? et_idx<L>(i,j-1,0) : et_idx<L>(i-1,j,0));
+                double x = j ? pb : pa;
+                double prev = 0., value = p[0];
+                for (int t = 0; t < i+j; ++t) {
+                    double next = t+1 < i+j ? p[t+1] : 0.;
+                    v[t] = a2*prev + x*value + (t+1)*next;
+                    prev = value;
+                    value = next;
+                }
+                v[i+j] = a2 * prev;
+            }
+        }
+    }
+    unsigned mask = ((1u << W) - 1) << (threadIdx.x % 32 / W * W);
+    __syncwarp(mask);
+    if constexpr (!INVERSE) {
+        int count = (lij+1)*(lij+2)*(lij+3)/6;
+        for (int n = lane; n < count; n += W) {
+            int v = n;
+            int t = 0, u = 0;
+            // Decode the packed index n in ascending t, u, v order.
+            int span = (lij+1)*(lij+2)/2;
+            while (v >= span) {
+                v -= span;
+                span -= lij-t+1;
+                ++t;
+            }
+            while (v >= lij-t-u+1) {
+                v -= lij-t-u+1;
+                ++u;
+            }
+            double val = 0.;
+            for (int ix = li, i = 0; ix >= 0; ix--) {
+            for (int iy = li-ix; iy >= 0; iy--, i++) {
+                int iz = li - ix - iy;
+                // Skip powers for which any of t,u,v exceeds the combined
+                // Cartesian degree along its axis.
+                int jx_min = t > ix ? t-ix : 0;
+                int jy_min = u > iy ? u-iy : 0;
+                int jz_min = v > iz ? v-iz : 0;
+                for (int jx = lj-jy_min-jz_min; jx >= jx_min; jx--) {
+                int j = (lj-jx)*(lj-jx+1)/2 + jz_min;
+                for (int jy = lj-jx-jz_min; jy >= jy_min; jy--, j++) {
+                    int jz = lj - jx - jy;
+                    double Et = ex[et_idx<L>(ix,jx,t)] * ey[et_idx<L>(iy,jy,u)] * ez[et_idx<L>(iz,jz,v)];
+                    val += Et * dm[i*Nao+j];
+                } }
+            } }
+            Rt[n] = val;
+        }
+    } else {
+        int ni = (li+1)*(li+2)/2, nj = (lj+1)*(lj+2)/2;
+        for (int n = lane; n < ni*nj; n += W) {
+            int i = n/nj, j = n%nj;
+            int ix, iy, iz, jx, jy, jz;
+            et_component(li,i,ix,iy,iz);
+            et_component(lj,j,jx,jy,jz);
+            double val = 0.;
+            int plane = 0;
+            for (int t = 0; t <= ix+jx; t++) {
+                int offset = plane;
+                plane += (lij-t+1)*(lij-t+2)/2;
+                for (int u = 0; u <= iy+jy; u++) {
+                    double Exy = ex[et_idx<L>(ix,jx,t)] * ey[et_idx<L>(iy,jy,u)];
+                    for (int v = 0; v <= iz+jz; v++) {
+                        double Et = Exy * ez[et_idx<L>(iz,jz,v)];
+                        val += Et * Rt[offset+v];
+                    }
+                    offset += lij-t-u+1;
+                }
+            }
+            dm[i*Nao+j] = val;
+        }
+    }
+}
+
+template<int L, int W, int P>
+static void launch_et(double *dm, double *rt, RysIntEnvVars *envs,
+                      uint32_t *pairs, int *loc, int count, int inverse, cudaStream_t stream)
+{
+    if (count == 0) return;
+    constexpr int bytes = P * 3 * (L+1)*(L+1)*(L+1) * sizeof(double);
+    auto g = make_grid((count+P-1)/P);
+    auto b = make_block(P*W);
+    if (inverse) {
+        LAUNCH_KERNEL((et_single<true,W,L>), g, b, bytes, stream,
+                      dm, rt, *envs, pairs, loc, count, envs->ao_loc);
+    } else {
+        LAUNCH_KERNEL((et_single<false,W,L>), g, b, bytes, stream,
+                      dm, rt, *envs, pairs, loc, count, envs->ao_loc);
+    }
+}
+
+extern "C" int MD_j_et(double *dm, double *rt, RysIntEnvVars *envs,
+                      uint32_t *pairs, int *loc, int count, int low,
+                      int inverse, cudaStream_t stream, cudaStream_t high)
+{
+    launch_et<2,4,32>(dm, rt, envs, pairs, loc, low, inverse, stream);
+    launch_et<4,8,8>(dm, rt, envs, pairs+low, loc+low, count-low, inverse, high);
+    return cudaGetLastError() != cudaSuccess;
+}
+#endif
+
 extern "C" {
 int dm_to_Rt(double *out, double *dm, int n_dm, RysIntEnvVars *envs,
              uint32_t *bas_ij_idx, int *pair_loc, int npairs, int *ao_loc, cudaStream_t stream)

@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import unittest
 import cupy as cp
 import numpy as np
 import pyscf
 from pyscf import dft, lib
+from gpu4pyscf import __config__
 from gpu4pyscf.scf import j_engine, jk
 from pyscf.scf.hf import get_jk
 
@@ -54,6 +56,90 @@ def test_j_engine():
     ref = get_jk(mol, dm, hermi=1, with_k=False)[0]
     assert abs(vj1 - ref).max() < 5e-9
     assert abs(lib.fp(vj1) - -3491.404124194866) < 1e-9
+
+def test_j_screen_density():
+    # The overlap of these normalized s functions is smaller than the
+    # original pair cutoff. A large off-diagonal density makes it significant.
+    r = 8.125
+    mol = pyscf.M(atom=[('He', (0, 0, 0)), ('He', (0, 0, r))], unit='Bohr',
+                  basis=[[0, [1., 1.]]], verbose=0)
+    opt = j_engine._VHFOpt(mol, direct_scf_tol=1e-14).build()
+    eri = math.exp(-r*r/2) * math.erf(r/2) / (r/2)
+    for d in (0., 256., -1e-6, -256.):
+        dm = cp.array([[0., d], [d, 0.]])
+        vj = j_engine.get_j(mol, dm, vhfopt=opt)
+        assert abs(vj[0, 0] - 2*d*eri) < 1e-13
+
+def test_j_mixed_precision():
+    # This small density is eligible for FP32 at the selected tolerance.
+    mol = pyscf.M(atom='He 0 0 0', basis=[[0, [1., 1.]]], verbose=0)
+    mf = mol.RHF().to_gpu()
+    mf.direct_scf_tol = 1e-12
+    dm = cp.array([[1.9e-6]])
+    ref = 2 * dm / math.sqrt(math.pi)
+    with lib.temporary_env(__config__, mixed_precision=False):
+        mixed = mf.get_j(mol, dm, mixed_precision=True)
+        full = mf.get_j(mol, dm)
+    # Reuse the same optimizer after changing the global default.
+    with lib.temporary_env(__config__, mixed_precision=True):
+        cp.testing.assert_array_equal(mf.get_j(mol, dm, mixed_precision=False), full)
+        cp.testing.assert_array_equal(mf.get_j(mol, dm), mixed)
+    assert abs(full - ref).max() < 1e-19
+    assert abs(mixed - full).max() < 1e-11
+
+def test_j_optimizer_reset():
+    mol = pyscf.M(atom='He 0 0 0', basis='def2-svp', verbose=0)
+    opt = j_engine._VHFOpt(mol, direct_scf_tol=1e-14)
+
+    def check(mol):
+        # The multi-density path uses the original AO and Hermite transforms.
+        a = np.random.default_rng(42).uniform(-.1, .1, (mol.nao, mol.nao))
+        dm = cp.asarray(a + a.T)
+        vj = j_engine.get_j(mol, dm, vhfopt=opt, mixed_precision=True)
+        ref = j_engine.get_j(mol, cp.stack((dm, -dm)), vhfopt=opt, mixed_precision=False)
+        assert abs(vj - ref[0]).max() < 1e-11
+
+    check(mol)
+    mol = pyscf.M(atom='O 0 0 0; He 0 1.5 0', basis='cc-pvtz', verbose=0)
+    opt.reset(mol)
+    check(mol)
+
+
+def test_j_long_range():
+    # A uniformly occupied spherical f shell gives a Coulomb potential
+    # of charge/r at this separation, up to an exponentially small tail.
+    r = 350.
+    mol = pyscf.M(atom=[('He', (0, 0, 0)), ('He', (0, 0, r))], unit='Bohr',
+                  basis=[[0, [1., 1.]], [3, [1., 1.]]], verbose=0)
+    opt = j_engine._VHFOpt(mol, direct_scf_tol=1e-12).build()
+    if j_engine.BACKEND == 'cuda':
+        assert opt._fp32_norm is not None
+    dm = cp.zeros((mol.nao, mol.nao))
+    for charge in (2., 1e-5):
+        dm[-7:, -7:] = cp.eye(7) * (charge / 7)
+        vj = j_engine.get_j(mol, dm, vhfopt=opt, mixed_precision=True)
+        assert abs(vj[0, 0] - charge/r) < opt.j_tol
+
+def test_j_screen_sum():
+    # Each contribution is tiny, but their sum is larger than the J tolerance.
+    mol = pyscf.M(atom='He 0 0 0', basis=[[0, [1., 1.]]] * 8, verbose=0)
+    opt = j_engine._VHFOpt(mol, direct_scf_tol=1e-14).build()
+    assert opt.j_tol == 1e-13
+    for d in (1.9e-6, 5e-15, -5e-15):
+        dm = cp.full((mol.nao, mol.nao), d)
+        ref = 2 * dm.sum() / np.sqrt(np.pi)
+        assert abs(j_engine.get_j(mol, dm, vhfopt=opt) - ref).max() < 1e-13
+
+def test_j_boys_interpolation():
+    # Two normalized s densities at a Boys table interval boundary, where
+    # rounding the cubic coefficient to FP32 gives an error above 1e-13.
+    alpha, r = 512., 1./64
+    mol = pyscf.M(atom=[('He', (0, 0, 0)), ('He', (0, 0, r))], unit='Bohr',
+                  basis=[[0, [alpha, 1.]]], verbose=0)
+    opt = j_engine._VHFOpt(mol, direct_scf_tol=1e-14).build()
+    vj = j_engine.get_j(mol, cp.diag(cp.array([0., 2.])), vhfopt=opt)
+    ref = 2 * math.erf(math.sqrt(alpha) * r) / r
+    assert abs(vj[0, 0] - ref) < 1e-13
 
 def test_scf_get_j_omega():
     mol = pyscf.M(atom='H 0 0 0; H 0 0 0.74', basis='sto-3g', verbose=0)
