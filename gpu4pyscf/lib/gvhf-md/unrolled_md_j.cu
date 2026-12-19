@@ -74,80 +74,6 @@ __device__ static inline void add_product(ffloat &sum, ffloat a, ffloat b)
 }
 #endif
 
-// F_m(x-h) = sum_n h^n F_{m+n}(x) / n!. With 32 intervals per unit,
-// |h| <= 1/64 and truncating at n = 6 costs less than 4.7e-17 relative.
-struct BoysTaylor {
-    double c[4][1920];
-    // The reduced-precision paths also need the cubic term in float.
-    struct alignas(16) Tail { float c[4]; };
-    Tail tail[1920];
-    double exp_half[1920];
-    struct alignas(16) Terms { float f, df, ddf, e; };
-    Terms low[1920], residual[1920];
-    constexpr BoysTaylor(int m) : c{}, tail{}, exp_half{}, low{}, residual{} {
-        for (int i = 0; i < 1920; ++i) {
-            double x = (i + .5) * 0.03125;
-            // At x <= 60 the positive exponential series has relative tail
-            // below 1.3e-20 after term 144. The Boys series converges faster.
-            double e = 1., f = 1.;
-            for (int k = 144; k > 0; --k) {
-                e = 1. + x * e / k;
-                f = 1. + x * f / (m + 6.5 + k);
-            }
-            e = .5 / e;
-            exp_half[i] = e;
-            f *= e / (m + 6.5);
-            double fact = 720.; // 6!
-            for (int n = 6; n > 0; --n) {
-                if (n >= 3) tail[i].c[n-3] = f / fact;
-                if (n <= 3) c[n][i] = f / fact;
-                f = (x * f + e) / (m + n - .5);
-                fact /= n;
-            }
-            c[0][i] = f;
-            low[i] = {(float)f, (float)c[1][i], (float)c[2][i], (float)e};
-            residual[i] = {(float)(f - low[i].f), (float)(c[1][i] - low[i].df),
-                           (float)(c[2][i] - low[i].ddf), (float)(e - low[i].e)};
-        }
-    }
-};
-
-template<int M>
-DEVICE_CONST const BoysTaylor boys_taylor(M);
-
-template<int M>
-__device__ static inline void boys_seed(double t, double &f, double &e)
-{
-    int i = (int)(32*t);
-    // Every midpoint is an exactly representable multiple of 1/64.
-    double h = (i * 0.03125f + 0.015625f) - t;
-    // Use the same small argument h to recover exp(-t)/2 for the recurrence.
-    double coeff[7];
-    coeff[0] = 1.;
-#pragma unroll
-    for (int n = 1; n <= 6; ++n) {
-        coeff[n] = coeff[n-1] / n;
-    }
-    float eh = coeff[6];
-    // The FP64 fallback must keep the cubic coefficient in double.
-    // Only terms weighted by |h|^4/4! < 2.5e-9 use float here.
-    auto tail = boys_taylor<M>.tail[i];
-    float fh = tail.c[3];
-#pragma unroll
-    for (int n = 5; n >= 4; --n) {
-        fh = tail.c[n-3] + (float)h * fh;
-        eh = (float)coeff[n] + (float)h * eh;
-    }
-    f = fh;
-    e = eh;
-#pragma unroll
-    for (int n = 3; n >= 0; --n) {
-        f = boys_taylor<M>.c[n][i] + h*f;
-        e = coeff[n] + h*e;
-    }
-    e *= boys_taylor<M>.exp_half[i];
-}
-
 #ifdef MD_J_MIXED
 // Positive arguments make the rounded product-plus-add at least e.hi.
 // Recover its rounding error with an ordered sum and one more FMA.
@@ -178,14 +104,13 @@ __device__ static inline ffloat horner(ffloat h, ffloat f, ffloat c)
     return {hi, __fadd_rn(lo, c.lo)};
 }
 
-template<int M>
-__device__ static inline void paired_seed(ffloat t, ffloat &v, ffloat &e)
+__device__ static inline void paired_seed(const BoysTaylor &table, ffloat t, ffloat &v, ffloat &e)
 {
     int i = (int)(32*t.hi);
     ffloat h = ffloat_add({i * 0.03125f + 0.015625f, 0.f}, {-t.hi, -t.lo});
-    auto a = boys_taylor<M>.low[i];
-    auto b = boys_taylor<M>.residual[i];
-    auto tail = boys_taylor<M>.tail[i];
+    auto a = table.low[i];
+    auto b = table.residual[i];
+    auto tail = table.tail[i];
     float f3 = tail.c[3];
 #pragma unroll
     for (int n = 2; n >= 0; --n)
@@ -234,7 +159,7 @@ __device__ static inline ffloat paired_norm(ffloat x, ffloat y, ffloat z)
 }
 
 template<int M>
-__device__ static inline void boys_paired(ffloat *out, ffloat inv,
+__device__ static inline void boys_paired(const BoysTaylor &table, ffloat *out, ffloat inv,
                                           ffloat rr, ffloat fac)
 {
     ffloat cap = paired_product(rr, split_double(1./59.984375));
@@ -242,7 +167,7 @@ __device__ static inline void boys_paired(ffloat *out, ffloat inv,
     ffloat st = paired_rsqrt(inv.hi < cap.hi ? cap : inv, theta);
     ffloat arg = paired_product(theta, rr);
     ffloat v, extra;
-    paired_seed<M>(arg, v, extra);
+    paired_seed(table, arg, v, extra);
     out[M] = v;
 #pragma unroll
     for (int n = M-1; n >= 0; --n) {
@@ -260,7 +185,7 @@ __device__ static inline void boys_paired(ffloat *out, ffloat inv,
 #endif
 
 template<int M>
-__device__ static void boys_unrolled(double *out, double p2, double q2, double rr,
+__device__ static void boys_unrolled(const BoysTaylor *tables, double *out, double p2, double q2, double rr,
                                      double omega, double fac)
 {
     // p2 and q2 are the inverse pair exponents.
@@ -270,21 +195,14 @@ __device__ static void boys_unrolled(double *out, double p2, double q2, double r
     double inv_theta = p2 + q2;
     if (omega != 0) {
         double s = rsqrt(inv_theta);
-        boys_fn(out, s*s, rr, omega, fac*s, M, 0, 1);
+        boys_fn(tables, out, s*s, rr, omega, fac*s, M, 0, 1);
         return;
     }
     double sqrt_theta = rsqrt(fmax(inv_theta, rr * (1./59.984375)));
     double theta = sqrt_theta * sqrt_theta;
     double t = theta * rr;
     fac *= sqrt_theta;
-    double f, e;
-    boys_seed<M>(t, f, e);
-    out[M] = f;
-#pragma unroll
-    for (int n = M-1; n >= 0; --n) {
-        f = fma(t, f, e) * (1. / (n + .5));
-        out[n] = f;
-    }
+    boys_taylor(tables[M], out, t, M, 1);
 #pragma unroll
     for (int n = 0; n <= M; ++n) {
         out[n] *= fac;
@@ -294,7 +212,7 @@ __device__ static void boys_unrolled(double *out, double p2, double q2, double r
 
 #ifdef MD_J_MIXED
 template<int M>
-__device__ static inline void boys_small(float *f, float p2, float q2,
+__device__ static inline void boys_small(const BoysTaylor &table, float *f, float p2, float q2,
                                          float rr, float fac)
 {
     float st = rsqrtf(fmaxf(p2 + q2, rr*(1.f/59.984375f)));
@@ -302,8 +220,8 @@ __device__ static inline void boys_small(float *f, float p2, float q2,
     float t = rr*theta;
     int i = (int)(32*t);
     float h = (i*0.03125f + 0.015625f) - t;
-    auto c = boys_taylor<M>.low[i];
-    float v = c.f + h*(c.df + h*(c.ddf + h*boys_taylor<M>.tail[i].c[0]));
+    auto c = table.low[i];
+    float v = c.f + h*(c.df + h*(c.ddf + h*table.tail[i].c[0]));
     float e = c.e * (1.f + h*(1.f + h*(.5f + h*(1.f/6.f))));
     f[M] = v;
 #pragma unroll
@@ -744,7 +662,7 @@ __device__ static inline void stage_pair(double *out, int stride, RysIntEnvVars 
                                         int *pairs, int i, int n, const double *data)
 {
     if (!data) {
-        load_pair<true>(out, stride, envs, pairs, i, n);
+        cache_pair_data(out, stride, envs, pairs, i, n);
         return;
     }
     const double *src = data + i/16*80 + i%16;
@@ -777,7 +695,7 @@ __global__ __maxnreg__(SMALL ? (LIJ+LKL <= 2 ? 64 : LIJ+LKL == 3 ? 80 : LIJ+LKL 
 #else
 __global__ static
 #endif
-void md_j_unrolled_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
+void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                           float *q_cond_ij, float *q_cond_kl,
                           const float *dm32, const float *wi, const float *wk,
                           const double *gi, const double *gk)
@@ -950,7 +868,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
             float ff[M+1];
             float p2 = __int_as_float(__double2hiint(Rp[tx+3*N]));
             float q2 = __int_as_float(__double2hiint(Rq[j+3*KL]));
-            boys_small<M>(ff, p2, q2, xx*xx+yy*yy+zz*zz, small_fac);
+            boys_small<M>(jk.boys[M], ff, p2, q2, xx*xx+yy*yy+zz*zz, small_fac);
             float vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
             if constexpr (polynomial && LIJ >= 3 && LKL >= 2) {
                 float dij[nf3(LIJ)], dkl[nf3(LKL)];
@@ -990,7 +908,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
             float weight = boys_scale<M>;
             if (same && task_ij <= task_kl) weight *= task_ij < task_kl ? 0.f : .5f;
             scale = {scale.hi*weight, scale.lo*weight};
-            boys_paired<M>(fs, ffloat_add(a, b), paired_norm(xx,yy,zz), scale);
+            boys_paired<M>(jk.boys[M], fs, ffloat_add(a, b), paired_norm(xx,yy,zz), scale);
             if constexpr (polynomial && LKL >= 2) {
                 ffloat vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
                 contract_polynomial<LKL, LIJ>(vij, dens+kl_loc, fs, -xx, -yy, -zz);
@@ -1013,7 +931,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
 #endif
         {
             double f[2*(M+1)], r[nf3(M)];
-            boys_unrolled<M>(f, Rp[tx+3*N], Rq[j+3*KL], x*x+y*y+z*z, jk.omega, fac);
+            boys_unrolled<M>(jk.boys, f, Rp[tx+3*N], Rq[j+3*KL], x*x+y*y+z*z, jk.omega, fac);
             if (polynomial && jk.omega == 0) {
                 contract_polynomial<LKL, LIJ>(vj_ij, jk.dm+kl_loc, f, -x, -y, -z,
                                               LKL == 3 ? tr_k+j : nullptr, KL);
@@ -1091,7 +1009,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
 }
 
 template<int LIJ, int LKL, int TILEY>
-static int launch_md_j(RysIntEnvVars *envs, JKMatrix *jk, MDBoundsInfo *bounds,
+static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                        float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
                        const float *dm32, const float *wi, const float *wk,
                        const double *gi, const double *gk)
@@ -1127,7 +1045,7 @@ static int launch_md_j(RysIntEnvVars *envs, JKMatrix *jk, MDBoundsInfo *bounds,
     return 1;
 }
 
-int md_j_unrolled(RysIntEnvVars *envs, JKMatrix *jk, MDBoundsInfo *bounds,
+int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, double omega, cudaStream_t stream,
                   const float *dm32, const float *wi, const float *wk,
                   const double *gi, const double *gk)
@@ -1181,7 +1099,7 @@ __global__ static void md_j_pair_norm(double *out, RysIntEnvVars envs, int *pair
     loc += group.pair0;
     out += group.tile0*3;
     geometry += group.tile0*80;
-    load_pair<true>(geometry + i/16*80 + i%16, 16, envs, pairs, i, count);
+    cache_pair_data(geometry + i/16*80 + i%16, 16, envs, pairs, i, count);
     double b = 0., a = 0.;
     if (i < count) {
         int ij = pairs[i];

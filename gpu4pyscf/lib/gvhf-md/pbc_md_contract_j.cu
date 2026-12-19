@@ -69,7 +69,7 @@ inline void iter_Rt_n(double *Rt, double rx, double ry, double rz, int l,
 
 // gout_pattern = ((li == 0) << 3) | ((lj == 0) << 2) | ((lk == 0) << 1) | (ll == 0);
 __global__
-void pbc_md_j_kernel(RysIntEnvVars envs, JKMatrix jmat, MDBoundsInfo bounds,
+void pbc_md_j_kernel(RysIntEnvVars envs, MDMatrix jmat, MDBoundsInfo bounds,
                      float *q_cond_ij, float *q_cond_kl,
                      int threadsx, int threadsy, int tilex, int tiley,
                      int rt2_off, int efg_off)
@@ -237,7 +237,7 @@ void pbc_md_j_kernel(RysIntEnvVars envs, JKMatrix jmat, MDBoundsInfo bounds,
             double theta = aij * akl / (aij + akl);
             if (gout_id == 0) {
                 double omega = jmat.omega;
-                boys_fn(gamma_inc, theta, rr, omega, fac/(aij*akl*sqrt(aij+akl)),
+                boys_fn(jmat.boys, gamma_inc, theta, rr, omega, fac/(aij*akl*sqrt(aij+akl)),
                         order, 0, nsq_per_block);
                 Rt[0] = gamma_inc[order*nsq_per_block];
             }
@@ -323,7 +323,7 @@ int PBC_build_j(double *vj, double *dm, int n_dm,
                 int *pair_ij_loc, int *pair_kl_loc,
                 float *qd_ij_max, float *qd_kl_max,
                 float *q_cond_ij, float *q_cond_kl, float cutoff,
-                int *atm, int natm, int *bas, int nbas, double *env, cudaStream_t stream)
+                int *atm, int natm, int *bas, int nbas, double *env, const BoysTaylor *boys, cudaStream_t stream)
 {
     int ish0 = shls_slice[0];
     int jsh0 = shls_slice[2];
@@ -379,7 +379,7 @@ int PBC_build_j(double *vj, double *dm, int n_dm,
     const int rt2_off = offset_for_Rt2_idx(lij, lkl);
     const int efg_off = offset_for_Rt2_idx(0, lkl);
     for (int i_dm = 0; i_dm < n_dm; ++i_dm) {
-        JKMatrix jmat = {vj+i_dm*dm_size, NULL, dm+i_dm*dm_size, n_dm, 0, omega};
+        MDMatrix jmat = {vj+i_dm*dm_size, dm+i_dm*dm_size, n_dm, omega, boys};
         if (1){//!pbc_md_j_unrolled(envs, &jmat, &bounds, omega)) {
             bounds.qd_ij_max = qd_ij_max + qd_offset_for_threads(npairs_ij, threads_ij);
             bounds.qd_kl_max = qd_kl_max + qd_offset_for_threads(npairs_kl, threads_kl);

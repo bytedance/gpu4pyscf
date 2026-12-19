@@ -343,7 +343,7 @@ void _dot_aux(double& out, double *Rt, double *auxvec,
 }
 
 template <int LK, int RT_SIZE> __device__ inline
-void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
+void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
                                int *shl_pair_offsets, uint32_t *bas_ij_idx,
                                int *pair_ij_loc, int *nsp_lookup)
 {
@@ -437,7 +437,7 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
                 if (pair_ij >= shl_pair1) {
                     fac = 0;
                 }
-                boys_fn(gamma_inc, theta, rr, jk.omega, fac, order, 0, nsp_per_block);
+                boys_fn(jk.boys, gamma_inc, theta, rr, jk.omega, fac, order, 0, nsp_per_block);
                 Rt[0] = gamma_inc[order*nsp_per_block];
                 if (order >= 1) {
                     double _Rt_0 = Rt[0];
@@ -558,7 +558,7 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, JKMatrix& jk,
 }
 
 __global__ static
-void contract_int3c2e_kernel(RysIntEnvVars envs, JKMatrix jk,
+void contract_int3c2e_kernel(RysIntEnvVars envs, MDMatrix jk,
                              int *shl_pair_offsets, uint32_t *bas_ij_idx,
                              int *pair_ij_loc, int *nsp_lookup)
 {
@@ -580,7 +580,7 @@ void contract_int3c2e_kernel(RysIntEnvVars envs, JKMatrix jk,
 // by a single thread; picked per LK to match the nsp_per_block/Rt_stride
 // combinations produced by the host-side sizing formula in j_engine_3c2e.py.
 template <int LK, int IJ_SIZE, int RT_SIZE> __device__ inline
-void unroll_contract_auxvec(RysIntEnvVars& envs, JKMatrix& jk,
+void unroll_contract_auxvec(RysIntEnvVars& envs, MDMatrix& jk,
                             int *shl_pair_offsets, int *ksh_offsets,
                             uint32_t *bas_ij_idx, int *pair_ij_loc,
                             int *aux_loc, int *nsp_lookup)
@@ -679,7 +679,7 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, JKMatrix& jk,
                 if (pair_ij >= shl_pair1) {
                     fac = 0;
                 }
-                boys_fn(gamma_inc, theta, rr, jk.omega, fac, order, 0, nsp_per_block);
+                boys_fn(jk.boys, gamma_inc, theta, rr, jk.omega, fac, order, 0, nsp_per_block);
                 Rt[0] = gamma_inc[order*nsp_per_block];
                 if (order >= 1) {
                     double _Rt_0 = Rt[0];
@@ -768,7 +768,7 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, JKMatrix& jk,
 }
 
 __global__ static
-void contract_auxvec_kernel(RysIntEnvVars envs, JKMatrix jk,
+void contract_auxvec_kernel(RysIntEnvVars envs, MDMatrix jk,
                             int *shl_pair_offsets, int *ksh_offsets,
                             uint32_t *bas_ij_idx, int *pair_ij_loc,
                             int *aux_loc, int *nsp_lookup)
@@ -794,10 +794,10 @@ int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int naux,
                         RysIntEnvVars *envs, int shm_size,
                         int nbatches_shl_pair, int nksh,
                         int *shl_pair_offsets, uint32_t *bas_ij_idx,
-                        int *pair_ij_loc, int *nsp_lookup, double omega, cudaStream_t stream)
+                        int *pair_ij_loc, int *nsp_lookup, double omega, const BoysTaylor *boys, cudaStream_t stream)
 {
     assert(n_dm == 1);
-    JKMatrix jk = {vj, NULL, dm, n_dm, 0, omega};
+    MDMatrix jk = {vj, dm, n_dm, omega, boys};
     cudaFuncSetAttribute(contract_int3c2e_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     auto threads = make_block(THREADS, 1);
     auto blocks = make_grid(nksh, nbatches_shl_pair);
@@ -817,10 +817,10 @@ int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int naux,
                             int nbatches_shl_pair, int nbatches_ksh,
                             int *shl_pair_offsets, int *ksh_offsets,
                             uint32_t *bas_ij_idx, int *pair_ij_loc, int *aux_loc,
-                            int *nsp_lookup, double omega, cudaStream_t stream)
+                            int *nsp_lookup, double omega, const BoysTaylor *boys, cudaStream_t stream)
 {
     assert(n_dm == 1);
-    JKMatrix jk = {vj, NULL, auxvec, n_dm, 0, omega};
+    MDMatrix jk = {vj, auxvec, n_dm, omega, boys};
     cudaFuncSetAttribute(contract_auxvec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
     auto threads = make_block(THREADS, 1);
     auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);

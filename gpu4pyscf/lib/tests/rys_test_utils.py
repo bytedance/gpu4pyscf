@@ -22,6 +22,14 @@ _module = cp.RawModule(code=(_lib / 'tests/rys_test.cu').read_text(), backend='n
                        options=('-std=c++17', f'-I{_lib}', f'-I{_lib}/compat'))
 
 
+def eval_boys(table, order, x):
+    out = cp.empty((order + 1, x.size))
+    kernel = _module.get_function('eval_boys_test')
+    kernel(((x.size + 127)//128,), (128,),
+           (np.uintp(table.value), np.int32(order), np.int32(x.size), cp.asarray(x), out))
+    return out.get()
+
+
 def eval_rys(desc, n, x):
     rw = cp.empty((x.size, n, 2))
     kernel = _module.get_function('eval_rys_test')

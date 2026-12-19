@@ -15,8 +15,26 @@
 import numpy as np
 import pytest
 from scipy.special import gamma, gammainc, hyp1f1
-from gpu4pyscf.lib.rys import _get_rys_table
-from gpu4pyscf.lib.tests.rys_test_utils import eval_rys
+from gpu4pyscf.lib.rys import _get_boys_table, _get_rys_table
+from gpu4pyscf.lib.tests.rys_test_utils import eval_boys, eval_rys
+
+
+def test_boys_table():
+    table = _get_boys_table()
+    regular = _get_rys_table().table
+    assert table.value != regular
+    assert _get_boys_table().value == table.value
+    for order in range(17):
+        # Cover every cell, both sides of the asymptotic cutoff and the tail.
+        cut = 44. + 2*order
+        x = np.r_[np.arange(64*cut) / 64., np.nextafter(cut, 0.), cut,
+                  np.nextafter(cut, np.inf), 100., 1e4]
+        values = eval_boys(table, order, x)
+        a = order + .5
+        ref = .5 * gamma(a) * gammainc(a, x[1:]) / x[1:]**a
+        np.testing.assert_allclose(values[-1, 1:], ref, rtol=3e-14, atol=0)
+        np.testing.assert_allclose(values[:, 0], 1. / np.arange(1, 2*order+2, 2), rtol=3e-15)
+        np.testing.assert_allclose(values[0], hyp1f1(.5, 1.5, -x), atol=2e-15, rtol=0)
 
 
 def test_regular_rys_moments():

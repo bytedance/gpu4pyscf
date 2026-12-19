@@ -24,7 +24,7 @@ from pyscf import lib, gto
 from pyscf.gto import ANG_OF, gto_norm
 from pyscf.pbc.lib.kpts_helper import is_zero
 from pyscf.pbc.scf.rsjk import estimate_ke_cutoff_for_omega
-from gpu4pyscf.lib.rys import _get_rys_table
+from gpu4pyscf.lib.rys import _get_boys_table, _get_rys_table
 from gpu4pyscf.__config__ import num_devices
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib import multi_gpu
@@ -242,6 +242,7 @@ class PBCJMatrixOpt:
 
             timing_collection = _TimingCollector(log.timer_debug1)
             kern_counts = 0
+            boys = _get_boys_table()
             kern = libvhf_md.PBC_build_j
             rys_envs = self.rys_envs
 
@@ -277,7 +278,7 @@ class PBCJMatrixOpt:
                     supmol._atm.ctypes, ctypes.c_int(supmol.natm),
                     supmol._bas.ctypes, ctypes.c_int(supmol.nbas),
                     supmol._env.ctypes,
-                    ctypes.c_void_p(stream.ptr))
+                    boys, ctypes.c_void_p(stream.ptr))
                 llll = f'({l_symb[i]}{l_symb[j]}|{l_symb[k]}{l_symb[l]})'
                 if err != 0:
                     raise RuntimeError(f'PBC_build_j kernel for {llll} failed')

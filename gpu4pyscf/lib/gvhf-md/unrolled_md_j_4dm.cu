@@ -5,7 +5,7 @@
 #include "gvhf-md/md_j.cuh"
 
 #define KERNEL_ARGS \
-    RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds, \
+    RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds, \
     float *q_cond_ij, float *q_cond_kl, int dm_size
 
 #define KERNEL_SETUP() \
@@ -192,7 +192,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 0, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 0, 0, 256);
             if (remaining_n_dm == 1) {
             vj_kl[0] = 0.;
             vj_kl[0] += gamma_inc[0*256] * dm_ij_cache[0];
@@ -485,7 +485,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 1, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 1, 0, 256);
             if (remaining_n_dm == 1) {
             vj_kl[0] = 0.;
             vj_kl[0] += gamma_inc[0*256] * dm_ij_cache[0];
@@ -863,7 +863,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 2, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 2, 0, 256);
             if (remaining_n_dm == 1) {
             vj_kl[0] = 0.;
             vj_kl[0] += gamma_inc[0*256] * dm_ij_cache[0];
@@ -1621,7 +1621,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 2, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 2, 0, 256);
             if (remaining_n_dm == 1) {
             vj_kl[0] = 0.;
             vj_kl[0] += gamma_inc[0*256] * dm_ij_cache[0];
@@ -2148,7 +2148,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 3, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 3, 0, 256);
             if (remaining_n_dm == 1) {
             vj_kl[0] = 0.;
             vj_kl[0] += gamma_inc[0*256] * dm_ij_cache[0];
@@ -3181,7 +3181,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 4, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 4, 0, 256);
             if (remaining_n_dm == 1) {
             vj_kl[0] = 0.;
             vj_kl[0] += gamma_inc[0*256] * dm_ij_cache[0];
@@ -5344,7 +5344,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 3, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 3, 0, 256);
             if (remaining_n_dm == 1) {
             vj_kl[0] = 0.;
             vj_kl[0] += gamma_inc[0*256] * dm_ij_cache[0];
@@ -5988,7 +5988,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 4, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 4, 0, 256);
             if (remaining_n_dm == 1) {
             {
             vj_kl[0] = 0.;
@@ -7877,7 +7877,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 4, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 4, 0, 256);
             if (remaining_n_dm == 1) {
             vj_kl[0] = 0.;
             vj_kl[0] += gamma_inc[0*256] * dm_ij_cache[0];
@@ -8456,7 +8456,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 5, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 5, 0, 256);
             if (remaining_n_dm == 1) {
             {
             vj_kl[0] = 0.;
@@ -10090,7 +10090,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             double omega = jk.omega;
-            boys_fn(gamma_inc, theta, rr, omega, fac, 5, 0, 256);
+            boys_fn(jk.boys, gamma_inc, theta, rr, omega, fac, 5, 0, 256);
             if (remaining_n_dm == 1) {
             {
             vj_kl[0] = 0.;
@@ -10997,7 +10997,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
     }
 } }
 
-int md_j_4dm_unrolled(RysIntEnvVars *envs, JKMatrix *jk, MDBoundsInfo *bounds,
+int md_j_4dm_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                       float *q_cond_ij, float *q_cond_kl, double omega, int dm_size, cudaStream_t stream)
 {
     int li = bounds->li;

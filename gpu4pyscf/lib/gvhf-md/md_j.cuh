@@ -18,6 +18,15 @@
 
 #include "warp_size.h"
 
+struct BoysTaylor;
+struct MDMatrix {
+    double *vj;
+    double *dm;
+    int n_dm;
+    double omega;
+    const BoysTaylor *boys;
+};
+
 // Lane mask of a group of threadsx lanes for __shfl_down_sync. The group can
 // start at lane 32 or above on 64-wide wavefronts, which needs a 64-bit mask.
 #if WARP_SIZE == 64
@@ -88,16 +97,14 @@ static inline auto md_j_grid(int nij, int nkl)
     return make_grid(nij, (nkl + nz - 1) / nz, nz);
 }
 
-// Stage the product center and either the inverse square root of the
-// exponent or its square and cube for the unrolled quartet prefactors.
-template<bool powers=false>
-__device__ static inline void load_pair(double *cache, int stride, RysIntEnvVars envs,
+// Cache the product center, 1/(ai+aj) and 1/(ai+aj)^(3/2).
+__device__ static inline void cache_pair_data(double *cache, int stride, RysIntEnvVars envs,
                                  int *pairs, int task, int npairs)
 {
     if (task >= npairs) {
         cache[0] = cache[stride] = cache[2*stride] = 2e5;
         cache[3*stride] = 1.;
-        if (powers) cache[4*stride] = 0.; // zero prefactor for padded lanes
+        cache[4*stride] = 0.; // zero prefactor for padded lanes
         return;
     }
     int ij = pairs[task];
@@ -108,13 +115,14 @@ __device__ static inline void load_pair(double *cache, int stride, RysIntEnvVars
     double *ri = envs.env + bi[PTR_BAS_COORD];
     double *rj = envs.env + bj[PTR_BAS_COORD];
     double p = rsqrt(ai + aj);
-    double weight = aj * (p * p);
+    double p2 = p * p;
+    double weight = aj * p2;
 #pragma unroll
     for (int d = 0; d < 3; ++d) {
         cache[d*stride] = ri[d] + weight * (rj[d] - ri[d]);
     }
-    cache[3*stride] = powers ? p*p : p;
-    if (powers) cache[4*stride] = p*p*p;
+    cache[3*stride] = p2;
+    cache[4*stride] = p2 * p;
 }
 
 int offset_for_Rt2_idx(int lij, int lkl);

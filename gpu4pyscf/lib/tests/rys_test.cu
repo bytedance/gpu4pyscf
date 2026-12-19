@@ -15,6 +15,15 @@
  */
 
 #include "rys/rsh_rys_roots.cuh"
+#include "rys/boys.cuh"
+
+extern "C" __global__ void eval_boys_test(const BoysTaylor *tables, int order, int count,
+                                          const double *x, double *out)
+{
+    setup_context();
+    int i = global_x;
+    if (i < count) boys_values(tables, out, x[i], order, i, count);
+}
 
 // Exercise the same cooperative writes as the integral kernels, with theta = 1.
 extern "C" __global__ void eval_rys_test(RysDesc desc, int n, int count,

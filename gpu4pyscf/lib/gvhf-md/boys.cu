@@ -14,28 +14,28 @@
  * limitations under the License.
  */
 
-#include "gvhf-rys/gamma_inc.cu"
+#include "rys/boys.cuh"
 
 __device__
-static void boys_fn(double *out, double theta, double rr, double omega,
+static void boys_fn(const BoysTaylor *tables, double *out, double theta, double rr, double omega,
                     double fac, int order, int thread_id, int threads)
 {
     double theta_rr = theta * rr;
     if (omega == 0) {
-        eval_gamma_inc_fn(out, theta_rr, order, thread_id, threads);
+        boys_values(tables, out, theta_rr, order, thread_id, threads);
     } else if (omega > 0) {
         double theta_fac = omega * omega / (omega * omega + theta);
-        eval_gamma_inc_fn(out, theta_fac*theta_rr, order, thread_id, threads);
+        boys_values(tables, out, theta_fac*theta_rr, order, thread_id, threads);
         double scale = sqrt(theta_fac);
         for (int n = 0 ; n <= order; ++n) {
             out[thread_id+n*threads] *= scale;
             scale *= theta_fac;
         }
     } else { // omega < 0
-        eval_gamma_inc_fn(out, theta_rr, order, thread_id, threads);
+        boys_values(tables, out, theta_rr, order, thread_id, threads);
         double theta_fac = omega * omega / (omega * omega + theta);
         double *out1 = out + threads * (order+1);
-        eval_gamma_inc_fn(out1, theta_fac*theta_rr, order, thread_id, threads);
+        boys_values(tables, out1, theta_fac*theta_rr, order, thread_id, threads);
         double scale = sqrt(theta_fac);
         for (int n = 0 ; n <= order; ++n) {
             out[thread_id+n*threads] -= scale * out1[thread_id+n*threads];

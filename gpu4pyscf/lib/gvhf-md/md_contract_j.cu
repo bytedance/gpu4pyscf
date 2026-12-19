@@ -17,9 +17,6 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
-#if defined(__CUDACC__) && !defined(__HIPCC__)
-#include <cub/cub.cuh>
-#endif
 
 #include "warp_size.h"
 #include "gvhf-rys/vhf.cuh"
@@ -72,7 +69,7 @@ inline void iter_Rt_n(double *Rt, double rx, double ry, double rz, int l,
 }
 
 __global__
-void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
+void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                      float *q_cond_ij, float *q_cond_kl,
                      int threadsx, int threadsy, int tilex, int tiley,
                      int rt2_off, int efg_off)
@@ -126,9 +123,9 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
     int npairs_ij = bounds.npairs_ij;
     int npairs_kl = bounds.npairs_kl;
     double *Rq_cache = vj_kl_cache + nf3kl*bsizey;
-    double *Rp_cache = vj_kl_cache + bsizey*(4+nf3kl);
-    double *dm_ij_cache = vj_kl_cache + bsizey*(4+nf3kl) + threadsx*4 + tx;
-    double *gamma_inc = vj_kl_cache + bsizey*(4+nf3kl) + threadsx*(4+nf3ij) + sq_id;
+    double *Rp_cache = Rq_cache + bsizey*5;
+    double *dm_ij_cache = Rp_cache + threadsx*5 + tx;
+    double *gamma_inc = Rp_cache + threadsx*(5+nf3ij) + sq_id;
     double *Rt = gamma_inc + (order+1) * nsq_per_block;
     uint16_t *Rt2_address = const_cast<uint16_t*>(pRt2_kl_ij);
     if (nf3ij * nf3kl <= RT2_IDX_CACHE_SIZE) {
@@ -149,7 +146,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
     __syncthreads();
     for (int n = t_id; n < bsizey; n += threads) {
         int task_kl = kl_block * bsizey + n;
-        load_pair(Rq_cache+n, bsizey, envs, pair_kl_mapping, task_kl, npairs_kl);
+        cache_pair_data(Rq_cache+n, bsizey, envs, pair_kl_mapping, task_kl, npairs_kl);
     }
 
     for (int batch_ij = 0; batch_ij < tilex; ++batch_ij) {
@@ -160,7 +157,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
         __syncthreads();
         if (t_id < threadsx) {
             int task_ij = task_ij0 + t_id;
-            load_pair(Rp_cache+t_id, threadsx, envs, pair_ij_mapping, task_ij, npairs_ij);
+            cache_pair_data(Rp_cache+t_id, threadsx, envs, pair_ij_mapping, task_ij, npairs_ij);
         }
         int task_ij = task_ij0 + tx;
         if (task_ij >= npairs_ij) {
@@ -204,21 +201,22 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
             double xij = Rp_cache[tx+0*threadsx];
             double yij = Rp_cache[tx+1*threadsx];
             double zij = Rp_cache[tx+2*threadsx];
-            double p = Rp_cache[tx+3*threadsx];
             double xkl = Rq_cache[sq_kl+0*bsizey];
             double ykl = Rq_cache[sq_kl+1*bsizey];
             double zkl = Rq_cache[sq_kl+2*bsizey];
-            double q = Rq_cache[sq_kl+3*bsizey];
             double xpq = xij - xkl;
             double ypq = yij - ykl;
             double zpq = zij - zkl;
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             if (gout_id == 0) {
-                double sqrt_theta = rsqrt(p*p + q*q);
+                double p2 = Rp_cache[tx+3*threadsx];
+                double q2 = Rq_cache[sq_kl+3*bsizey];
+                double p3 = Rp_cache[tx+4*threadsx];
+                double q3 = Rq_cache[sq_kl+4*bsizey];
+                double sqrt_theta = rsqrt(p2 + q2);
                 double theta = sqrt_theta * sqrt_theta;
-                double pq = p * q;
-                fac *= (pq * pq) * (pq * sqrt_theta);
-                boys_fn(gamma_inc, theta, rr, jk.omega, fac, order, 0, nsq_per_block);
+                fac *= (p3 * q3) * sqrt_theta;
+                boys_fn(jk.boys, gamma_inc, theta, rr, jk.omega, fac, order, 0, nsq_per_block);
                 Rt[0] = gamma_inc[order*nsq_per_block];
                 if (order >= 1) {
                     double _Rt_0 = Rt[0];
@@ -363,7 +361,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
 }
 
 __global__
-void md_j_4dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
+void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                      float *q_cond_ij, float *q_cond_kl,
                      int threadsx, int threadsy, int tilex, int tiley, int dm_size,
                      int rt2_off, int efg_off)
@@ -561,7 +559,7 @@ void md_j_4dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
             double rr = xpq*xpq + ypq*ypq + zpq*zpq;
             double theta = aij * akl / (aij + akl);
             if (gout_id == 0) {
-                boys_fn(gamma_inc, theta, rr, jk.omega, fac/(aij*akl*sqrt(aij+akl)),
+                boys_fn(jk.boys, gamma_inc, theta, rr, jk.omega, fac/(aij*akl*sqrt(aij+akl)),
                         order, 0, nsq_per_block);
                 Rt[0] = gamma_inc[order*nsq_per_block];
                 if (order >= 1) {
@@ -888,11 +886,11 @@ void md_j_4dm_kernel(RysIntEnvVars envs, JKMatrix jk, MDBoundsInfo bounds,
     }
 }
 
-int md_j_unrolled(RysIntEnvVars *envs, JKMatrix *jk, MDBoundsInfo *bounds,
+int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, double omega, cudaStream_t stream,
                   const float *dm32, const float *wi, const float *wk,
                   const double *gi, const double *gk);
-int md_j_4dm_unrolled(RysIntEnvVars *envs, JKMatrix *jk, MDBoundsInfo *bounds,
+int md_j_4dm_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, double omega, int dm_size, cudaStream_t stream);
 
 // Build the same hierarchy as qd_offset_for_threads in one warp per 32 pairs.
@@ -941,6 +939,17 @@ void md_qd_max_kernel(float *out, const uint32_t *pairs, const float *q_cond,
 }
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+template<int N>
+__device__ static inline double warp_prefix(double x, int lane)
+{
+#pragma unroll
+    for (int offset = 1; offset < N; offset *= 2) {
+        double prev = __shfl_up_sync(0xffffffffu, x, offset);
+        if (lane >= offset) x += prev;
+    }
+    return x;
+}
+
 // Use one ordering for both paths. Block zero accumulates the FP32
 // charge and block one the paired charge. Round only the final estimates.
 __global__ static void md_j_prefix(float *out, const double *weights,
@@ -951,16 +960,23 @@ __global__ static void md_j_prefix(float *out, const double *weights,
     // Allocate 70% of j_tol to two words and 10% to one
     // before transferring any unused two-word allowance.
     constexpr double paired = 1.75;
-    using Scan = cub::BlockScan<double, 256>;
-    __shared__ Scan::TempStorage storage;
+    constexpr int nwarps = 256 / WARP_SIZE;
+    __shared__ double totals[nwarps];
+    int lane = threadIdx_x % WARP_SIZE;
+    int warp = threadIdx_x / WARP_SIZE;
     int channel = blockIdx_x + 1;
     double base = 0.;
     for (int start = 0; start < count; start += 256) {
         int i = start + threadIdx_x;
         int k = i < count ? 3*rank[i] : 0;
         double x = i < count ? weights[k+channel] : 0.;
-        double total;
-        Scan(storage).InclusiveSum(x, x, total);
+        x = warp_prefix<WARP_SIZE>(x, lane);
+        if (lane == WARP_SIZE-1) totals[warp] = x;
+        __syncthreads();
+        // Each warp scans the eight totals to avoid another block barrier.
+        double sums = warp_prefix<nwarps>(lane < nwarps ? totals[lane] : 0., lane);
+        if (warp > 0) x += __shfl_sync(0xffffffffu, sums, warp-1);
+        double total = __shfl_sync(0xffffffffu, sums, nwarps-1);
         if (i < count) {
             double prefix = base + x;
             out[k+channel] = channel == 1 ? prefix : prefix * ((2. - paired) / paired);
@@ -1025,7 +1041,7 @@ int MD_build_j_mixed(double *vj, double *dm, int n_dm, int dm_size,
                 int *pair_ij_loc, int *pair_kl_loc,
                 float *qd_ij_max, float *qd_kl_max,
                 float *q_cond_ij, float *q_cond_kl, float cutoff,
-                int *atm, int natm, int *bas, int nbas, double *env, cudaStream_t stream,
+                int *atm, int natm, int *bas, int nbas, double *env, const BoysTaylor *boys, cudaStream_t stream,
                 const float *dm32, const float *wi, const float *wk,
                 const double *gi, const double *gk)
 {
@@ -1054,7 +1070,7 @@ int MD_build_j_mixed(double *vj, double *dm, int n_dm, int dm_size,
         NULL, cutoff};
 
     double omega = env[PTR_RANGE_OMEGA];
-    JKMatrix jk = {vj, NULL, dm, n_dm, 0, omega};
+    MDMatrix jk = {vj, dm, n_dm, omega, boys};
 
     int threads_ij = scheme[0];
     int threads_kl = scheme[1];
@@ -1128,12 +1144,12 @@ int MD_build_j(double *vj, double *dm, int n_dm, int dm_size,
                 int *pair_ij_loc, int *pair_kl_loc,
                 float *qd_ij_max, float *qd_kl_max,
                 float *q_cond_ij, float *q_cond_kl, float cutoff,
-                int *atm, int natm, int *bas, int nbas, double *env, cudaStream_t stream)
+                int *atm, int natm, int *bas, int nbas, double *env, const BoysTaylor *boys, cudaStream_t stream)
 {
     return MD_build_j_mixed(vj, dm, n_dm, dm_size, envs, scheme, shls_slice,
                             npairs_ij, npairs_kl, pair_ij_mapping, pair_kl_mapping,
                             pair_ij_loc, pair_kl_loc, qd_ij_max, qd_kl_max, q_cond_ij,
-                            q_cond_kl, cutoff, atm, natm, bas, nbas, env, stream,
+                            q_cond_kl, cutoff, atm, natm, bas, nbas, env, boys, stream,
                             NULL, NULL, NULL, NULL, NULL);
 }
 

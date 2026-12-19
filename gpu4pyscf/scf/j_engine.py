@@ -24,6 +24,7 @@ from pyscf import lib
 from pyscf.gto import ATOM_OF, ANG_OF, NPRIM_OF, PTR_EXP, PTR_COEFF, PTR_COORD
 from pyscf.scf import _vhf
 from gpu4pyscf import BACKEND, __config__
+from gpu4pyscf.lib.rys import _get_boys_table
 from gpu4pyscf.lib.cupy_helper import (
     load_library, condense, dist_matrix, transpose_sum, hermi_triu, asarray,
     ndarray)
@@ -281,6 +282,7 @@ class _VHFOpt(jk._VHFOpt):
 
             timing_collection = jk._TimingCollector(log.timer_debug1)
             kern_counts = 0
+            boys = _get_boys_table()
             kern = libvhf_md.MD_build_j
             rys_envs = self.rys_envs
             extra = ()
@@ -329,7 +331,7 @@ class _VHFOpt(jk._VHFOpt):
                     ctypes.c_float(self._log_cutoff),
                     mol._atm.ctypes, ctypes.c_int(mol.natm),
                     mol._bas.ctypes, ctypes.c_int(mol.nbas), mol._env.ctypes,
-                    ctypes.c_void_p(target.ptr), *extra)
+                    boys, ctypes.c_void_p(target.ptr), *extra)
 
                 llll = f'({l_symb[i]}{l_symb[j]}|{l_symb[k]}{l_symb[l]})'
                 if err != 0:
@@ -614,28 +616,32 @@ def _md_j_engine_quartets_scheme(ls, shm_size=SHM_SIZE, n_dm=1):
     if cache_Rt2_idx:
         shm_size -= nf3ij * nf3kl * 2
 
+    # Single-density kernels cache the center and two inverse exponent powers.
+    pair_size = 5 if n_dm == 1 else 4
+    ij_size = pair_size + nf3ij*n_dm
+    kl_size = pair_size + nf3kl*n_dm
     # Small high-angular-momentum pair lists need enough blocks to fill the GPU.
     if n_dm == 1:
         tilex = tiley = 1 if order >= 10 else 2
     else:
         tilex = 32
         # Guess number of batches for kl indices
-        tiley = (shm_size//8 - nsq*unit - (ij*4+ij*nf3ij*n_dm)) // (kl*4+kl*nf3kl*n_dm)
+        tiley = (shm_size//8 - nsq*unit - ij*ij_size) // (kl*kl_size)
         tiley = min(tilex, tiley)
         tiley = tiley // 4 * 4
         if tiley < 4:
             tiley = 4
         if li == lk and lj == ll:
             tilex = tiley
-    # vj_cache reuses the space which was used by ij*4+ij*nf3ij*n_dm+nsq*unit
+    # vj_cache reuses the ij cache and recurrence workspace.
     vj_cache_reserve = n_dm * threads - nsq*unit
-    cache_size = max(ij*4 + ij*nf3ij*n_dm, vj_cache_reserve) + kl*tiley*4 + kl*nf3kl*tiley*n_dm
+    cache_size = max(ij*ij_size, vj_cache_reserve) + kl*tiley*kl_size
     while (nsq * unit + cache_size) * 8 > shm_size:
         nsq //= 2
         assert nsq >= 1
         kl = _nearest_power2(int(nsq**.5))
         ij = nsq // kl
-        cache_size = max(ij*4 + ij*nf3ij*n_dm, vj_cache_reserve) + kl*tiley*4 + kl*nf3kl*tiley*n_dm
+        cache_size = max(ij*ij_size, vj_cache_reserve) + kl*tiley*kl_size
     gout_stride = threads // nsq
     buflen = (nsq * unit + cache_size) * 8
     if cache_Rt2_idx:

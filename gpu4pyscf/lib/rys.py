@@ -71,6 +71,20 @@ def _mixed_rys_supported(lr_factor, sr_factor):
     return .2 <= lr_factor / sr_factor <= 7.
 
 
+def _get_boys_table():
+    """Generate the Boys interpolation coefficients once per device."""
+    device = cp.cuda.runtime.getDevice()
+    with _rys_lock:
+        cache = _rys_tables.setdefault(device, {})
+        if 'boys' not in cache:
+            table = ctypes.c_void_p()
+            stream = ctypes.c_void_p(cp.cuda.get_current_stream().ptr)
+            if librys.init_boys_table(ctypes.byref(table), stream):
+                raise RuntimeError('Failed to initialize Boys table')
+            cache['boys'] = table
+        return cache['boys']
+
+
 def _get_rys_table(nroots=0, omega=0., lr_factor=None, sr_factor=None):
     """Build a launch descriptor, extending the selected 2D table as needed."""
     omega, lr_factor, sr_factor = _check_rsh_factors(None, omega, lr_factor, sr_factor)
@@ -90,19 +104,19 @@ def _get_rys_table(nroots=0, omega=0., lr_factor=None, sr_factor=None):
     device = cp.cuda.runtime.getDevice()
     with _rys_lock:
         stream = ctypes.c_void_p(cp.cuda.get_current_stream().ptr)
-        if device not in _rys_tables:
+        cache = _rys_tables.setdefault(device, {})
+        if 'regular' not in cache:
             tables = ctypes.c_void_p()
             regular = ctypes.c_void_p()
             err = librys.init_rys_table(ctypes.byref(tables), ctypes.byref(regular), stream)
             if err:
                 raise RuntimeError('Failed to initialize regular Rys table')
-            _rys_tables[device] = {
+            cache.update({
                 'tables': tables,
                 'regular': regular,
                 'sr': (None, 0),
                 'mixed': (None, None, 0),
-            }
-        cache = _rys_tables[device]
+            })
         table = cache['regular']
 
         if kind == _SR:

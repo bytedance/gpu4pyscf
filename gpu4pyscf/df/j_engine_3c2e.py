@@ -17,6 +17,7 @@ import math
 import numpy as np
 import cupy as cp
 from pyscf.gto.mole import ANG_OF, ATOM_OF, PTR_EXP, PTR_COORD, conc_env
+from gpu4pyscf.lib.rys import _get_boys_table
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib.cupy_helper import asarray, transpose_sum
 from gpu4pyscf.gto.mole import SortedGTO, PTR_BAS_COORD, RysIntEnvVars
@@ -125,6 +126,7 @@ class Int3c2eOpt:
         pair_loc = cp.asarray(self.pair_loc, dtype=np.int32)
         dm_xyz = cp.empty(dm_xyz_size)
         omega = mol.omega
+        boys = _get_boys_table()
         int3c2e_envs = self.int3c2e_envs
         vj_aux = cp.zeros((n_dm, naux))
         for i_dm in range(n_dm):
@@ -140,7 +142,7 @@ class Int3c2eOpt:
                 ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
                 ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
                 ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(omega),
+                ctypes.c_double(omega), boys,
                 ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
             if err != 0:
                 raise RuntimeError('contract_int3c2e_dm kernel failed')
@@ -190,6 +192,7 @@ class Int3c2eOpt:
 
         nao = mol.nao
         omega = mol.omega
+        boys = _get_boys_table()
         aux_xyz = cp.empty(aux_xyz_loc[-1])
         vj_xyz_size = self.pair_loc[-1]
         vj_xyz = cp.zeros((n_dm, vj_xyz_size))
@@ -221,7 +224,7 @@ class Int3c2eOpt:
                 ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
                 ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
                 ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
-                ctypes.c_double(omega),
+                ctypes.c_double(omega), boys,
                 ctypes.c_void_p(stream.ptr))
             if err != 0:
                 raise RuntimeError('contract_int3c2e_auxvec kernel failed')
