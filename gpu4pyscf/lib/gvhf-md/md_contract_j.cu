@@ -887,17 +887,23 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 }
 
 int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                  float *q_cond_ij, float *q_cond_kl, double omega, cudaStream_t stream,
+                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream);
+int md_j_mixed_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
+                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
                   const float *dm32, const float *wi, const float *wk,
                   const double *gi, const double *gk);
 int md_j_4dm_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, double omega, int dm_size, cudaStream_t stream);
 
-// Build the same hierarchy as qd_offset_for_threads in one warp per 32 pairs.
+// Match _make_tile_max_hierarchy in scf/j_engine.py, including -700 padding.
+// The batched path also gathers sorted pairs and rescales the Schwarz bounds.
+// Compute maxima of the density-weighted Schwarz bounds in log space for
+// tiles of 1, 2, 4, 8, 16 and 32 shell pairs. J kernels combine each maximum
+// with the opposite tile's Schwarz bound to screen both contraction directions.
 __global__ static
-void md_qd_max_kernel(float *out, const uint32_t *pairs, const float *q_cond,
-                      const float *dm_cond, int npairs, const MDPairGroup *groups,
-                      const int64_t *index, uint32_t *sorted, float *scaled, const float *max_dm)
+void qd_tile_max_hierarchy_kernel(float *out, const uint32_t *pairs, const float *q_cond,
+                                  const float *dm_cond, int npairs, const MDPairGroup *groups,
+                                  const int64_t *index, uint32_t *sorted, float *scaled, const float *max_dm)
 {
     setup_context();
     int i = global_x;
@@ -938,98 +944,26 @@ void md_qd_max_kernel(float *out, const uint32_t *pairs, const float *q_cond,
     }
 }
 
-#if defined(__CUDACC__) && !defined(__HIPCC__)
-template<int N>
-__device__ static inline double warp_prefix(double x, int lane)
-{
-#pragma unroll
-    for (int offset = 1; offset < N; offset *= 2) {
-        double prev = __shfl_up_sync(0xffffffffu, x, offset);
-        if (lane >= offset) x += prev;
-    }
-    return x;
-}
-
-// Use one ordering for both paths. Block zero accumulates the FP32
-// charge and block one the paired charge. Round only the final estimates.
-__global__ static void md_j_prefix(float *out, const double *weights,
-                                   const int64_t *rank, int count)
-{
-    setup_context();
-    // Shares are in units of 0.4*j_tol after AO reconstruction.
-    // Allocate 70% of j_tol to two words and 10% to one
-    // before transferring any unused two-word allowance.
-    constexpr double paired = 1.75;
-    constexpr int nwarps = 256 / WARP_SIZE;
-    __shared__ double totals[nwarps];
-    int lane = threadIdx_x % WARP_SIZE;
-    int warp = threadIdx_x / WARP_SIZE;
-    int channel = blockIdx_x + 1;
-    double base = 0.;
-    for (int start = 0; start < count; start += 256) {
-        int i = start + threadIdx_x;
-        int k = i < count ? 3*rank[i] : 0;
-        double x = i < count ? weights[k+channel] : 0.;
-        x = warp_prefix<WARP_SIZE>(x, lane);
-        if (lane == WARP_SIZE-1) totals[warp] = x;
-        __syncthreads();
-        // Each warp scans the eight totals to avoid another block barrier.
-        double sums = warp_prefix<nwarps>(lane < nwarps ? totals[lane] : 0., lane);
-        if (warp > 0) x += __shfl_sync(0xffffffffu, sums, warp-1);
-        double total = __shfl_sync(0xffffffffu, sums, nwarps-1);
-        if (i < count) {
-            double prefix = base + x;
-            out[k+channel] = channel == 1 ? prefix : prefix * ((2. - paired) / paired);
-        }
-        base += total;
-        __syncthreads();
-    }
-    if (channel == 2) {
-        // 1.4375 is the largest paired target factor in md_j_unrolled_kernel.
-        // Limit the paired allowance by the cost of all sources.
-        // Where this reduces it, every paired test already passes.
-        // Otherwise the paired prefix scale cancels the target
-        // scale, leaving exactly the chosen share for each band.
-        for (int i = threadIdx_x; i < count; i += 256) {
-            double target = weights[3*i];
-            double used = fmin(paired, target * base * (1.4375 / 0x1p20));
-            out[3*i] = target / (2. - used);
-        }
-    }
-}
-
-#endif
-
 extern "C" {
-#if defined(__CUDACC__) && !defined(__HIPCC__)
-int MD_j_prefix(float *out, const double *weights, const int64_t *rank,
-                int count, cudaStream_t stream)
-{
-    auto blocks = make_grid(2);
-    auto threads = make_block(256);
-    LAUNCH_KERNEL(md_j_prefix, blocks, threads, 0, stream, out, weights, rank, count);
-    return cudaGetLastError() != cudaSuccess;
-}
-#endif
 
-int MD_qd_max(float *out, const uint32_t *pairs, const float *q_cond,
-              const float *dm_cond, int npairs, cudaStream_t stream)
+int MD_j_screening_bounds(float *out, const uint32_t *pairs, const float *q_cond,
+                          const float *dm_cond, int npairs, cudaStream_t stream)
 {
     auto blocks = make_grid((npairs + 255)/256);
     auto threads = make_block(256);
-    LAUNCH_KERNEL(md_qd_max_kernel, blocks, threads, 0, stream,
+    LAUNCH_KERNEL(qd_tile_max_hierarchy_kernel, blocks, threads, 0, stream,
                   out, pairs, q_cond, dm_cond, npairs, nullptr, nullptr, nullptr, nullptr, nullptr);
     return cudaGetLastError() != cudaSuccess;
 }
 
-int MD_batch_qd_max(float *out, const uint32_t *pairs, const float *q_cond,
-                    const float *dm_cond, const MDPairGroup *groups, int n_groups,
-                    int max_pairs, int total, cudaStream_t stream, const int64_t *index,
-                    uint32_t *sorted, float *scaled, const float *max_dm)
+int MD_j_batch_screening_bounds(float *out, const uint32_t *pairs, const float *q_cond,
+                                const float *dm_cond, const MDPairGroup *groups, int n_groups,
+                                int max_pairs, int total, cudaStream_t stream, const int64_t *index,
+                                uint32_t *sorted, float *scaled, const float *max_dm)
 {
     auto blocks = make_grid((max_pairs + 255)/256, n_groups);
     auto threads = make_block(256);
-    LAUNCH_KERNEL(md_qd_max_kernel, blocks, threads, 0, stream,
+    LAUNCH_KERNEL(qd_tile_max_hierarchy_kernel, blocks, threads, 0, stream,
                   out, pairs, q_cond, dm_cond, total, groups, index, sorted, scaled, max_dm);
     return cudaGetLastError() != cudaSuccess;
 }
@@ -1091,8 +1025,14 @@ int MD_build_j_mixed(double *vj, double *dm, int n_dm, int dm_size,
     const int rt2_off = offset_for_Rt2_idx(lij, lkl);
     const int efg_off = offset_for_Rt2_idx(0, lkl);
     if (n_dm == 1) {
-        if (!md_j_unrolled(envs, &jk, &bounds, q_cond_ij, q_cond_kl, omega, stream,
-                           dm32, wi, wk, gi, gk)) {
+        int launched;
+        if (wi && omega == 0) {
+            launched = md_j_mixed_unrolled(&jk, &bounds, q_cond_ij, q_cond_kl,
+                                           stream, dm32, wi, wk, gi, gk);
+        } else {
+            launched = md_j_unrolled(envs, &jk, &bounds, q_cond_ij, q_cond_kl, stream);
+        }
+        if (!launched) {
             cudaFuncSetAttribute(md_j_1dm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, buflen);
             cudaError_t err = cudaGetLastError();
             if (err != cudaSuccess) {

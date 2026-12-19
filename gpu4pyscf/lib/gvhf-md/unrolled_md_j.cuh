@@ -1,0 +1,412 @@
+#pragma once
+#include <stdio.h>
+#include <type_traits>
+#include "gvhf-rys/vhf.cuh"
+#include "gvhf-md/boys.cu"
+#include "gvhf-md/md_j.cuh"
+
+template<int M>
+__device__ static void boys_unrolled(const BoysTaylor *tables, double *out, double p2, double q2, double rr,
+                                     double omega, double fac)
+{
+    // p2 and q2 are the inverse pair exponents.
+    // Beyond the final midpoint, the relative upper gamma tail is below
+    // 1.2e-16 through order nine. There theta^(n+1/2) F_n(theta*rr)
+    // depends only on rr, so cap theta to keep every lane on the same path.
+    double inv_theta = p2 + q2;
+    if (omega != 0) {
+        double s = rsqrt(inv_theta);
+        boys_fn(tables, out, s*s, rr, omega, fac*s, M, 0, 1);
+        return;
+    }
+    double sqrt_theta = rsqrt(fmax(inv_theta, rr * (1./59.984375)));
+    double theta = sqrt_theta * sqrt_theta;
+    double t = theta * rr;
+    fac *= sqrt_theta;
+    boys_taylor(tables[M], out, t, M, 1);
+#pragma unroll
+    for (int n = 0; n <= M; ++n) {
+        out[n] *= fac;
+        fac *= -2. * theta;
+    }
+}
+
+__host__ __device__ static constexpr int nf3(int l)
+{
+    return (l+1)*(l+2)*(l+3)/6;
+}
+
+// Hermite components have z varying fastest, then y, then x.
+struct Component {
+    int x, y, z;
+};
+
+template<int L>
+struct HermiteComponents {
+    Component xyz[nf3(L)];
+    __host__ __device__ constexpr HermiteComponents() : xyz{} {
+        int i = 0;
+        for (int x = 0; x <= L; ++x) {
+            for (int y = 0; y <= L-x; ++y) {
+                for (int z = 0; z <= L-x-y; ++z) {
+                    xyz[i++] = {x,y,z};
+                }
+            }
+        }
+    }
+};
+
+template<int L>
+__device__ static constexpr int addr(int x, int y, int z)
+{
+    int l = L - x;
+    return nf3(L) - nf3(l) + (l+1)*(l+2)/2 - (l-y+1)*(l-y+2)/2 + z;
+}
+
+template<int M, typename T>
+__device__ static inline void hermite_R(T *r, const T *f, T x, T y, T z)
+{
+    constexpr HermiteComponents<M> terms;
+    r[0] = f[M];
+    // Work backwards so the lower components of R^(n+1) are still live.
+#pragma unroll
+    for (int n = M-1; n >= 0; --n) {
+#pragma unroll
+        for (int i = nf3(M)-1; i > 0; --i) {
+            Component a = terms.xyz[i];
+            if (a.x + a.y + a.z > M-n) continue;
+            // Prefer a first derivative, then a second derivative, to
+            // avoid non-unit multipliers on mixed components.
+            if (a.x && (!a.y || a.x <= a.y) && (!a.z || a.x <= a.z)) {
+                r[i] = x * r[addr<M>(a.x-1, a.y, a.z)];
+                if (a.x > 1) r[i] += (a.x-1) * r[addr<M>(a.x-2, a.y, a.z)];
+            } else if (a.y && (!a.z || a.y <= a.z)) {
+                r[i] = y * r[addr<M>(a.x, a.y-1, a.z)];
+                if (a.y > 1) r[i] += (a.y-1) * r[addr<M>(a.x, a.y-2, a.z)];
+            } else {
+                r[i] = z * r[i-1];
+                if (a.z > 1) r[i] += (a.z-1) * r[i-2];
+            }
+        }
+        r[0] = f[n];
+    }
+}
+
+// Index of a first through fourth derivative along the specified axes.
+template<int L>
+__device__ static constexpr int derivative(int i, int j=-1, int k=-1, int l=-1)
+{
+    return addr<L>((i==0)+(j==0)+(k==0)+(l==0),
+                   (i==1)+(j==1)+(k==1)+(l==1),
+                   (i==2)+(j==2)+(k==2)+(l==2));
+}
+
+// Restore the factorials of repeated indices for the cubic tensor.
+__device__ static constexpr int cubic_factor(int i, int j, int k)
+{
+    return (i == j ? 2 : 1) * (1 + (i == k) + (j == k));
+}
+
+__device__ static constexpr int quartic_factor(int i, int j, int k, int l)
+{
+    return cubic_factor(i,j,k) * (1 + (i == l) + (j == l) + (k == l));
+}
+
+// Trace the two repeated indices of a cubic coefficient tensor once per pair.
+__device__ static inline void cubic_trace(double *out, const double *d, int stride)
+{
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        double a = 0.;
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            a += cubic_factor(i,j,j) * d[derivative<3>(i,j,j)];
+        out[i*stride] = a;
+    }
+}
+
+template<class T>
+__device__ static inline T third_factor() { return T(1./3.); }
+
+// Contract the source polynomial before forming the target derivatives.
+// p points from the target to the source, so odd target orders change sign.
+// For the quartic tensor Q the trace terms multiply F_2 and F_3.
+// Project Q on p one index at a time, reusing each partial derivative
+// for the next lower degree (Euler's identity for homogeneous terms).
+template<int SRC, int DST, class T>
+__device__ static inline void contract_polynomial(T *out, const T *d,
+                                                 const T *f, T x, T y, T z,
+                                                 const T *pre=nullptr, int stride=0)
+{
+    T p[3] = {x, y, z};
+    T g[3], h[3][3] = {}, cp[3][3] = {}, hp[3] = {}, cpp[3] = {};
+    T qp[3][3][3] = {}, qpp[3][3] = {}, qppp[3] = {};
+    T a = {}, b = {}, c = {}, q = {};
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        g[i] = d[derivative<SRC>(i)];
+        a += p[i] * g[i];
+        if (SRC >= 2) {
+            T trace = {}, qtrace_p = {};
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                h[i][j] = (i == j ? 2 : 1) * d[derivative<SRC>(i,j)];
+                hp[i] += h[i][j] * p[j];
+                if (SRC >= 3) {
+                    T qtrace = {};
+#pragma unroll
+                    for (int k = 0; k < 3; ++k) {
+                        T v = cubic_factor(i,j,k) * d[derivative<SRC>(i,j,k)];
+                        cp[i][j] += v * p[k];
+                        if ((SRC != 3 || !pre) && j == k) trace += v;
+                        if (SRC == 4) {
+#pragma unroll
+                            for (int l = 0; l < 3; ++l) {
+                                T u = quartic_factor(i,j,k,l) * d[derivative<SRC>(i,j,k,l)];
+                                qp[i][j][k] += u * p[l];
+                                if (k == l) qtrace += u;
+                            }
+                            qpp[i][j] += qp[i][j][k] * p[k];
+                        }
+                    }
+                    cpp[i] += cp[i][j] * p[j];
+                    if (SRC == 4) {
+                        qpp[i][j] *= .5f;
+                        qppp[i] += qpp[i][j] * p[j];
+                        cp[i][j] += .5f * qtrace;
+                        qtrace_p += p[j] * qtrace;
+                        if (i == j) b += .25f * qtrace;
+                    }
+                }
+            }
+            if (SRC == 3 && pre) trace = pre[i*stride];
+            a += .5f * h[i][i];
+            b += p[i] * (hp[i] + trace);
+            hp[i] += .5f * trace;
+            cpp[i] *= .5f;
+            if (SRC == 4) {
+                c += p[i] * (cpp[i] + .75f * qtrace_p);
+                cpp[i] += .5f * qtrace_p;
+                qppp[i] *= third_factor<T>();
+                q += p[i] * qppp[i];
+            } else {
+                c += p[i] * cpp[i];
+            }
+        }
+    }
+    b *= .5f;
+    c *= third_factor<T>();
+    q *= .25f;
+    // T_m = d(grad) F_m. Differentiate using grad F_m = p F_(m+1).
+    T t[5], w[4][3], grad[4][3];
+#pragma unroll
+    for (int m = 0; m <= DST; ++m) {
+        t[m] = d[0] * f[m] + a * f[m+1];
+        if (SRC >= 2) t[m] += b * f[m+2];
+        if (SRC >= 3) t[m] += c * f[m+3];
+        if (SRC == 4) t[m] += q * f[m+4];
+    }
+    out[0] += t[0];
+#pragma unroll
+    for (int m = 0; m < DST; ++m) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            w[m][i] = g[i] * f[m+1];
+            if (SRC >= 2) w[m][i] += hp[i] * f[m+2];
+            if (SRC >= 3) w[m][i] += cpp[i] * f[m+3];
+            if (SRC == 4) w[m][i] += qppp[i] * f[m+4];
+            grad[m][i] = p[i] * t[m+1] + w[m][i];
+            if (m == 0) out[derivative<DST>(i)] -= grad[m][i];
+        }
+    }
+    T hess[3][3][3], v[3][3][3];
+#pragma unroll
+    for (int m = 0; m < DST-1; ++m) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+#pragma unroll
+            for (int j = 0; j <= i; ++j) {
+                v[m][i][j] = h[i][j] * f[m+2];
+                if (SRC >= 3) v[m][i][j] += cp[i][j] * f[m+3];
+                if (SRC == 4) v[m][i][j] += qpp[i][j] * f[m+4];
+                T r = v[m][i][j] + p[i] * grad[m+1][j] + p[j] * w[m+1][i];
+                hess[m][i][j] = i == j ? r + t[m+1] : r;
+                if (m == 0) out[derivative<DST>(i,j)] += hess[m][i][j];
+            }
+        }
+    }
+    T third[3][3][3], dw[3][3][3], u[3][3][3];
+#pragma unroll
+    for (int m = 0; m < DST-2; ++m) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+#pragma unroll
+            for (int j = 0; j <= i; ++j) {
+#pragma unroll
+                for (int k = 0; k <= j; ++k) {
+                    T g3 = {};
+                    if (SRC >= 3) g3 = cubic_factor(i,j,k) * d[derivative<SRC>(i,j,k)] * f[m+3];
+                    if (SRC == 4) g3 += qp[i][j][k] * f[m+4];
+                    T h3 = p[j] * (p[k] * w[m+2][i] + v[m+1][i][k]) + p[k] * v[m+1][i][j];
+                    if (j == k) h3 += w[m+1][i];
+                    T r = p[i] * hess[m+1][j][k] + h3;
+                    if (i == j) r += grad[m+1][k];
+                    if (i == k) r += grad[m+1][j];
+                    if (m == 0) {
+                        out[derivative<DST>(i,j,k)] -= r + g3;
+                    } else {
+                        u[i][j][k] = g3;
+                        dw[i][j][k] = h3 + g3;
+                        third[i][j][k] = r + g3;
+                    }
+                }
+            }
+        }
+    }
+    if (DST == 4) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+#pragma unroll
+            for (int j = 0; j <= i; ++j) {
+#pragma unroll
+                for (int k = 0; k <= j; ++k) {
+#pragma unroll
+                    for (int l = 0; l <= k; ++l) {
+                        T r = p[i] * third[j][k][l] + p[j] * dw[i][k][l]
+                                 + p[k] * (p[l] * v[2][i][j] + u[i][j][l]) + p[l] * u[i][j][k];
+                        if (i == j) r += hess[1][k][l];
+                        if (i == k) r += hess[1][j][l];
+                        if (i == l) r += hess[1][j][k];
+                        if (j == k) r += p[l]*w[2][i] + v[1][i][l];
+                        if (j == l) r += p[k]*w[2][i] + v[1][i][k];
+                        if (k == l) r += v[1][i][j];
+                        if (SRC == 4) r += quartic_factor(i,j,k,l)*d[derivative<SRC>(i,j,k,l)]*f[4];
+                        out[derivative<DST>(i,j,k,l)] += r;
+                    }
+                }
+            }
+        }
+    }
+}
+
+__host__ __device__ static constexpr int ij_reduction_width(int l)
+{
+    return l >= 3 ? 8 : (l ? 4 : 1);
+}
+
+// A 16-lane row reduces C independent components. Each exchange splits
+// their ownership between the two halves and keeps the same addition tree.
+template<int C, int STRIDE = 1>
+__device__ static inline void reduce_row(double *out, double *values, int count, bool valid)
+{
+    setup_context();
+    constexpr int N = MD_J_TILE_THREADS;
+    constexpr int W = N/C;
+    int tx = threadIdx_x;
+#pragma unroll
+    for (int split = C/2; split > 0; split /= 2) {
+        int offset = W * split;
+        bool high = tx & offset;
+#pragma unroll
+        for (int i = 0; i < split; ++i) {
+            double a = values[i];
+            double b = values[i+split];
+            double send = high ? a : b;
+#ifdef USE_SYCL
+            double other = sycl::permute_group_by_xor(item.get_sub_group(), send, offset);
+#else
+            double other = __shfl_xor_sync(~lane_mask_t(0), send, offset, N);
+#endif
+            values[i] = (high ? b : a) + other;
+        }
+    }
+    double v = values[0];
+    for (int offset = W/2; offset > 0; offset /= 2) {
+        v += __shfl_down_sync(~lane_mask_t(0), v, offset, W);
+    }
+    if (valid && tx % W == 0 && tx/W < count) {
+        atomicAdd(out+STRIDE*(tx/W), v);
+    }
+}
+
+template<int LIJ, int LKL>
+static constexpr bool use_polynomial = (LIJ == 1 && LKL == 1) ||
+                                       (LIJ == 2 && (LKL == 1 || LKL == 2)) ||
+                                       (LIJ == 3 && LKL >= 2) ||
+                                       (LIJ == 4 && LKL >= 2);
+
+// Also used for batches that exceed the mixed-precision error budget.
+template<int LIJ, int LKL, int KL>
+__device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, double *vj_kl,
+        int ij_loc, int kl_loc, double p2, double q2, double x, double y, double z,
+        double fac, const double *tr_i, const double *tr_k)
+{
+    constexpr int M = LIJ + LKL;
+    constexpr int N = MD_J_TILE_THREADS;
+    constexpr HermiteComponents<LIJ> ij;
+    constexpr HermiteComponents<LKL> kl;
+    double f[2*(M+1)], r[nf3(M)];
+    boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
+    if (use_polynomial<LIJ, LKL> && jk.omega == 0) {
+        contract_polynomial<LKL, LIJ>(vj_ij, jk.dm+kl_loc, f, -x, -y, -z,
+                                      LKL == 3 ? tr_k : nullptr, KL);
+        contract_polynomial<LIJ, LKL>(vj_kl, jk.dm+ij_loc, f, x, y, z,
+                                      LIJ == 3 ? tr_i : nullptr, N);
+    } else {
+        hermite_R<M>(r, f, x, y, z);
+#pragma unroll
+        for (int i = 0; i < nf3(LIJ); ++i) {
+            Component a = ij.xyz[i];
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) {
+                Component b = kl.xyz[k];
+                double s = r[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
+                if ((b.x + b.y + b.z) & 1) s = -s;
+                vj_kl[k] += s * jk.dm[ij_loc+i];
+                vj_ij[i] += s * jk.dm[kl_loc+k];
+            }
+        }
+    }
+}
+
+template<int LKL>
+__device__ static inline void reduce_kl(double *out, double *vj_kl, bool valid_kl)
+{
+        constexpr int C = LKL >= 3 ? 16 : LKL == 2 ? 8 : LKL ? 4 : 1;
+#pragma unroll
+    for (int k = 0; k+C <= nf3(LKL); k += C) {
+        reduce_row<C>(out+k, vj_kl+k, C, valid_kl);
+    }
+    constexpr int rem = nf3(LKL) % C;
+    if constexpr (rem) {
+        constexpr int k = nf3(LKL) - rem;
+        reduce_row<(rem == 2 ? 2 : 4)>(out+k, vj_kl+k, rem, valid_kl);
+    }
+}
+
+template<int LIJ>
+__device__ static inline void reduce_ij(const MDMatrix &jk, const MDBoundsInfo &bounds,
+                                      double *Rq, double *vj_ij, int ij0, int tx, int ty)
+{
+    constexpr int N = MD_J_TILE_THREADS;
+    // Transpose the ij sums through the shared cache so the same row
+    // reduction can be used. XOR the coordinates to avoid bank conflicts.
+    constexpr int B = ij_reduction_width(LIJ);
+    bool valid = ij0+ty < bounds.npairs_ij;
+    int loc = bounds.pair_ij_loc[valid ? ij0+ty : ij0];
+#pragma unroll
+    for (int i = 0; i < nf3(LIJ); i += B) {
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < B && i+j < nf3(LIJ); ++j) {
+            Rq[ty*N+(tx^ty)+j*N*N] = vj_ij[i+j];
+        }
+        __syncthreads();
+        double v[B] = {};
+#pragma unroll
+        for (int j = 0; j < B && i+j < nf3(LIJ); ++j) {
+            v[j] = Rq[tx*N+(tx^ty)+j*N*N];
+        }
+        reduce_row<B>(jk.vj+loc+i, v, nf3(LIJ)-i, valid);
+    }
+}

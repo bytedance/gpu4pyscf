@@ -112,8 +112,7 @@ def test_j_long_range():
     mol = pyscf.M(atom=[('He', (0, 0, 0)), ('He', (0, 0, r))], unit='Bohr',
                   basis=[[0, [1., 1.]], [3, [1., 1.]]], verbose=0)
     opt = j_engine._VHFOpt(mol, direct_scf_tol=1e-12).build()
-    if j_engine.BACKEND == 'cuda':
-        assert opt._fp32_norm is not None
+    assert opt._fp32_norm is not None
     dm = cp.zeros((mol.nao, mol.nao))
     for charge in (2., 1e-5):
         dm[-7:, -7:] = cp.eye(7) * (charge / 7)
