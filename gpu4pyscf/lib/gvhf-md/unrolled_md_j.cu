@@ -1,9 +1,12 @@
 #include "gvhf-md/unrolled_md_j.cuh"
 
+// With 65536 registers per SM on A100/H100, 128 per thread leaves room
+// for two 256-thread blocks if shared memory permits. Higher orders have
+// more live intermediates, so allow the hardware limit of 255 to avoid
+// forcing spills just to fit a second block.
 template<int LIJ, int LKL, int TILEY>
 #if CUDA_VERSION >= 12040
-__global__ __maxnreg__((LIJ + LKL == 2 && LKL == 1) ? 80 :
-                       (LIJ <= 3 && LIJ + LKL <= 4) ? 128 : 255) static
+__global__ __maxnreg__(LIJ + LKL <= 2 ? 128 : 255) static
 #else
 __global__ static
 #endif
@@ -100,10 +103,22 @@ static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
 {
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int kl = TILEY*N;
+    // Five doubles per pair store the product center (x,y,z), 1/p and
+    // p^(-3/2), with PI_FAC folded into the last slot on the ij side.
     constexpr int cache = 5*(kl+N);
-    constexpr int reduction = ij_reduction_width(LIJ)*N*N;
+    // After contraction, reduce_ij reuses the pair cache to transpose
+    // one N x N array of doubles per component in the reduction group.
+    constexpr int reduction = ij_reduction_width[LIJ]*N*N;
+    // Cache the three traces sum_j D_ijj of a cubic source tensor once
+    // per pair so all partners can reuse them in polynomial contractions.
+    // LIJ + LKL     Extra doubles
+    // 3+2, 3+4      3*N       (ij)
+    // 3+3           3*(N+kl)  (both)
+    // 4+3           3*kl      (kl)
+    // other         0
     constexpr int trace_len = LIJ >= 3 && LIJ <= 4 && LKL >= 2
             ? ((LIJ == 3 ? 3*N : 0) + (LKL == 3 ? 3*kl : 0)) : 0;
+    // Contraction and reduction share storage, so reserve the larger footprint.
     constexpr int bytes = (cache + trace_len > reduction ? cache + trace_len : reduction) * sizeof(double);
     auto blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + kl-1)/kl);
     auto threads = make_block(N, N);
@@ -117,7 +132,9 @@ int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
 {
 #define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(envs, jk, bounds, q_cond_ij, q_cond_kl, stream)
     switch (bounds->lij*11 + bounds->lkl) {
-    // Supported (ij, kl) orders and the number of kl tiles per block.
+    // LAUNCH(I,K,T) processes one tile of 16 ij pairs of order I against
+    // T successive tiles of 16 kl pairs of order K. T is tuned per case.
+    // Larger T reuses ij data longer but leaves fewer independent blocks.
     LAUNCH(0, 0, 30);
     LAUNCH(1, 0, 23);
     LAUNCH(1, 1, 10);

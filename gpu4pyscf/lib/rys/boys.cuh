@@ -21,12 +21,22 @@
 
 constexpr int BOYS_MAX_ORDER = 16;
 
+// Replacing the Boys integral's upper limit of 1 by infinity drops a
+// fraction Q of the extended integral. Higher orders need larger t.
 // Q(m+1/2, t) < 3.5e-17 at this cutoff for every m from 0 through 16.
 __host__ __device__ constexpr int boys_cutoff(int m) { return 44 + 2*m; }
 constexpr int BOYS_INTERVALS = 32 * boys_cutoff(BOYS_MAX_ORDER);
 
 // F_m(x-h) = sum_n h^n F_{m+n}(x) / n!. With 32 intervals per unit,
 // |h| <= 1/64 and truncating at n = 6 costs less than 4.7e-17 relative.
+//
+// For each order m and midpoint x, coefficient n means F_{m+n}(x)/n!.
+// Field      Storage   Contents                           Used by
+// c          FP64      coefficients 0..3                  FP64
+// exp_half   FP64      exp(-x)/2 for downward recurrence  FP64
+// tail       FP32      coefficients 3..6                  all precisions
+// low        FP32      coefficients 0..2 and exp(-x)/2    plain and paired FP32
+// residual   FP32      FP64 values minus low              paired FP32
 struct BoysTaylor {
     double c[4][BOYS_INTERVALS];
     // The reduced-precision paths also need the cubic term in float.
@@ -42,7 +52,7 @@ __device__ static inline void boys_taylor(const BoysTaylor &table, double *out,
                                           double t, int order, int stride)
 {
     int i = (int)(32*t);
-    // Every midpoint is an exactly representable multiple of 1/64.
+    // Interval i has width 1/32 and exact midpoint x = i/32 + 1/64.
     double h = (i * 0.03125f + 0.015625f) - t;
     // Use the same small argument h to recover exp(-t)/2 for the recurrence.
     double coeff[7];

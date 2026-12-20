@@ -5,21 +5,26 @@
 #include "gvhf-md/boys.cu"
 #include "gvhf-md/md_j.cuh"
 
+// Last Boys grid midpoint below T = 60 (grid spacing 1/32). For orders
+// through nine the relative upper gamma tail here is below 1.2e-16.
+// Beyond this point theta^(n+1/2) F_n(theta*rr) depends only on rr
+// to this accuracy. Capping theta avoids a separate asymptotic branch.
+constexpr double MD_J_BOYS_T_CAP = 60. - 1./64.;
+
 template<int M>
 __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, double p2, double q2, double rr,
                                      double omega, double fac)
 {
     // p2 and q2 are the inverse pair exponents.
-    // Beyond the final midpoint, the relative upper gamma tail is below
-    // 1.2e-16 through order nine. There theta^(n+1/2) F_n(theta*rr)
-    // depends only on rr, so cap theta to keep every lane on the same path.
     double inv_theta = p2 + q2;
+    // The range-separated argument b*T can still be small at large T.
+    // Preserve the original theta for both arguments in boys_fn.
     if (omega != 0) {
         double s = rsqrt(inv_theta);
         boys_fn(tables, out, s*s, rr, omega, fac*s, M, 0, 1);
         return;
     }
-    double sqrt_theta = rsqrt(fmax(inv_theta, rr * (1./59.984375)));
+    double sqrt_theta = rsqrt(fmax(inv_theta, rr * (1./MD_J_BOYS_T_CAP)));
     double theta = sqrt_theta * sqrt_theta;
     double t = theta * rr;
     fac *= sqrt_theta;
@@ -101,7 +106,9 @@ __device__ static constexpr int derivative(int i, int j=-1, int k=-1, int l=-1)
                    (i==2)+(j==2)+(k==2)+(l==2));
 }
 
-// Restore the factorials of repeated indices for the cubic tensor.
+// Differentiating x^a y^b z^c restores a! b! c! when converting a
+// monomial coefficient to a tensor entry. The factors for xyz, xxy, xxx
+// are 1, 2, 6 and for xxyz, xxyy, xxxy, xxxx they are 2, 4, 6, 24.
 __device__ static constexpr int cubic_factor(int i, int j, int k)
 {
     return (i == j ? 2 : 1) * (1 + (i == k) + (j == k));
@@ -289,10 +296,12 @@ __device__ static inline void contract_polynomial(T *out, const T *d,
     }
 }
 
-__host__ __device__ static constexpr int ij_reduction_width(int l)
-{
-    return l >= 3 ? 8 : (l ? 4 : 1);
-}
+// Number of Hermite components reduced together for each ij pair.
+// A wider group uses more lanes in reduce_row but needs one N x N
+// shared-memory transpose per component. Limit the workspace to 16 KiB
+// at N = 16. For LIJ = 2, the 10 components are processed in groups of 4, 4, 2.
+//                                     LIJ   0  1  2  3  4  5  6
+static constexpr int ij_reduction_width[] = {1, 4, 4, 8, 8, 8, 8};
 
 // A 16-lane row reduces C independent components. Each exchange splits
 // their ownership between the two halves and keeps the same addition tree.
@@ -329,11 +338,46 @@ __device__ static inline void reduce_row(double *out, double *values, int count,
     }
 }
 
+// Select the contraction order for full-range FP64. The polynomial path
+// contracts the source density before taking target derivatives, avoiding
+// the full Hermite R tensor. For short contractions the setup can cost
+// more than building R once and reusing it in both directions.
+//
+// LIJ    Eligible LKL among unrolled cases
+// 1      1
+// 2      1, 2
+// 3, 4   2, 3, 4
+// other  none
+//
+// Range-separated FP64 always uses R. Among eligible cases, plain FP32
+// uses polynomials only for LIJ >= 3 and paired FP32 only for LKL >= 2.
 template<int LIJ, int LKL>
 static constexpr bool use_polynomial = (LIJ == 1 && LKL == 1) ||
                                        (LIJ == 2 && (LKL == 1 || LKL == 2)) ||
                                        (LIJ == 3 && LKL >= 2) ||
                                        (LIJ == 4 && LKL >= 2);
+
+// Reuse each signed Hermite integral for both contraction directions.
+template<int LIJ, int LKL, class T>
+__device__ static inline void contract_hermite(T *vj_ij, T *vj_kl, const T *r,
+                                               const T *dm_ij, const T *dm_kl)
+{
+    constexpr int M = LIJ + LKL;
+    constexpr HermiteComponents<LIJ> ij;
+    constexpr HermiteComponents<LKL> kl;
+#pragma unroll
+    for (int i = 0; i < nf3(LIJ); ++i) {
+        Component a = ij.xyz[i];
+#pragma unroll
+        for (int k = 0; k < nf3(LKL); ++k) {
+            Component b = kl.xyz[k];
+            T s = r[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
+            if ((b.x + b.y + b.z) & 1) s = -s;
+            vj_kl[k] += s * dm_ij[i];
+            vj_ij[i] += s * dm_kl[k];
+        }
+    }
+}
 
 // Also used for batches that exceed the mixed-precision error budget.
 template<int LIJ, int LKL, int KL>
@@ -343,8 +387,6 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
 {
     constexpr int M = LIJ + LKL;
     constexpr int N = MD_J_TILE_THREADS;
-    constexpr HermiteComponents<LIJ> ij;
-    constexpr HermiteComponents<LKL> kl;
     double f[2*(M+1)], r[nf3(M)];
     boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
     if (use_polynomial<LIJ, LKL> && jk.omega == 0) {
@@ -354,21 +396,18 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
                                       LIJ == 3 ? tr_i : nullptr, N);
     } else {
         hermite_R<M>(r, f, x, y, z);
-#pragma unroll
-        for (int i = 0; i < nf3(LIJ); ++i) {
-            Component a = ij.xyz[i];
-#pragma unroll
-            for (int k = 0; k < nf3(LKL); ++k) {
-                Component b = kl.xyz[k];
-                double s = r[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
-                if ((b.x + b.y + b.z) & 1) s = -s;
-                vj_kl[k] += s * jk.dm[ij_loc+i];
-                vj_ij[i] += s * jk.dm[kl_loc+k];
-            }
-        }
+        contract_hermite<LIJ, LKL>(vj_ij, vj_kl, r, jk.dm+ij_loc, jk.dm+kl_loc);
     }
 }
 
+// A row of 16 ij lanes reduces C kl components in parallel. Power-of-two
+// groups let reduce_row use shuffles. Only valid components reach atomicAdd.
+// LKL   nf3   Components per call
+//  0      1   1
+//  1      4   4
+//  2     10   8 + 2
+//  3     20   16 + 4
+//  4     35   16 + 16 + 3 (last group padded to 4)
 template<int LKL>
 __device__ static inline void reduce_kl(double *out, double *vj_kl, bool valid_kl)
 {
@@ -391,7 +430,7 @@ __device__ static inline void reduce_ij(const MDMatrix &jk, const MDBoundsInfo &
     constexpr int N = MD_J_TILE_THREADS;
     // Transpose the ij sums through the shared cache so the same row
     // reduction can be used. XOR the coordinates to avoid bank conflicts.
-    constexpr int B = ij_reduction_width(LIJ);
+    constexpr int B = ij_reduction_width[LIJ];
     bool valid = ij0+ty < bounds.npairs_ij;
     int loc = bounds.pair_ij_loc[valid ? ij0+ty : ij0];
 #pragma unroll

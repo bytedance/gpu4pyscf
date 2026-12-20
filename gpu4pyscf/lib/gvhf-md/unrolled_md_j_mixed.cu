@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "gvhf-md/unrolled_md_j.cuh"
 #include "gdft/ffloat.cuh"
 
@@ -52,17 +53,6 @@ __device__ static inline ffloat operator-(ffloat a) { return {-a.hi, -a.lo}; }
 __device__ static inline ffloat operator+(ffloat a, ffloat b) { return ffloat_add(a, b); }
 __device__ static inline void operator-=(ffloat &a, ffloat b) { a += -b; }
 
-// Bias the leading sums so consecutive values differ by less than a
-// factor two. Their difference is exact and one FMA recovers the
-// residual. Only the sum of the corrections is rounded to float.
-__device__ static inline void add_product(ffloat &sum, ffloat a, ffloat b)
-{
-    float next = __fmaf_rn(a.hi, b.hi, sum.hi);
-    float error = __fmaf_rn(a.hi, b.hi, __fsub_rn(sum.hi, next));
-    error = __fmaf_rn(a.hi, b.lo, error);
-    error = __fmaf_rn(a.lo, b.hi, error);
-    sum = {next, __fadd_rn(sum.lo, error)};
-}
 // Positive arguments make the rounded product-plus-add at least e.hi.
 // Recover its rounding error with an ordered sum and one more FMA.
 __device__ static inline ffloat positive_madd(ffloat a, ffloat b, ffloat e)
@@ -75,7 +65,7 @@ __device__ static inline ffloat positive_madd(ffloat a, ffloat b, ffloat e)
     return {hi, __fmaf_rn(a.lo, b.hi, lo)};
 }
 
-__device__ static inline ffloat paired_product(ffloat a, ffloat b)
+__device__ static inline ffloat paired_fp32_product(ffloat a, ffloat b)
 {
     ffloat p = ffloat_mul(a, b);
     return exact_add_ordered(p.hi, p.lo);
@@ -92,9 +82,10 @@ __device__ static inline ffloat horner(ffloat h, ffloat f, ffloat c)
     return {hi, __fadd_rn(lo, c.lo)};
 }
 
-__device__ static inline void paired_seed(const BoysTaylor &table, ffloat t, ffloat &v, ffloat &e)
+__device__ static inline void paired_fp32_seed(const BoysTaylor &table, ffloat t, ffloat &v, ffloat &e)
 {
     int i = (int)(32*t.hi);
+    // Use the exact midpoint i/32 + 1/64 and retain both parts of t in h.
     ffloat h = ffloat_add({i * 0.03125f + 0.015625f, 0.f}, {-t.hi, -t.lo});
     auto a = table.low[i];
     auto b = table.residual[i];
@@ -111,19 +102,42 @@ __device__ static inline void paired_seed(const BoysTaylor &table, ffloat t, ffl
     e = horner(h, {e3, 0.f}, {.5f, 0.f});
     e = horner(h, e, FFLOAT_ONE);
     e = horner(h, e, FFLOAT_ONE);
-    e = paired_product(e, {a.e,b.e});
+    e = paired_fp32_product(e, {a.e,b.e});
 }
 
-// For orders five through eight protect the residual of very small Boys
-// values. Undo this exact binary shift once per contracted output.
-// The order-eight far tail needs two more bits for the low word.
-// At the upper exponent limit the shifted scale stays below 2^127.
-template<int M> static constexpr int boys_shift = M == 8 ? 34 : M >= 5 ? 32 : 0;
-template<int M> static constexpr double boys_scale = double(1ULL << boys_shift<M>);
+// Multiply the Boys prefactor by 2^shift to keep small values in the
+// normal FP32 range. Undo the shift once per contracted output. Paired
+// FP32 needs more headroom for the low word, especially at order 8.
+//
+// LIJ+LKL   Paired FP32 shift   Plain FP32 shift
+// -------   -----------------   ----------------
+// 0-4               0                   0
+// 5-6              32                   0
+// 7                32                  24
+// 8                34                  24
+// 9            unsupported             22
+// At the upper exponent limit the paired scale stays below 2^127.
+__host__ __device__ static constexpr int paired_fp32_boys_shift(int order)
+{
+    if (order == 8) return 34;
+    if (order >= 5) return 32;
+    return 0;
+}
+
+// Plain FP32 needs scaling only for orders 7-9. Leave two more bits
+// of exponent range at order 9 to avoid overflow.
+__host__ __device__ static constexpr int fp32_boys_shift(int order)
+{
+    if (order == 9) return 22;
+    if (order >= 7) return 24;
+    return 0;
+}
+
+template<int M> static constexpr double paired_fp32_boys_scale = double(1ULL << paired_fp32_boys_shift(M));
 
 // Compensate the reciprocal square root with the residual of
 // 1 - x*y*y. Keep the exact low word of the rounded square.
-__device__ static inline ffloat paired_rsqrt(ffloat x, ffloat &theta)
+__device__ static inline ffloat paired_fp32_rsqrt(ffloat x, ffloat &theta)
 {
     float y = rsqrtf(x.hi);
     float p = __fmul_rn(y, y);
@@ -141,42 +155,47 @@ __device__ static inline ffloat paired_rsqrt(ffloat x, ffloat &theta)
 
 // The center differences are formed in double before the split.
 // The Hermite recurrence and the norm reuse the same words.
-__device__ static inline ffloat paired_norm(ffloat x, ffloat y, ffloat z)
+__device__ static inline ffloat paired_fp32_norm(ffloat x, ffloat y, ffloat z)
 {
     return ffloat_add(ffloat_add_unnormalized(x*x, y*y), z*z);
 }
 
 template<int M>
-__device__ static inline void boys_paired(const BoysTaylor &table, ffloat *out, ffloat inv,
+__device__ static inline void boys_paired_fp32(const BoysTaylor &table, ffloat *out, ffloat inv,
                                           ffloat rr, ffloat fac)
 {
-    ffloat cap = paired_product(rr, split_double(1./59.984375));
+    ffloat cap = paired_fp32_product(rr, split_double(1./MD_J_BOYS_T_CAP));
     ffloat theta;
-    ffloat st = paired_rsqrt(inv.hi < cap.hi ? cap : inv, theta);
-    ffloat arg = paired_product(theta, rr);
+    ffloat st = paired_fp32_rsqrt(inv.hi < cap.hi ? cap : inv, theta);
+    ffloat arg = paired_fp32_product(theta, rr);
     ffloat v, extra;
-    paired_seed(table, arg, v, extra);
+    paired_fp32_seed(table, arg, v, extra);
     out[M] = v;
 #pragma unroll
     for (int n = M-1; n >= 0; --n) {
-        v = paired_product(positive_madd(arg, v, extra), split_double(1./(n+.5)));
+        v = paired_fp32_product(positive_madd(arg, v, extra), split_double(1./(n+.5)));
         out[n] = v;
     }
-    ffloat scale = paired_product(fac, st);
+    ffloat scale = paired_fp32_product(fac, st);
     ffloat ratio = {-2.f*theta.hi, -2.f*theta.lo};
 #pragma unroll
     for (int n = 0; n <= M; ++n) {
-        out[n] = paired_product(out[n], scale);
-        if (n < M) scale = paired_product(scale, ratio);
+        out[n] = paired_fp32_product(out[n], scale);
+        if (n < M) scale = paired_fp32_product(scale, ratio);
     }
 }
 template<int M>
-__device__ static inline void boys_small(const BoysTaylor &table, float *f, float p2, float q2,
-                                         float rr, float fac)
+__device__ static inline void boys_fp32(const BoysTaylor &table, float *f, float p2, float q2,
+                                        float rr, float fac)
 {
-    float st = rsqrtf(fmaxf(p2 + q2, rr*(1.f/59.984375f)));
+    float st = rsqrtf(fmaxf(p2 + q2, rr*(1.f/float(MD_J_BOYS_T_CAP))));
     float theta = st*st;
     float t = rr*theta;
+    // The shared Boys table trades 32 intervals per unit instead of 16
+    // for one fewer FP64 Horner step (degree six instead of seven).
+    // Expanding at the midpoint i/32 + 1/64 limits |h| to 1/64, keeping
+    // degree-six relative truncation below 4.7e-17. On the same grid,
+    // cubic truncation here is below 2.6e-9, well under FP32 roundoff.
     int i = (int)(32*t);
     float h = (i*0.03125f + 0.015625f) - t;
     auto c = table.low[i];
@@ -190,7 +209,8 @@ __device__ static inline void boys_small(const BoysTaylor &table, float *f, floa
     }
     // At orders seven through nine the far tail can be subnormal.
     // Keep the small values scaled until the local sum is complete.
-    fac *= M >= 7 ? st * (M == 9 ? 0x1p22f : 0x1p24f) : st;
+    constexpr float scale = float(1U << fp32_boys_shift(M));
+    fac *= st * scale;
 #pragma unroll
     for (int n = 0; n <= M; ++n) {
         f[n] *= fac;
@@ -236,53 +256,15 @@ __device__ static inline double widen_pair(ffloat x)
     return __longlong_as_double(result + (subtract ? -bits : bits));
 }
 
-template<int M, int SRC, bool TRANSPOSE>
-__device__ static inline double paired_dot(Component a, const ffloat *r, const ffloat *d)
+template<int LIJ, int LKL>
+__device__ static inline double widen_contraction(ffloat sum)
 {
-    constexpr HermiteComponents<SRC> src;
-    if (SRC == 0) {
-        ffloat t = r[addr<M>(a.x, a.y, a.z)];
-        if (TRANSPOSE && ((a.x + a.y + a.z) & 1)) t = {-t.hi, -t.lo};
-        ffloat v = t*d[0];
-        return widen_pair<boys_shift<M>>(v);
-    }
-    float bias = 0.f;
-#pragma unroll
-    for (int j = 0; j < nf3(SRC); ++j) {
-        Component b = src.xyz[j];
-        auto t = r[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
-        bias += fabsf(t.hi) * fabsf(d[j].hi);
-    }
-    // A factor just above two preserves exact differences while
-    // limiting the rounding error in the correction sum.
-    bias *= 2.125f;
-    // Independent correction sums shorten the rounding chain on
-    // long dots. Keep one common leading word and its exact differences.
-    constexpr int G = SRC >= 5 ? 4 : 1;
-    float tails[G] = {};
-    ffloat sum = {bias, 0.f};
-#pragma unroll
-    for (int j = 0; j < nf3(SRC); ++j) {
-        Component b = src.xyz[j];
-        auto t = r[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
-        Component kl = TRANSPOSE ? a : b;
-        if ((kl.x + kl.y + kl.z) & 1) t = {-t.hi, -t.lo};
-        sum.lo = tails[j%G];
-        add_product(sum, t, d[j]);
-        tails[j%G] = sum.lo;
-    }
-#pragma unroll
-    for (int n = G/2; n; n /= 2) {
-#pragma unroll
-        for (int j = 0; j < n; ++j)
-            tails[j] = __fadd_rn(tails[j], tails[j+n]);
-    }
-    sum.lo = tails[0];
-    sum.hi -= bias;
-    constexpr int shift = boys_shift<M>;
-    // Two separate expansions are faster when both sides contract
-    // at least ten components.
-    if (SRC >= 2 && M-SRC >= 2)
+    constexpr int M = LIJ + LKL;
+    constexpr int shift = paired_fp32_boys_shift(M);
+    // For direct Hermite contractions with at least ten components on
+    // both sides (5+2 and 5+3), widening each word separately was faster.
+    // Polynomial contractions and shorter dots use the bitwise conversion.
+    if constexpr (!use_polynomial<LIJ, LKL> && LIJ >= 2 && LKL >= 2)
         return widen_float<shift>(sum.hi) + widen_float<shift>(sum.lo);
     return widen_pair<shift>(sum);
 }
@@ -335,11 +317,50 @@ __device__ static inline void get_powers(double *r, int stride, ffloat &u, ffloa
     v = {__int_as_float(__double2loint(a)), __int_as_float(__double2loint(b))};
 }
 
-template<int LIJ, int LKL, int TILEY, bool SMALL>
+// The paired-FP32 error model covers pair orders through 5 and total
+// order through 8. Among the unrolled cases, only LIJ can exceed 5.
+// Eligible batches still need to pass the precision test in both directions.
+//
+// LIJ   Eligible LKL   Excluded LKL   Reason for exclusion
+// ----  -------------  -------------  --------------------
+// 0-4   all launched   none
+// 5     0-3            4              total order 9
+// 6     none           0-3            ij pair order 6
+template<int LIJ, int LKL>
+static constexpr bool supports_paired_fp32 = LIJ <= 5 && LIJ+LKL <= 8;
+
+// Shared memory per shell pair in the FP32_ONLY=false launch (8 bytes per slot).
+// Paired batches reuse the FP64 center. Cache the split inverse powers once
+// per pair so each quartet can reuse them without repeating the conversion.
+//
+// Slots 0-4 hold the product center (x, y, z), 1/p and scale * p^(-3/2).
+//
+// supports_paired_fp32   Slot 5                   Slot 6                  Total slots
+// --------------------   -----------------------  ----------------------  -----------
+// false                  not allocated            not allocated                5
+// true                   high FP32 words of 3, 4  low FP32 words of 3, 4       7
+template<int LIJ, int LKL>
+static constexpr int fp64_pair_slots = supports_paired_fp32<LIJ, LKL> ? 7 : 5;
+
+// Register limits per thread. A cap of 128 leaves room for two 256-thread
+// blocks per SM on A100/H100. Plain FP32 reaches that limit later because
+// its intermediates are narrower. Allow up to 255 to reduce spilling.
+//
+// LIJ+LKL   FP32_ONLY=false   FP32_ONLY=true
+// -------   ---------------   --------------
+// 0-2             128              128
+// 3-4             255              128
+// 5-9             255              255
+__host__ __device__ static constexpr int register_limit(int order, bool fp32_only)
+{
+    if (order <= 2) return 128;
+    if (fp32_only && order <= 4) return 128;
+    return 255;
+}
+
+template<int LIJ, int LKL, int TILEY, bool FP32_ONLY>
 #if CUDA_VERSION >= 12040
-__global__ __maxnreg__(SMALL ? (LIJ+LKL <= 2 ? 64 : LIJ+LKL == 3 ? 80 : LIJ+LKL <= 5 || (LIJ+LKL == 6 && LKL >= 2) ? 128 : 255) :
-                       (LIJ + LKL == 2 && LKL == 1) ? 80 :
-                       (LIJ <= 3 && LIJ + LKL <= 4) ? 128 : 255) static
+__global__ __maxnreg__(register_limit(LIJ + LKL, FP32_ONLY)) static
 #else
 __global__ static
 #endif
@@ -368,15 +389,24 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
 
     // Each warp evaluates the same list of kl batches. Screen before
     // staging the centers so small density updates can skip entire blocks.
-    constexpr bool paired = LIJ <= 5 && M <= 8 && !SMALL;
+    constexpr bool enable_paired_fp32 = !FP32_ONLY && supports_paired_fp32<LIJ, LKL>;
     using Mask = std::conditional_t<(TILEY <= WARP_SIZE), lane_mask_t, uint64_t>;
-    Mask active = 0, medium = 0;
+    // Each bit represents one kl batch. The two launches partition the
+    // surviving batches so each is contracted once, in both directions.
+    //
+    // active   FP32_ONLY   paired_fp32_mask   Action for this batch
+    // ------   ---------   ----------------   ---------------------
+    // 0        either      any                Skip in this launch
+    // 1        true        any                Plain FP32
+    // 1        false       1                  Paired FP32
+    // 1        false       0                  FP64
+    Mask active = 0, paired_fp32_mask = 0;
 #pragma unroll
     for (int off = 0; off < TILEY; off += WARP_SIZE) {
         int batch = off + tid % WARP_SIZE;
         int start = kl0 + batch*N;
         bool keep = batch < TILEY && start < bounds.npairs_kl && !(same && ij0 < start);
-        bool small = false, mid = false;
+        bool use_fp32 = false, use_paired_fp32 = false;
         if (keep) {
             float a = bounds.qd_ij_max[blockIdx_x] + q_cond_kl[start];
             float b = bounds.qd_kl_max[kl_block*TILEY+batch] + q_cond_ij[ij0];
@@ -385,38 +415,42 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             // relative to its tolerance. The same precision must suit both.
             const float *ij = wi + blockIdx_x*3;
             const float *kl = wk + (kl_block*TILEY+batch)*3;
-            small = ij[0]*kl[1] < 1.f && kl[0]*ij[1] < 1.f;
-            if constexpr (paired) {
-                mid = ij[0]*kl[2] < 1.f && kl[0]*ij[2] < 1.f;
+            use_fp32 = ij[0]*kl[1] < 1.f && kl[0]*ij[1] < 1.f;
+            if constexpr (enable_paired_fp32) {
+                use_paired_fp32 = ij[0]*kl[2] < 1.f && kl[0]*ij[2] < 1.f;
             }
         }
-        if (paired) medium |= (Mask)__ballot_sync(~lane_mask_t(0), mid) << off;
-        keep &= (SMALL == small);
+        if (enable_paired_fp32)
+            paired_fp32_mask |= (Mask)__ballot_sync(~lane_mask_t(0), use_paired_fp32) << off;
+        keep &= (FP32_ONLY == use_fp32);
         lane_mask_t mask = __ballot_sync(~lane_mask_t(0), keep);
         active |= (Mask)mask << off;
     }
     if (!active) return;
 
+    // The per-pair strides must match the shared memory in launch_md_j.
     DYNAMIC_SHARED_PTR(double, Rq);
-    double *Rp = Rq + (SMALL ? 4 : paired ? 7 : 5)*KL;
+    constexpr int slots = FP32_ONLY ? 4 : fp64_pair_slots<LIJ, LKL>;
+    double *Rp = Rq + slots*KL;
     // The FP64 cubic source needs its Laplacian on every reuse of the
     // same pair. Only populate these slots when an FP64 batch survives.
-    constexpr bool traces = !SMALL && LIJ >= 3 && LIJ <= 4 && LKL >= 2;
-    double *tr_i = Rp + (SMALL ? 4 : paired ? 7 : 5)*N;
-    double *tr_k = tr_i + (traces && LIJ == 3 ? 3*N : 0);
+    constexpr bool traces = !FP32_ONLY && use_polynomial<LIJ, LKL>;
+    double *tr_i = Rp + slots*N;
+    double *tr_k = tr_i;
+    if constexpr (traces && LIJ == 3) tr_k += 3*N;
     int task_ij = ij0 + tx;
     bool valid_ij = task_ij < bounds.npairs_ij;
     int ij_loc = bounds.pair_ij_loc[valid_ij ? task_ij : ij0];
     for (int i = tid; i < KL; i += N*N) {
         if (active & (Mask(1) << (i/N))) {
-            if constexpr (SMALL) {
+            if constexpr (FP32_ONLY) {
                 stage_single(Rq+i, KL, gk, kl0+i, gi+ij0*5, 1.);
             } else {
                 stage_pair(Rq+i, KL, kl0+i, gk);
-                if (paired) stage_powers(Rq+i, KL);
+                if (enable_paired_fp32) stage_powers(Rq+i, KL);
             }
             if constexpr (traces && LKL == 3) {
-                if (!(medium & (Mask(1) << (i/N)))) {
+                if (!(paired_fp32_mask & (Mask(1) << (i/N)))) {
                     int loc = bounds.pair_kl_loc[kl0+i < bounds.npairs_kl ? kl0+i : kl0];
                     cubic_trace(tr_k+i, jk.dm+loc, KL);
                 }
@@ -425,18 +459,20 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     }
     if (ty == 0) {
         if constexpr (traces && LIJ == 3) {
-            if (active & ~medium) cubic_trace(tr_i+tx, jk.dm+ij_loc, N);
+            if (active & ~paired_fp32_mask) cubic_trace(tr_i+tx, jk.dm+ij_loc, N);
         }
-        if constexpr (SMALL) {
+        if constexpr (FP32_ONLY) {
             stage_single(Rp+tx, N, gi, task_ij, gi+ij0*5, PI_FAC);
         } else {
             stage_pair(Rp+tx, N, task_ij, gi);
             Rp[tx+4*N] *= PI_FAC;
-            if (paired) stage_powers(Rp+tx, N);
+            if (enable_paired_fp32) stage_powers(Rp+tx, N);
         }
     }
     const ffloat *dens = reinterpret_cast<const ffloat *>(dm32);
-    constexpr bool reuse = SMALL && LIJ <= 2;
+    // Keep the ij density across kl batches for up to 10 FP32 coefficients
+    // (order 2). Larger arrays increase register pressure.
+    constexpr bool reuse = FP32_ONLY && LIJ <= 2;
     float dij0[reuse ? nf3(LIJ) : 1];
     if constexpr (reuse) {
 #pragma unroll
@@ -444,8 +480,14 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             dij0[i] = dens[ij_loc+i].hi;
     }
     double vj_ij[nf3(LIJ)] = {};
-    // Pack short ket vectors into a row butterfly across successive
-    // batches. Lanes retain the output address for the vector they own.
+    // Pack short kl vectors across batches to keep more shuffle lanes busy.
+    // Each lane retains the output address for the component it owns.
+    //
+    // LKL   When to pack          Components x batches   row_width
+    // ---   -------------------   ---------------------   ---------
+    // 0     Both launches                1 x 4                4
+    // 1     FP32_ONLY or LIJ<=2          4 x 2                8
+    // All other cases go directly to reduce_kl, one batch at a time.
     constexpr int row_width = LKL == 1 ? 8 : 4;
     double rows[row_width] = {};
     int row = 0, dst = -1;
@@ -453,20 +495,28 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     // A second level of unrolling duplicates the entire angular kernel
     // for each surviving batch and can spill the per-thread sums.
 #pragma unroll 1
-    for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1, medium >>= 1) {
+    for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1, paired_fp32_mask >>= 1) {
         if (!(active & 1)) continue;
         int start = kl0 + batch*N;
         int task_kl = start + ty;
         bool valid_kl = task_kl < bounds.npairs_kl;
         int kl_loc = bounds.pair_kl_loc[valid_kl ? task_kl : kl0];
         int j = batch*N + ty;
+        // When both sides use the same pair list, each quartet updates
+        // both outputs. Apply the same symmetry factor in all precisions.
+        //
+        // Pair indices       Factor   Reason
+        // ----------------   ------   ---------------------------------
+        // task_ij < task_kl     0     Handled by the transposed quartet
+        // task_ij = task_kl    1/2    Both updates reach the same pair
+        // task_ij > task_kl     1     Keep both updates
         double fac = 0.;
-        float small_fac = 0.f;
-        if constexpr (SMALL) {
-            small_fac = __int_as_float(__double2loint(Rp[tx+3*N])) *
-                        __int_as_float(__double2loint(Rq[j+3*KL]));
-            if (same && task_ij <= task_kl) small_fac *= task_ij < task_kl ? 0.f : .5f;
-        } else if (!paired || !(medium & 1)) {
+        float fp32_fac = 0.f;
+        if constexpr (FP32_ONLY) {
+            fp32_fac = __int_as_float(__double2loint(Rp[tx+3*N])) *
+                       __int_as_float(__double2loint(Rq[j+3*KL]));
+            if (same && task_ij <= task_kl) fp32_fac *= task_ij < task_kl ? 0.f : .5f;
+        } else if (!enable_paired_fp32 || !(paired_fp32_mask & 1)) {
             fac = Rp[tx+4*N] * Rq[j+4*KL];
             if (same) {
                 if (task_ij == task_kl) fac *= .5;
@@ -477,15 +527,26 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
         double y = Rp[tx+N] - Rq[j+KL];
         double z = Rp[tx+2*N] - Rq[j+2*KL];
         double vj_kl[(nf3(LKL)+3)/4*4] = {};
+        // For short dots, forming the source polynomial can cost more than
+        // it saves. The crossover depends on the arithmetic used for the dot.
+        // Hermite forms R first. Polynomial contracts the source density first.
+        //
+        // LIJ    LKL    Plain FP32   Paired FP32   FP64
+        // ----   ----   ----------   -----------   ----------
+        // 1-2    1      Hermite      Hermite       Polynomial
+        // 2      2      Hermite      Polynomial    Polynomial
+        // 3-4    2-4    Polynomial   Polynomial    Polynomial
+        // All other     Hermite      Hermite       Hermite
+        // The paired column applies only where supports_paired_fp32 is true.
         constexpr bool polynomial = use_polynomial<LIJ, LKL>;
-        if constexpr (SMALL) {
+        if constexpr (FP32_ONLY) {
             float xx = center_difference(Rp[tx], Rq[j]);
             float yy = center_difference(Rp[tx+N], Rq[j+KL]);
             float zz = center_difference(Rp[tx+2*N], Rq[j+2*KL]);
             float ff[M+1];
             float p2 = __int_as_float(__double2hiint(Rp[tx+3*N]));
             float q2 = __int_as_float(__double2hiint(Rq[j+3*KL]));
-            boys_small<M>(jk.boys[M], ff, p2, q2, xx*xx+yy*yy+zz*zz, small_fac);
+            boys_fp32<M>(jk.boys[M], ff, p2, q2, xx*xx+yy*yy+zz*zz, fp32_fac);
             float vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
             if constexpr (polynomial && LIJ >= 3 && LKL >= 2) {
                 float dij[nf3(LIJ)], dkl[nf3(LKL)];
@@ -511,44 +572,45 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
                     }
                 }
             }
+            constexpr int shift = fp32_boys_shift(M);
 #pragma unroll
-            for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_float<(M == 9 ? 22 : M >= 7 ? 24 : 0)>(vij[i]);
+            for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_float<shift>(vij[i]);
 #pragma unroll
-            for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_float<(M == 9 ? 22 : M >= 7 ? 24 : 0)>(vkl[k]);
-        } else if (paired && (medium & 1)) {
+            for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_float<shift>(vkl[k]);
+        } else if (enable_paired_fp32 && (paired_fp32_mask & 1)) {
             ffloat fs[M+1];
             ffloat xx = split_double(x), yy = split_double(y), zz = split_double(z);
             ffloat a, b, p, q;
             get_powers(Rp+tx, N, a, p);
             get_powers(Rq+j, KL, b, q);
-            ffloat scale = paired_product(p, q);
-            float weight = boys_scale<M>;
+            ffloat scale = paired_fp32_product(p, q);
+            float weight = paired_fp32_boys_scale<M>;
             if (same && task_ij <= task_kl) weight *= task_ij < task_kl ? 0.f : .5f;
             scale = {scale.hi*weight, scale.lo*weight};
-            boys_paired<M>(jk.boys[M], fs, ffloat_add(a, b), paired_norm(xx,yy,zz), scale);
+            boys_paired_fp32<M>(jk.boys[M], fs, ffloat_add(a, b), paired_fp32_norm(xx,yy,zz), scale);
+            ffloat vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
+            // With a linear kl pair, each ij output needs only four terms.
+            // Polynomial setup cost outweighed the savings for 3+1 and 4+1.
             if constexpr (polynomial && LKL >= 2) {
-                ffloat vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
                 contract_polynomial<LKL, LIJ>(vij, dens+kl_loc, fs, -xx, -yy, -zz);
                 contract_polynomial<LIJ, LKL>(vkl, dens+ij_loc, fs, xx, yy, zz);
-#pragma unroll
-                for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_pair<boys_shift<M>>(vij[i]);
-#pragma unroll
-                for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_pair<boys_shift<M>>(vkl[k]);
             } else {
                 ffloat rs[nf3(M)];
                 hermite_R<M>(rs, fs, xx, yy, zz);
-#pragma unroll
-                for (int i = 0; i < nf3(LIJ); ++i)
-                    vj_ij[i] += paired_dot<M, LKL, false>(ij.xyz[i], rs, dens+kl_loc);
-#pragma unroll
-                for (int k = 0; k < nf3(LKL); ++k)
-                    vj_kl[k] = paired_dot<M, LIJ, true>(kl.xyz[k], rs, dens+ij_loc);
+                contract_hermite<LIJ, LKL>(vij, vkl, rs, dens+ij_loc, dens+kl_loc);
             }
+#pragma unroll
+            for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_contraction<LIJ, LKL>(vij[i]);
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_contraction<LIJ, LKL>(vkl[k]);
         } else {
             contract_fp64<LIJ, LKL, KL>(jk, vj_ij, vj_kl, ij_loc, kl_loc,
                     Rp[tx+3*N], Rq[j+3*KL], x, y, z, fac, tr_i+tx, tr_k+j);
         }
-        if (LKL == 0 || (LKL == 1 && (SMALL || LIJ <= 2))) {
+        // Buffering eight doubles for LKL=1 competes with the larger
+        // paired/FP64 ij accumulators above order 2. Reduce those batches
+        // individually, as we do for longer kl vectors.
+        if (LKL == 0 || (LKL == 1 && (FP32_ONLY || LIJ <= 2))) {
             constexpr int components = LKL == 1 ? 4 : 1;
             constexpr int vectors = row_width / components;
 #pragma unroll
@@ -563,6 +625,8 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
                 int k = tx / (N/row_width) % components;
                 dst = valid_kl ? kl_loc + k : -1;
             }
+            // active shifts right after each batch. A mask of 1 means
+            // this is the last live batch, so flush even a partial row.
             if (++row == vectors || active == 1) {
                 reduce_row<row_width, 0>(jk.vj+(dst >= 0 ? dst : 0), rows, row_width, dst >= 0);
                 row = 0;
@@ -575,6 +639,26 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     reduce_ij<LIJ>(jk, bounds, Rq, vj_ij, ij0, tx, ty);
 }
 
+// Reuse ij data across many cheap low-order batches and distribute
+// expensive high-order batches over more blocks. Each batch has 16 kl pairs.
+//
+// LIJ+LKL   Batches per block   Max kl pairs per block
+// -------   -----------------   ----------------------
+// 0-3              32                    512
+// 4-5              16                    256
+// 6-7               8                    128
+// 8-9               4                     64
+static constexpr int fp32_kl_batches(int order)
+{
+    if (order <= 3) return 32;
+    if (order <= 5) return 16;
+    if (order <= 7) return 8;
+    return 4;
+}
+
+// Both launches screen the same N x N batches of shell pairs. Each surviving
+// batch belongs to exactly one launch. Separating plain FP32 lets it use
+// fewer registers and a different number of kl batches per block.
 template<int LIJ, int LKL, int TILEY>
 static int launch_md_j(MDMatrix *jk, MDBoundsInfo *bounds,
                        float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
@@ -583,22 +667,57 @@ static int launch_md_j(MDMatrix *jk, MDBoundsInfo *bounds,
 {
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int kl = TILEY*N;
-    constexpr int slots = LIJ <= 5 && LIJ+LKL <= 8 ? 7 : 5;
-    constexpr int cache = slots*(kl+N);
-    constexpr int reduction = ij_reduction_width(LIJ)*N*N;
-    constexpr int trace_len = LIJ >= 3 && LIJ <= 4 && LKL >= 2
-            ? ((LIJ == 3 ? 3*N : 0) + (LKL == 3 ? 3*kl : 0)) : 0;
-    constexpr int bytes = (cache + trace_len > reduction ? cache + trace_len : reduction) * sizeof(double);
+    // First launch (FP32_ONLY=false). Each pair has five FP64 slots.
+    // Paired FP32 reuses the center and caches the split inverse powers.
+    // P is the Gaussian product center, p the sum of the two exponents.
+    // In both launches, scale is PI_FAC for ij and 1 for kl.
+    //
+    // Slot   Contents per pair                       Required by
+    // ----   -------------------------------------   -----------
+    // 0-2    P.x, P.y, P.z                           Both paths
+    // 3      1/p                                     FP64
+    // 4      scale * p^(-3/2)                        FP64
+    // 5      High FP32 words of slots 3 and 4        Paired FP32
+    // 6      Low FP32 words of slots 3 and 4         Paired FP32
+    constexpr int cache = fp64_pair_slots<LIJ, LKL>*(kl+N);
+    // FP64 polynomial contraction reuses the three components of sum_j D_ijj
+    // across quartets. Reserve three extra doubles per cubic pair.
+    // LIJ + LKL     ij side     kl side
+    // ---------     -------     -------
+    // 3+2, 3+4      3*N         0
+    // 3+3           3*N         3*kl
+    // 4+3           0           3*kl
+    // Other         0           0
+    constexpr int ij_trace = use_polynomial<LIJ, LKL> && LIJ == 3 ? 3*N : 0;
+    constexpr int kl_trace = use_polynomial<LIJ, LKL> && LKL == 3 ? 3*kl : 0;
+
+    // bytes is the dynamic shared memory per block. During contraction the
+    // pair cache and both traces coexist. Once all threads finish using them,
+    // reduce_ij reuses the same memory to transpose one N x N array per
+    // component. Allocate the larger workspace, converting doubles to bytes.
+    constexpr int reduction = ij_reduction_width[LIJ]*N*N;
+    constexpr int bytes = std::max(cache + ij_trace + kl_trace, reduction) * sizeof(double);
     auto blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + kl-1)/kl);
     auto threads = make_block(N, N);
     LAUNCH_KERNEL((md_j_mixed_unrolled_kernel<LIJ, LKL, TILEY, false>), blocks, threads, bytes, stream,
                   *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, gi, gk);
-    constexpr int M = LIJ + LKL;
-    constexpr int tile = M <= 3 ? 32 : M <= 5 ? 16 : M <= 7 ? 8 : 4;
+
+    // Second launch (FP32_ONLY=true) uses its own tuned kl batch count.
+    constexpr int tile = fp32_kl_batches(LIJ + LKL);
     constexpr int width = tile*N;
     blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + width-1)/width);
+    // stage_single stores coordinates relative to the first ij center.
+    // Keeping both words preserves small differences between centers.
+    //
+    // Slot   Upper FP32 word        Lower FP32 word
+    // ----   --------------------   --------------------
+    // 0      Relative P.x, high     Relative P.x, low
+    // 1      Relative P.y, high     Relative P.y, low
+    // 2      Relative P.z, high     Relative P.z, low
+    // 3      1/p                    scale * p^(-3/2)
+    // The FP32 launch reuses the packed cache for the same reduction.
     constexpr int packed = 4*(width+N);
-    constexpr int short_bytes = (packed > reduction ? packed : reduction) * sizeof(double);
+    constexpr int short_bytes = std::max(packed, reduction) * sizeof(double);
     LAUNCH_KERNEL((md_j_mixed_unrolled_kernel<LIJ, LKL, tile, true>), blocks, threads, short_bytes, stream,
                   *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, gi, gk);
     return 1;
@@ -609,9 +728,11 @@ int md_j_mixed_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
                   const float *dm32, const float *wi, const float *wk,
                   const double *gi, const double *gk)
 {
+    // A stride of 11 gives each supported (LIJ,LKL) a unique switch key.
+    // T is the tuned kl batch count for the paired/FP64 launch only.
+    // Unlisted orders fall back to the general kernel in MD_build_j_mixed.
 #define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(jk, bounds, q_cond_ij, q_cond_kl, stream, dm32, wi, wk, gi, gk)
     switch (bounds->lij*11 + bounds->lkl) {
-    // Supported (ij, kl) orders and the number of kl tiles per block.
     LAUNCH(0, 0, 30);
     LAUNCH(1, 0, 23);
     LAUNCH(1, 1, 10);
@@ -649,7 +770,7 @@ int md_j_mixed_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
 __global__ static
 void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
                     const int *pair_loc, const double *dm_xyz, const double *scaled_ao_norm,
-                    const MDPairGroup *pair_groups, ffloat *dm_paired, double *pair_data)
+                    const MDPairGroup *pair_groups, ffloat *dm_paired_fp32, double *pair_data)
 {
     setup_context();
     const MDPairGroup &group = pair_groups[blockIdx_y];
@@ -677,6 +798,14 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
             dist2 += delta*delta;
             max_dist = fmax(max_dist, fabs(delta));
         }
+        // Precision selection needs the magnitudes of the Hermite terms
+        // before cancellation. A small final AO integral can still contain
+        // large terms whose rounding errors survive the cancellation.
+        // g[i] and g[j] split the bound on a Coulomb derivative of order
+        // i+j between the two shell pairs. This lets us compute q_cond for
+        // the target and density-weighted qd for the source independently,
+        // then test their product before evaluating the quartet.
+        //
         // After scaling a derivative by sqrt(2p), the residual factor
         // includes (q/(p+q))^(i/2+1/4) (p/(p+q))^(j/2+1/4) sqrt(2).
         // Maximize over p/q. For n=i+j, r=n-2k also maximize over x>=0:
@@ -716,7 +845,7 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
         for (int txy = tx; txy <= li+lj; ++txy)
         for (int order = txy; order <= li+lj; ++order) {
             double dm_coeff = dm_xyz[dm_offset];
-            dm_paired[dm_offset++] = double_to_ffloat(dm_coeff);
+            dm_paired_fp32[dm_offset++] = double_to_ffloat(dm_coeff);
             qd += fabs(dm_coeff) * deriv_bound[order];
         }
         qd *= pair_scale;
@@ -736,29 +865,43 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
         qd += __shfl_down_sync(mask, qd, stride, 16);
     }
     if (pair_idx % 16 == 0) {
-        // Estimate the absolute roundoff contributed by this source tile.
-        // The coefficients depend on the number of Hermite components in
-        // the source contraction. Compensation reduces the leading error
-        // from O(u) to O(u^2), where u is the FP32 unit roundoff.
+        // Sum absolute roundoff contributions, allowing errors of either
+        // sign to reinforce one another. For N independent, unbiased errors
+        // of equal RMS size e, a statistical estimate would scale as sqrt(N)*e
+        // instead of N*e (e.g. 16*e vs 256*e). Recurrence errors can be
+        // correlated, so we keep the absolute sum without an extra margin.
         constexpr double fp32_roundoff = 0x1p-24;
-        constexpr double fp32_coeff[] = {112, 128, 160, 192, 256, 320, 416};
-        constexpr double paired_coeff[] = {352, 528, 928, 1968, 4528, 4160, 7520};
+        // For source order j = li+lj, take the maximum over supported target
+        // orders i of E[i,j] = 15*(i+j) + 16.5 + binom(j+3, 3) in units of u.
+        // The binomial term counts source Hermite components. The other
+        // terms cover Boys evaluation, prefactors and Hermite recurrence.
+        // For j = 1 the largest i is 6, so fp32_coeff[1] = E[6,1] = 125.5.
+        constexpr double fp32_coeff[] = {107.5, 125.5, 146.5, 171.5, 186.5, 207.5, 235.5};
+        // Paired FP32 uses the absolute sum of residual errors in units of
+        // u^2, maximized over i <= 5 and i+j <= 8. Order 6 never uses this path.
+        // Keep the existing estimates where they cover sequential ffloat
+        // addition. For a product with low word bounded by L*u times the
+        // absolute term, the next addition costs (2*L+1)*u^2 and raises L
+        // by one. The 56-term order-5 dot at i=3 starts at L=26 and costs
+        // 719 + 55*(2*26+55) = 6604 including recurrence and product errors.
+        constexpr double paired_fp32_coeff[] = {382.54, 604.97, 1078., 2068., 3896.225, 6604.};
         tile_bounds[pair_idx/16*3] = q_cond;
         tile_bounds[pair_idx/16*3+1] = qd * (fp32_coeff[li+lj] * fp32_roundoff);
-        tile_bounds[pair_idx/16*3+2] = qd * (paired_coeff[li+lj] * fp32_roundoff*fp32_roundoff);
+        tile_bounds[pair_idx/16*3+2] = li+lj <= 5
+                ? qd * (paired_fp32_coeff[li+lj] * fp32_roundoff*fp32_roundoff) : 0.;
     }
 }
 
 extern "C" int MD_j_pair_norm(double *tile_bounds, RysIntEnvVars *envs, int *pair_mapping,
                               const int *pair_loc, const double *dm_xyz, const double *scaled_ao_norm,
                               const MDPairGroup *pair_groups, int n_groups, int max_pairs,
-                              cudaStream_t stream, ffloat *dm_paired, double *pair_data)
+                              cudaStream_t stream, ffloat *dm_paired_fp32, double *pair_data)
 {
     auto blocks = make_grid((max_pairs+255)/256, n_groups);
     auto threads = make_block(256);
     LAUNCH_KERNEL(md_j_pair_norm, blocks, threads, 0, stream,
                   tile_bounds, *envs, pair_mapping, pair_loc, dm_xyz, scaled_ao_norm,
-                  pair_groups, dm_paired, pair_data);
+                  pair_groups, dm_paired_fp32, pair_data);
     return cudaGetLastError() != cudaSuccess;
 }
 
@@ -793,37 +936,37 @@ constexpr int PRECISION_SCAN_THREADS = 256;
 //   1  2  3  4       0           1   3   6  10        10
 //   5  6  7  8      10          15  21  28  36        36
 __device__ static inline
-void block_cumsum(double &fp32, double &paired, double &fp32_total, double &paired_total)
+void block_cumsum(double &fp32, double &paired_fp32, double &fp32_total, double &paired_fp32_total)
 {
     setup_context();
     constexpr int nwarps = PRECISION_SCAN_THREADS / WARP_SIZE;
-    __shared__ double fp32_warp_totals[nwarps], paired_warp_totals[nwarps];
+    __shared__ double fp32_warp_totals[nwarps], paired_fp32_warp_totals[nwarps];
     int lane = threadIdx_x % WARP_SIZE;
     int warp = threadIdx_x / WARP_SIZE;
     fp32 = warp_prefix_cumsum<WARP_SIZE>(fp32, lane);
-    paired = warp_prefix_cumsum<WARP_SIZE>(paired, lane);
+    paired_fp32 = warp_prefix_cumsum<WARP_SIZE>(paired_fp32, lane);
     if (lane == WARP_SIZE-1) {
         fp32_warp_totals[warp] = fp32;
-        paired_warp_totals[warp] = paired;
+        paired_fp32_warp_totals[warp] = paired_fp32;
     }
     __syncthreads();
     // Each warp scans the per-warp totals to avoid another block barrier.
     double fp32_sum = 0;
-    double paired_sum = 0;
+    double paired_fp32_sum = 0;
     if (lane < nwarps) {
         fp32_sum = fp32_warp_totals[lane];
-        paired_sum = paired_warp_totals[lane];
+        paired_fp32_sum = paired_fp32_warp_totals[lane];
     }
     fp32_sum = warp_prefix_cumsum<nwarps>(fp32_sum, lane);
-    paired_sum = warp_prefix_cumsum<nwarps>(paired_sum, lane);
+    paired_fp32_sum = warp_prefix_cumsum<nwarps>(paired_fp32_sum, lane);
     if (warp > 0) {
         fp32 += __shfl_sync(~lane_mask_t(0), fp32_sum, warp-1);
-        paired += __shfl_sync(~lane_mask_t(0), paired_sum, warp-1);
+        paired_fp32 += __shfl_sync(~lane_mask_t(0), paired_fp32_sum, warp-1);
     }
     fp32 = fp32_total + fp32;
-    paired = paired_total + paired;
+    paired_fp32 = paired_fp32_total + paired_fp32;
     fp32_total += __shfl_sync(~lane_mask_t(0), fp32_sum, nwarps-1);
-    paired_total += __shfl_sync(~lane_mask_t(0), paired_sum, nwarps-1);
+    paired_fp32_total += __shfl_sync(~lane_mask_t(0), paired_fp32_sum, nwarps-1);
     __syncthreads();
 }
 
@@ -852,35 +995,35 @@ void md_j_fp32_bounds_kernel(float *bounds, const double *tile_bounds,
     // Target q_cond already includes 1/j_tol. Express tolerances as
     // fractions of j_tol, with the remaining 20% reserved for screening.
     constexpr double fp32_tol = 0.10;
-    constexpr double paired_tol = 0.70;
-    constexpr double roundoff_tol = fp32_tol + paired_tol;
+    constexpr double paired_fp32_tol = 0.70;
+    constexpr double roundoff_tol = fp32_tol + paired_fp32_tol;
 
     double fp32_total = 0.;
-    double paired_total = 0.;
+    double paired_fp32_total = 0.;
     for (int start = 0; start < ntiles; start += PRECISION_SCAN_THREADS) {
         int pos = start + threadIdx_x;
         int offset = 0;
         double fp32 = 0;
-        double paired = 0;
+        double paired_fp32 = 0;
         if (pos < ntiles) {
             offset = 3*sorted_tile_ids[pos];
             fp32 = tile_bounds[offset+1];
-            paired = tile_bounds[offset+2];
+            paired_fp32 = tile_bounds[offset+2];
         }
-        block_cumsum(fp32, paired, fp32_total, paired_total);
+        block_cumsum(fp32, paired_fp32, fp32_total, paired_fp32_total);
         if (pos < ntiles) {
             // Scale the paired prefix so both tests share the q_cond column.
             bounds[offset+1] = fp32;
-            bounds[offset+2] = paired * (fp32_tol / paired_tol);
+            bounds[offset+2] = paired_fp32 * (fp32_tol / paired_fp32_tol);
         }
     }
 
     // If even the full paired sum fits, add its unused tolerance to FP32.
-    // In that case relaxing the shared target cannot exceed paired_tol.
+    // In that case relaxing the shared target cannot exceed paired_fp32_tol.
     for (int tile = threadIdx_x; tile < ntiles; tile += PRECISION_SCAN_THREADS) {
         double target_q_cond = tile_bounds[3*tile];
-        double paired_error = target_q_cond * paired_total;
-        double adjusted_fp32_tol = roundoff_tol - fmin(paired_tol, paired_error);
+        double paired_fp32_error = target_q_cond * paired_fp32_total;
+        double adjusted_fp32_tol = roundoff_tol - fmin(paired_fp32_tol, paired_fp32_error);
         bounds[3*tile] = target_q_cond / adjusted_fp32_tol;
     }
 }

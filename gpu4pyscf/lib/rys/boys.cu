@@ -24,9 +24,13 @@ __global__ static void init_boys_kernel(BoysTaylor *tables)
     int m = tid / BOYS_INTERVALS;
     int i = tid % BOYS_INTERVALS;
     BoysTaylor &table = tables[m];
+    // One thread per order and interval. The midpoint (2*i+1)/64 is exact.
     double x = (i + .5) * 0.03125;
     // At x <= 76 the positive exponential series has relative tail
     // below 1.3e-24 after term 180. The Boys series converges faster.
+    // Evaluate exp(x) and the positive series for F_{m+6}(x) in FP64.
+    // Positive terms avoid cancellation. The tail estimate above covers
+    // truncation only, so the stored values still carry FP64 roundoff.
     double e = 1., f = 1.;
     for (int k = 180; k > 0; --k) {
         e = 1. + x * e / k;
@@ -34,6 +38,9 @@ __global__ static void init_boys_kernel(BoysTaylor *tables)
     }
     e = .5 / e;
     table.exp_half[i] = e;
+    // Start at j = m+6 (j+1/2 = m+6.5) for the sixth Taylor term.
+    // Recur down without subtraction using F_{j-1} = (x F_j + e)/(j-1/2),
+    // where e = exp(-x)/2. Store each F_{m+n} divided by n!.
     f *= e / (m + 6.5);
     double fact = 720.; // 6!
     for (int n = 6; n > 0; --n) {

@@ -16,6 +16,15 @@
 
 #include "rys/boys.cuh"
 
+// Seeds for the Hermite recurrence, with T = theta*rr and
+// b = omega^2/(omega^2 + theta). Each row also carries fac*(-2*theta)^n.
+//
+// omega   Interaction        Seed before the common factor
+//   0     Coulomb            F_n(T)
+//  >0     long range (erf)   b^(n+1/2) F_n(bT)
+//  <0     short range (erfc) F_n(T) - b^(n+1/2) F_n(bT)
+//
+// Short range needs a second set of order+1 values for the subtracted term.
 __device__
 static void boys_fn(const BoysTaylor *tables, double *out, double theta, double rr, double omega,
                     double fac, int order, int thread_id, int threads)

@@ -71,7 +71,7 @@ def get_j(mol, dm, hermi=1, vhfopt=None, verbose=None, *, mixed_precision=None):
         density to screen integrals and select the arithmetic precision.
     mixed_precision : bool, optional
         Defaults to ``gpu4pyscf.__config__.mixed_precision`` at each call.
-        True allows reduced-precision contractions on eligible tiles.
+        True requires ``mol.omega == 0`` and allows reduced-precision contractions on eligible tiles.
         False uses FP64 contractions with the same integral screening.
 
     Returns
@@ -155,16 +155,16 @@ class _VHFOpt(jk._VHFOpt):
         qd_counts = [((n+31)//32)*63 for n in counts]
         offsets = np.cumsum([0]+counts)
         qd_offsets = np.cumsum([0]+qd_counts)
-        groups = np.column_stack((offsets[:-1], qd_offsets[:-1], counts))
+        pair_groups = np.column_stack((offsets[:-1], qd_offsets[:-1], counts))
         self._pair_slices = {k: (slice(p0, p0+n), slice(q0, q0+size))
-                             for k, (p0, q0, n), size in zip(self.bas_pair_cache, groups, qd_counts)}
+                             for k, (p0, q0, n), size in zip(self.bas_pair_cache, pair_groups, qd_counts)}
         self._flat_pairs = flat, q, cp.asarray(np.repeat(tags, counts))
         tiles = [(n+15)//16 if a <= 6 else 0 for a, n in zip(orders, counts)]
         starts = np.cumsum([0]+tiles)
         self._tiles = dict(zip(self.bas_pair_cache, starts)), int(starts[-1])
         # Corresponds to MDPairGroup in md_j.cuh.
-        groups = np.column_stack((groups, starts[:-1], list(self.bas_pair_cache)))
-        self._qd_groups = cp.asarray(groups, dtype=cp.int32), sum(qd_counts), max(counts)
+        pair_groups = np.column_stack((pair_groups, starts[:-1], list(self.bas_pair_cache)))
+        self._qd_groups = cp.asarray(pair_groups, dtype=cp.int32), sum(qd_counts), max(counts)
         self._ao_data = None
         if BACKEND == 'cuda' and self.mol.omega == 0 and not self.h_shls:
             self._ao_data = _sparse_ao(mol)
@@ -191,6 +191,8 @@ class _VHFOpt(jk._VHFOpt):
         l_symb = lib.param.ANGULAR
         if mixed_precision is None:
             mixed_precision = __config__.mixed_precision
+        if mixed_precision:
+            assert self.mol.omega == 0, 'Mixed-precision J requires omega == 0'
         group_by_density = n_dm == 1 and self.mol.omega == 0
         mixed = mixed_precision and group_by_density
         if group_by_density:
@@ -199,18 +201,18 @@ class _VHFOpt(jk._VHFOpt):
             index = cp.argsort(keys)
             sorted_pairs = cp.empty_like(flat)
             scaled_q = cp.empty_like(q)
-            groups, length, max_pairs = self._qd_groups
+            pair_groups, length, max_pairs = self._qd_groups
             max_dm = dm_cond.max()
             qd = cp.empty(length, dtype=cp.float32)
-            err = libvhf_md.MD_j_batch_screening_bounds(
+            err = libvhf_md.MD_j_make_and_sort_qd_max_hierarchy(
                 ctypes.c_void_p(qd.data.ptr), ctypes.c_void_p(flat.data.ptr),
                 ctypes.c_void_p(q.data.ptr), ctypes.c_void_p(dm_cond.data.ptr),
-                ctypes.c_void_p(groups.data.ptr), len(groups), max_pairs, len(flat),
+                ctypes.c_void_p(pair_groups.data.ptr), len(pair_groups), max_pairs, len(flat),
                 ctypes.c_void_p(cp.cuda.get_current_stream().ptr),
                 ctypes.c_void_p(index.data.ptr), ctypes.c_void_p(sorted_pairs.data.ptr),
                 ctypes.c_void_p(scaled_q.data.ptr), ctypes.c_void_p(max_dm.data.ptr))
             if err:
-                raise RuntimeError('MD_j_batch_screening_bounds failed')
+                raise RuntimeError('MD_j_make_and_sort_qd_max_hierarchy failed')
             pair_mappings = {k: (sorted_pairs[a], scaled_q[a], qd[b])
                              for k, (a, b) in self._pair_slices.items()}
         else:
@@ -281,7 +283,7 @@ class _VHFOpt(jk._VHFOpt):
             if mixed:
                 locations, ntile = self._tiles
                 precision_bounds, split, geometry = _fp32_tiles(
-                    dm_xyz, cp.asarray(pair_lst), _pair_loc_gpu, cp.asarray(groups),
+                    dm_xyz, cp.asarray(pair_lst), _pair_loc_gpu, cp.asarray(pair_groups),
                     max_pairs, ntile, rys_envs, cp.asarray(self._fp32_norm), stream)
                 kern = libvhf_md.MD_build_j_mixed
 
@@ -447,7 +449,7 @@ def _ao_norm(mol):
     return norms[mol.shell_to_recontract_bas]
 
 
-def _fp32_tiles(dm, pairs, pair_loc, groups, max_pairs, ntile, envs, norm, stream):
+def _fp32_tiles(dm, pairs, pair_loc, pair_groups, max_pairs, ntile, envs, norm, stream):
     # Each row holds q_cond, FP32 qd and paired-FP32 qd before the scan.
     tile_bounds = cp.empty((ntile, 3), dtype=cp.float64)
     split = cp.empty((dm.size, 2), dtype=cp.float32)
@@ -456,7 +458,7 @@ def _fp32_tiles(dm, pairs, pair_loc, groups, max_pairs, ntile, envs, norm, strea
         ctypes.c_void_p(tile_bounds.data.ptr), ctypes.byref(envs),
         ctypes.c_void_p(pairs.data.ptr), ctypes.c_void_p(pair_loc.data.ptr),
         ctypes.c_void_p(dm.data.ptr), ctypes.c_void_p(norm.data.ptr),
-        ctypes.c_void_p(groups.data.ptr), len(groups), max_pairs,
+        ctypes.c_void_p(pair_groups.data.ptr), len(pair_groups), max_pairs,
         ctypes.c_void_p(stream.ptr), ctypes.c_void_p(split.data.ptr),
         ctypes.c_void_p(geometry.data.ptr))
     if err:
@@ -510,12 +512,12 @@ def _make_pair_qd_cond(group_by_density, bas_pair_cache, dm_cond):
                 pair = pair[idx]
             # One warp writes 32 + 16 + 8 + 4 + 2 + 1 maxima.
             qd_batch_max = cp.empty(((pair.size+31)//32)*63, dtype=np.float32)
-            err = libvhf_md.MD_j_screening_bounds(
+            err = libvhf_md.MD_j_make_single_group_qd_max_hierarchy(
                 ctypes.c_void_p(qd_batch_max.data.ptr), ctypes.c_void_p(pair.data.ptr),
                 ctypes.c_void_p(q_cond.data.ptr), ctypes.c_void_p(scaled_dm.data.ptr),
                 ctypes.c_int(pair.size), ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
             if err:
-                raise RuntimeError('MD_j_screening_bounds failed')
+                raise RuntimeError('MD_j_make_single_group_qd_max_hierarchy failed')
         else:
             qd_batch_max = _make_tile_max_hierarchy(q_cond + scaled_dm[pair])
         out[k] = pair, q_cond + shift, qd_batch_max

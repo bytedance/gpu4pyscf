@@ -35,6 +35,9 @@
         ((l+1)*(l+2)*(l+3)/6 - ((l)-(t)+1)*((l)-(t)+2)*((l)-(t)+3)/6 + \
          ((l)-(t)+1)*((l)-(t)+2)/2 - ((l)-(t)-(u)+1)*((l)-(t)-(u)+2)/2 + (v))
 
+// Advance one Hermite level in place. The gout_stride threads of a quartet
+// stage their new components locally until every thread has finished reading
+// the old level. This saves a second shared Rt array.
 __device__
 inline void iter_Rt_n(double *Rt, double rx, double ry, double rz, int l,
                       int nsq_per_block, int gout_id, int gout_stride)
@@ -52,6 +55,8 @@ inline void iter_Rt_n(double *Rt, double rx, double ry, double rz, int l,
         int i = n * gout_stride + gout_id;
         if (i >= nf3) break;
         Rt_tmp[n] = tuv_fac[i] * Rt[p1[i]*nsq_per_block];
+        // In storage order, raise z for pure z terms, y for the remaining
+        // terms with x degree zero, then x for all other terms.
         if (i < l) {
             Rt_tmp[n] += rz * Rt[i*nsq_per_block];
         } else if (i < nf2) {
@@ -68,6 +73,10 @@ inline void iter_Rt_n(double *Rt, double rx, double ry, double rz, int l,
     }
 }
 
+// General FP64 path for orders without an unrolled kernel. threadIdx_x
+// selects an (ij,kl) quartet and threadIdx_y splits its Hermite components.
+// Lane gout_id == 0 seeds the first three levels explicitly. From level
+// four onward iter_Rt_n uses precomputed indices for the runtime order.
 __global__
 void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                      float *q_cond_ij, float *q_cond_kl,
@@ -90,10 +99,8 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         return;
     }
     if (pair_ij_mapping == pair_kl_mapping &&
-        // when ij pattern and kl pattern are identical, the 8-fold permutation
-        // symmetry can be utilized. Tiles on in the upper triangular part can
-        // be skipped. If the last ij task (task_ij0+bsizex-1) is greater than
-        // the first kl task (task_kl0), tile is completely inside the triu part.
+        // Pair exchange symmetry covers this entire tile when the last
+        // ij task is strictly below the first kl task in index order.
         task_ij0+bsizex <= task_kl0) {
         return;
     }
@@ -122,11 +129,16 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 
     int npairs_ij = bounds.npairs_ij;
     int npairs_kl = bounds.npairs_kl;
+    // Keep kl data and sums across ij batches. The workspace starting at
+    // Rp_cache holds ij data and recurrence scratch, then the ij reduction.
     double *Rq_cache = vj_kl_cache + nf3kl*bsizey;
     double *Rp_cache = Rq_cache + bsizey*5;
     double *dm_ij_cache = Rp_cache + threadsx*5 + tx;
     double *gamma_inc = Rp_cache + threadsx*(5+nf3ij) + sq_id;
     double *Rt = gamma_inc + (order+1) * nsq_per_block;
+    // Each (ij,kl) component pair indexes Rt by the sum of its Cartesian
+    // orders. Cache small offset tables after Rt for repeated contractions.
+    // Larger tables stay in global memory. efg_phase supplies the kl sign.
     uint16_t *Rt2_address = const_cast<uint16_t*>(pRt2_kl_ij);
     if (nf3ij * nf3kl <= RT2_IDX_CACHE_SIZE) {
         int l4 = bounds.lij + bounds.lkl;
@@ -380,10 +392,8 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         return;
     }
     if (pair_ij_mapping == pair_kl_mapping &&
-        // when ij pattern and kl pattern are identical, the 8-fold permutation
-        // symmetry can be utilized. Tiles on in the upper triangular part can
-        // be skipped. If the last ij task (task_ij0+bsizex-1) is greater than
-        // the first kl task (task_kl0), tile is completely inside the triu part.
+        // Pair exchange symmetry covers this entire tile when the last
+        // ij task is strictly below the first kl task in index order.
         task_ij0+bsizex <= task_kl0) {
         return;
     }
@@ -425,9 +435,8 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     double *gamma_inc = Rp_cache + threadsx*4 + nf3ij * threadsx * DM_BLOCK + sq_id;
     double *Rt = gamma_inc + (order+1) * nsq_per_block;
     uint16_t *Rt2_address = const_cast<uint16_t*>(pRt2_kl_ij);
-    // vj_cache requires a size of nthreads*n_dm. order=0 (corresponding to
-    // (ss|ss)) is skipped because the addresses of vj_cache and Rt2_address
-    // overlap.
+    // Skip caching at orders 0 and 1 to keep the offsets clear of the
+    // multi-density reduction workspace (nthreads*n_dm doubles).
     if (order > 1 && nf3ij * nf3kl <= RT2_IDX_CACHE_SIZE) {
         int l4 = bounds.lij + bounds.lkl;
         int nf3 = (l4 + 1) * (l4 + 2) * (l4 + 3) / 6;
@@ -896,21 +905,27 @@ int md_j_4dm_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, double omega, int dm_size, cudaStream_t stream);
 
 // Match _make_tile_max_hierarchy in scf/j_engine.py, including -700 padding.
-// The batched path also gathers sorted pairs and rescales the Schwarz bounds.
 // Compute maxima of the density-weighted Schwarz bounds in log space for
 // tiles of 1, 2, 4, 8, 16 and 32 shell pairs. J kernels combine each maximum
 // with the opposite tile's Schwarz bound to screen both contraction directions.
+//
+// With pair_groups == nullptr, the caller supplies one ordered shell-pair
+// list and a shifted dm_cond. Write its hierarchy at the start of out.
+// Otherwise pair_groups[blockIdx_y] describes one (li, lj) shell-pair group.
+// Its count pairs start at pair0 in the flattened pair list, and qd0 is
+// the start of its hierarchy in out. Gather pairs using the sort index
+// and apply opposite log shifts to q_cond and dm_cond in the same pass.
 __global__ static
 void qd_tile_max_hierarchy_kernel(float *out, const uint32_t *pairs, const float *q_cond,
-                                  const float *dm_cond, int npairs, const MDPairGroup *groups,
+                                  const float *dm_cond, int npairs, const MDPairGroup *pair_groups,
                                   const int64_t *index, uint32_t *sorted, float *scaled, const float *max_dm)
 {
     setup_context();
     int i = global_x;
     int total = npairs;
     int base = 0;
-    if (groups) {
-        const MDPairGroup &group = groups[blockIdx_y];
+    if (pair_groups) {
+        const MDPairGroup &group = pair_groups[blockIdx_y];
         base = group.pair0;
         out += group.qd0;
         npairs = group.count;
@@ -919,7 +934,7 @@ void qd_tile_max_hierarchy_kernel(float *out, const uint32_t *pairs, const float
     if (i >= aligned) return;
     float v = -700.f;
     if (i < npairs) {
-        if (groups) {
+        if (pair_groups) {
             int p = base+i;
             float shift = .5f * *max_dm;
             // Reverse the stable sort, including the original tie order.
@@ -946,8 +961,9 @@ void qd_tile_max_hierarchy_kernel(float *out, const uint32_t *pairs, const float
 
 extern "C" {
 
-int MD_j_screening_bounds(float *out, const uint32_t *pairs, const float *q_cond,
-                          const float *dm_cond, int npairs, cudaStream_t stream)
+int MD_j_make_single_group_qd_max_hierarchy(
+        float *out, const uint32_t *pairs, const float *q_cond, const float *dm_cond,
+        int npairs, cudaStream_t stream)
 {
     auto blocks = make_grid((npairs + 255)/256);
     auto threads = make_block(256);
@@ -956,15 +972,16 @@ int MD_j_screening_bounds(float *out, const uint32_t *pairs, const float *q_cond
     return cudaGetLastError() != cudaSuccess;
 }
 
-int MD_j_batch_screening_bounds(float *out, const uint32_t *pairs, const float *q_cond,
-                                const float *dm_cond, const MDPairGroup *groups, int n_groups,
-                                int max_pairs, int total, cudaStream_t stream, const int64_t *index,
-                                uint32_t *sorted, float *scaled, const float *max_dm)
+int MD_j_make_and_sort_qd_max_hierarchy(
+        float *out, const uint32_t *pairs, const float *q_cond, const float *dm_cond,
+        const MDPairGroup *pair_groups, int n_pair_groups, int max_pairs, int total,
+        cudaStream_t stream, const int64_t *index, uint32_t *sorted, float *scaled,
+        const float *max_dm)
 {
-    auto blocks = make_grid((max_pairs + 255)/256, n_groups);
+    auto blocks = make_grid((max_pairs + 255)/256, n_pair_groups);
     auto threads = make_block(256);
     LAUNCH_KERNEL(qd_tile_max_hierarchy_kernel, blocks, threads, 0, stream,
-                  out, pairs, q_cond, dm_cond, total, groups, index, sorted, scaled, max_dm);
+                  out, pairs, q_cond, dm_cond, total, pair_groups, index, sorted, scaled, max_dm);
     return cudaGetLastError() != cudaSuccess;
 }
 
@@ -975,7 +992,8 @@ int MD_build_j_mixed(double *vj, double *dm, int n_dm, int dm_size,
                 int *pair_ij_loc, int *pair_kl_loc,
                 float *qd_ij_max, float *qd_kl_max,
                 float *q_cond_ij, float *q_cond_kl, float cutoff,
-                int *atm, int natm, int *bas, int nbas, double *env, const BoysTaylor *boys, cudaStream_t stream,
+                int *atm, int natm, int *bas, int nbas, double *env,
+                const BoysTaylor *boys, cudaStream_t stream,
                 const float *dm32, const float *wi, const float *wk,
                 const double *gi, const double *gk)
 {
@@ -1024,6 +1042,10 @@ int MD_build_j_mixed(double *vj, double *dm, int n_dm, int dm_size,
     // so the host passes offsets and each kernel derives its own pointers.
     const int rt2_off = offset_for_Rt2_idx(lij, lkl);
     const int efg_off = offset_for_Rt2_idx(0, lkl);
+    // Try the unrolled kernel first. A single density with precision bounds
+    // (wi) and full Coulomb interaction selects mixed precision. Unlisted
+    // orders fall back to general FP64 with screening maxima at the kernel's
+    // tile width. Multiple densities share each quartet in groups of up to four.
     if (n_dm == 1) {
         int launched;
         if (wi && omega == 0) {
