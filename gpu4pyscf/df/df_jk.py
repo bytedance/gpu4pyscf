@@ -633,13 +633,12 @@ def get_jk(dfobj, dms, hermi=0, with_j=True, with_k=True,
     return vj, vk
 
 def get_j(dfobj, dm, hermi=1):
-    from gpu4pyscf.df.int3c2e_bdiv import int2c2e
-    from gpu4pyscf.df import j_engine_3c2e
+    from gpu4pyscf.df import int3c2e_bdiv, j_engine_3c2e
     if dfobj.intopt is None:
         dfobj.build(build_cderi=False)
 
     if dfobj._cd_j2c is None:
-        j2c = int2c2e(dfobj.auxmol)
+        j2c = int3c2e_bdiv.int2c2e(dfobj.auxmol)
         try:
             dfobj._cd_j2c = cholesky(j2c), 'cd'
         except RuntimeError:  # cusolver.LinAlgError and any backend equivalent both subclass RuntimeError
@@ -649,17 +648,17 @@ def get_j(dfobj, dm, hermi=1):
             dfobj._cd_j2c = v[:, keep] / cp.sqrt(w[keep]), 'eig'
 
     dm_shape = dm.shape
-    intopt = dfobj.intopt
     if dm.ndim == 2 or len(dm) == 1:
         if dfobj.j_engine is None:
             dfobj.j_engine = j_engine_3c2e.Int3c2eOpt(dfobj.mol, dfobj.auxmol).build()
+        engine = j_engine_3c2e
         intopt = dfobj.j_engine
+    else:
+        engine = int3c2e_bdiv
+        intopt = dfobj.intopt
 
-    mol = intopt.mol
-    auxmol = intopt.auxmol
-    dm = mol.apply_C_mat_CT(dm)
-    rhoj = intopt.contract_dm(dm, hermi)
-    rhoj = auxmol.apply_CT_dot(rhoj, axis=-1)
+    rhoj = engine.contract_int3c2e_dm(
+        dfobj.mol, dfobj.auxmol, dm, hermi, int3c2e_opt=intopt)
 
     j2c, tag = dfobj._cd_j2c
     if tag == 'cd':
@@ -673,9 +672,8 @@ def get_j(dfobj, dm, hermi=1):
     else:
         rhoj = rhoj.dot(j2c).dot(j2c.T)
 
-    rhoj = auxmol.apply_C_dot(rhoj, axis=-1)
-    vj = intopt.contract_auxvec(rhoj)
-    vj = mol.apply_CT_mat_C(vj)
+    vj = engine.contract_int3c2e_auxvec(
+        dfobj.mol, dfobj.auxmol, rhoj, int3c2e_opt=intopt)
     return vj.reshape(dm_shape)
 
 def factorize_dm(dm, hermi=0):
