@@ -23,11 +23,10 @@ import cupy as cp
 from pyscf import lib
 from pyscf.gto import ATOM_OF, ANG_OF, NPRIM_OF, PTR_EXP, PTR_COEFF, PTR_COORD
 from pyscf.scf import _vhf
-from gpu4pyscf import BACKEND, __config__
+from gpu4pyscf import __config__
 from gpu4pyscf.lib.rys import _get_boys_table
 from gpu4pyscf.lib.cupy_helper import (
-    load_library, condense, dist_matrix, transpose_sum, hermi_triu, asarray,
-    ndarray)
+    load_library, condense, dist_matrix, transpose_sum, hermi_triu, asarray)
 from gpu4pyscf.__config__ import num_devices, shm_size
 from gpu4pyscf.lib import logger
 from gpu4pyscf.lib import multi_gpu
@@ -46,8 +45,6 @@ THREADS = 256
 
 libvhf_md = load_library('libgvhf_md')
 libvhf_md.MD_build_j.restype = ctypes.c_int
-libvhf_md.dm_to_Rt.restype = ctypes.c_int
-libvhf_md.Rt_to_dm.restype = ctypes.c_int
 
 def get_j(mol, dm, hermi=1, vhfopt=None, verbose=None, *, mixed_precision=None):
     r'''Compute Coulomb (J) matrix.
@@ -90,8 +87,7 @@ def get_j(mol, dm, hermi=1, vhfopt=None, verbose=None, *, mixed_precision=None):
     nao_orig = mol.nao
     dm = cp.asarray(dm, order='C')
     dms = dm.reshape(-1,nao_orig,nao_orig)
-    sparse_ao = (hermi == 1 and vhfopt._ao_data is not None and
-                 len(dms) == 1 and dms.dtype == np.float64)
+    sparse_ao = hermi == 1 and vhfopt._ao_data is not None and dms.dtype == np.float64
     if sparse_ao:
         dms = vhfopt._ao_transform(dms, False)
     else:
@@ -154,6 +150,7 @@ class _VHFOpt(jk._VHFOpt):
         tags[np.asarray(counts) < 2048] ^= -1
         qd_counts = [((n+31)//32)*63 for n in counts]
         offsets = np.cumsum([0]+counts)
+        self._pair_offsets = cp.asarray(offsets, dtype=cp.int32)
         qd_offsets = np.cumsum([0]+qd_counts)
         pair_groups = np.column_stack((offsets[:-1], qd_offsets[:-1], counts))
         self._pair_slices = {k: (slice(p0, p0+n), slice(q0, q0+size))
@@ -165,12 +162,10 @@ class _VHFOpt(jk._VHFOpt):
         # Corresponds to MDPairGroup in md_j.cuh.
         pair_groups = np.column_stack((pair_groups, starts[:-1], list(self.bas_pair_cache)))
         self._qd_groups = cp.asarray(pair_groups, dtype=cp.int32), sum(qd_counts), max(counts)
-        self._ao_data = None
-        if BACKEND == 'cuda' and self.mol.omega == 0 and not self.h_shls:
-            self._ao_data = _sparse_ao(mol)
-        # md_j_pair_norm multiplies two shell norms. Their product accounts
-        # for both symmetry factors and expresses the error relative to j_tol.
-        scale = np.sqrt(4 / self.j_tol)
+        self._ao_data = None if self.h_shls else _sparse_ao(mol)
+        # The source already includes shell-pair multiplicity. The remaining
+        # factor of two accounts for target symmetry in md_j_pair_norm.
+        scale = np.sqrt(2 / self.j_tol)
         self._fp32_norm = cp.asarray(norms * scale)
         log.timer('Initialize q_cond', *cput0)
         return self
@@ -225,14 +220,12 @@ class _VHFOpt(jk._VHFOpt):
         log.debug1('dm_xyz_size = %s, nao = %s, pair_mapping_size = %s',
                    dm_xyz_size, nao, pair_lst.size)
 
-        cooperative = group_by_density and self._ao_data is not None and dms.dtype == np.float64
-        if cooperative:
-            dm_xyz = cp.empty((1, dm_xyz_size), dtype=cp.float64)
-            self._apply_et(dms, dm_xyz, pair_lst, False)
-        elif self.h_shls:
-            dm_xyz = _dm_to_Rt(self.sorted_mol, dms, pair_lst, pair_loc)
+        if self.h_shls:
+            dm_xyz = _Et_dot_dm_cpu(self.sorted_mol, dms, pair_lst, pair_loc, self._pair_offsets)
         else:
-            dm_xyz = _dm_to_Rt(self.sorted_mol, dms, pair_lst, pair_loc, self.rys_envs)
+            dm_xyz = cp.empty((n_dm, dm_xyz_size), dtype=cp.float64)
+            _Et_dot_dm(dm_xyz, dms, self.rys_envs, pair_lst, pair_loc,
+                       self._low_pairs, self._pair_offsets)
 
         tasks = []
         for i in range(n_groups):
@@ -334,8 +327,7 @@ class _VHFOpt(jk._VHFOpt):
 
         h_shls = self.h_shls
         if h_shls:
-            vj = _Rt_to_dm(self.sorted_mol, vj_xyz, pair_lst, pair_loc)
-            vj *= 2.
+            vj = _jengine_dot_Et_cpu(self.sorted_mol, vj_xyz, pair_lst, pair_loc, self._pair_offsets)
             mol = self.sorted_mol
             log.debug3('Integrals for %s functions on CPU',
                        lib.param.ANGULAR[LMAX+1])
@@ -346,39 +338,24 @@ class _VHFOpt(jk._VHFOpt):
                                      shls_excludes=shls_excludes)
             vj1 = asarray(vs_h)
             vj += hermi_triu(vj1)
-        elif cooperative:
-            vj = cp.zeros_like(dms)
-            self._apply_et(vj, vj_xyz, pair_lst, True)
-            vj = transpose_sum(vj)
-            vj *= 2.
         else:
-            vj = _Rt_to_dm(self.sorted_mol, vj_xyz, pair_lst, pair_loc, self.rys_envs)
-            vj *= 2.
+            vj = cp.zeros_like(dms)
+            _jengine_dot_Et(vj, vj_xyz, self.rys_envs, pair_lst, pair_loc,
+                            self._low_pairs, self._pair_offsets)
         return vj
 
     def _ao_transform(self, mat, inverse):
         ptr, idx, coeff = self._ao_data[inverse]
         n = len(ptr)-1
-        out = cp.empty((1, n, n))
+        out = cp.empty((len(mat), n, n))
         err = libvhf_md.MD_j_ao(
             ctypes.c_void_p(out.data.ptr), ctypes.c_void_p(mat.data.ptr),
             ctypes.c_void_p(ptr.data.ptr), ctypes.c_void_p(idx.data.ptr),
-            ctypes.c_void_p(coeff.data.ptr), n, mat.shape[-1],
+            ctypes.c_void_p(coeff.data.ptr), n, mat.shape[-1], len(mat),
             ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
         if err:
             raise RuntimeError('MD_j_ao failed')
         return out
-
-    def _apply_et(self, dm, rt, pairs, inverse):
-        stream = ctypes.c_void_p(cp.cuda.get_current_stream().ptr)
-        err = libvhf_md.MD_j_et(
-            ctypes.c_void_p(dm.data.ptr), ctypes.c_void_p(rt.data.ptr),
-            ctypes.byref(self.rys_envs), ctypes.c_void_p(pairs.data.ptr),
-            ctypes.c_void_p(self.pair_loc.data.ptr), len(pairs), self._low_pairs,
-            int(inverse), stream, stream)
-        if err:
-            raise RuntimeError('MD_j_et failed')
-
 
 def _cache_q_cond_and_non0pairs(mol, rys_envs, precision):
     assert all(mol.uniq_l_ctr[:,1] == 1)
@@ -577,92 +554,63 @@ def _md_j_engine_quartets_scheme(ls, shm_size=SHM_SIZE, n_dm=1):
         buflen += nf3ij * nf3kl * 2
     return ij, kl, gout_stride, tilex, tiley, buflen
 
-def _dm_to_Rt(mol, dm, shl_pair_idx, pair_loc, envs=None, out=None):
+def _Et_dot_dm(rt, dm, envs, pairs, pair_loc, low_pairs, group_offsets, *, mixed=False):
+    err = libvhf_md.GEt_dot_dm(
+        ctypes.c_void_p(rt.data.ptr), ctypes.c_void_p(dm.data.ptr),
+        ctypes.byref(envs), ctypes.c_void_p(pairs.data.ptr),
+        ctypes.c_void_p(pair_loc.data.ptr), len(pairs), low_pairs,
+        len(dm) if dm.ndim == 3 else 1, rt.shape[-1], ctypes.c_int(mixed),
+        ctypes.c_void_p(group_offsets.data.ptr), len(group_offsets)-1,
+        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('GEt_dot_dm failed')
+
+def _jengine_dot_Et(vj, rt, envs, pairs, pair_loc, low_pairs, group_offsets):
+    err = libvhf_md.Gjengine_dot_Et(
+        ctypes.c_void_p(vj.data.ptr), ctypes.c_void_p(rt.data.ptr),
+        ctypes.byref(envs), ctypes.c_void_p(pairs.data.ptr),
+        ctypes.c_void_p(pair_loc.data.ptr), len(pairs), low_pairs,
+        len(vj) if vj.ndim == 3 else 1, rt.shape[-1],
+        ctypes.c_void_p(group_offsets.data.ptr), len(group_offsets)-1,
+        ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
+    if err:
+        raise RuntimeError('Gjengine_dot_Et failed')
+
+def _cpu_pair_blocks(xyz, pair_loc, group_offsets):
+    # CPU Et uses [pair, component]. GPU contractions use [component, pair].
+    offsets = cp.asnumpy(group_offsets)
+    for p0, p1 in zip(offsets[:-1], offsets[1:]):
+        if p1 > p0:
+            block = xyz[:, pair_loc[p0]:pair_loc[p1]]
+            yield block.reshape(len(xyz), p1-p0, -1), block.reshape(len(xyz), -1, p1-p0)
+
+def _Et_dot_dm_cpu(mol, dm, shl_pair_idx, pair_loc, group_offsets):
+    pair_loc = np.asarray(cp.asnumpy(pair_loc), dtype=np.int32)
+    shl_pair_idx = np.asarray(cp.asnumpy(shl_pair_idx), dtype=np.int32)
+    dm = cp.asnumpy(dm)
+    dm_xyz = np.empty((len(dm), pair_loc[-1]))
     ao_loc = mol.ao_loc
-    nao = ao_loc[-1]
-    dm_ndim = dm.ndim
-    dm = dm.reshape(-1,nao,nao)
-    n_dm = len(dm)
-    dm_xyz_size = int(pair_loc[-1])
-    out = ndarray((n_dm, dm_xyz_size), buffer=out)
+    # Match the scaled s and p normalization coefficients on the GPU.
+    env = _scale_sp_ctr_coeff(mol)
+    libvhf_md.Et_dot_dm(
+        dm_xyz.ctypes, dm.ctypes, ctypes.c_int(len(dm)), ctypes.c_int(pair_loc[-1]),
+        ao_loc.ctypes, pair_loc.ctypes, shl_pair_idx.ctypes, ctypes.c_int(len(shl_pair_idx)),
+        ctypes.c_int(mol.nbas), mol._bas.ctypes, env.ctypes)
+    for pairs, components in _cpu_pair_blocks(dm_xyz, pair_loc, group_offsets):
+        components[:] = pairs.transpose(0, 2, 1)
+    return asarray(dm_xyz)
 
-    if envs is None:
-        # on CPU
-        dm = cp.asnumpy(dm)
-        dm_xyz = np.empty((n_dm, dm_xyz_size))
-        pair_loc = np.asarray(cp.asnumpy(pair_loc), dtype=np.int32)
-        shl_pair_idx = np.asarray(cp.asnumpy(shl_pair_idx), dtype=np.int32)
-        # Must use this modified _env to ensure the consistency with GPU kernel
-        # In this _env, normalization coefficients for s and p funcitons are scaled.
-        _env = _scale_sp_ctr_coeff(mol)
-        libvhf_md.Et_dot_dm(
-            dm_xyz.ctypes, dm.ctypes,
-            ctypes.c_int(n_dm), ctypes.c_int(dm_xyz_size),
-            ao_loc.ctypes, pair_loc.ctypes,
-            shl_pair_idx.ctypes, ctypes.c_int(len(shl_pair_idx)),
-            ctypes.c_int(mol.nbas), mol._bas.ctypes, _env.ctypes)
-        out.set(dm_xyz)
-    else:
-        dm = cp.asarray(dm)
-        pair_loc = cp.asarray(pair_loc, dtype=np.int32)
-        shl_pair_idx = cp.asarray(shl_pair_idx, dtype=np.int32)
-        err = libvhf_md.dm_to_Rt(
-            ctypes.cast(out.data.ptr, ctypes.c_void_p),
-            ctypes.cast(dm.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(n_dm), ctypes.byref(envs),
-            ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
-            ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(len(shl_pair_idx)),
-            ctypes.c_void_p(envs.ao_loc),
-            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-        if err != 0:
-            raise RuntimeError('dm_to_Rt kernel failed')
-
-    if dm_ndim == 2:
-        out = out[0]
-    return out
-
-def _Rt_to_dm(mol, dm_xyz, shl_pair_idx, pair_loc, envs=None, out=None):
+def _jengine_dot_Et_cpu(mol, dm_xyz, shl_pair_idx, pair_loc, group_offsets):
+    pair_loc = np.asarray(cp.asnumpy(pair_loc), dtype=np.int32)
+    shl_pair_idx = np.asarray(cp.asnumpy(shl_pair_idx), dtype=np.int32)
+    dm_xyz = cp.asnumpy(dm_xyz)
+    for pairs, components in _cpu_pair_blocks(dm_xyz, pair_loc, group_offsets):
+        pairs[:] = components.transpose(0, 2, 1)
     ao_loc = mol.ao_loc
-    nao = ao_loc[-1]
-    dm_ndim = dm_xyz.ndim
-    dm_xyz_size = dm_xyz.shape[-1]
-    dm_xyz = dm_xyz.reshape(-1,dm_xyz_size)
-    n_dm = len(dm_xyz)
-    out = ndarray((n_dm, nao, nao), buffer=out)
-    out[:] = 0.
-
-    if envs is None:
-        # on CPU
-        dm = np.zeros((n_dm, nao, nao))
-        dm_xyz = cp.asnumpy(dm_xyz)
-        pair_loc = np.asarray(cp.asnumpy(pair_loc), dtype=np.int32)
-        shl_pair_idx = np.asarray(cp.asnumpy(shl_pair_idx), dtype=np.int32)
-        _env = _scale_sp_ctr_coeff(mol)
-        libvhf_md.jengine_dot_Et(
-            dm.ctypes, dm_xyz.ctypes,
-            ctypes.c_int(n_dm), ctypes.c_int(dm_xyz_size),
-            ao_loc.ctypes, pair_loc.ctypes,
-            shl_pair_idx.ctypes, ctypes.c_int(len(shl_pair_idx)),
-            ctypes.c_int(mol.nbas), mol._bas.ctypes, _env.ctypes)
-        out.set(dm)
-    else:
-        dm_xyz = cp.asarray(dm_xyz)
-        pair_loc = cp.asarray(pair_loc, dtype=np.int32)
-        shl_pair_idx = cp.asarray(shl_pair_idx, dtype=np.int32)
-        err = libvhf_md.Rt_to_dm(
-            ctypes.cast(out.data.ptr, ctypes.c_void_p),
-            ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(n_dm), ctypes.byref(envs),
-            ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
-            ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
-            ctypes.c_int(len(shl_pair_idx)),
-            ctypes.c_void_p(envs.ao_loc),
-            ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-        if err != 0:
-            raise RuntimeError('Rt_to_dm kernel failed')
-
-    out = transpose_sum(out)
-    if dm_ndim == 1:
-        out = out[0]
-    return out
+    dm = np.zeros((len(dm_xyz), ao_loc[-1], ao_loc[-1]))
+    env = _scale_sp_ctr_coeff(mol)
+    libvhf_md.jengine_dot_Et(
+        dm.ctypes, dm_xyz.ctypes, ctypes.c_int(len(dm)), ctypes.c_int(pair_loc[-1]),
+        ao_loc.ctypes, pair_loc.ctypes, shl_pair_idx.ctypes, ctypes.c_int(len(shl_pair_idx)),
+        ctypes.c_int(mol.nbas), mol._bas.ctypes, env.ctypes)
+    return transpose_sum(asarray(dm))

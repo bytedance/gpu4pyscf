@@ -158,8 +158,8 @@ void Et_dot_dm(double *Et_dm, double *dm, int n_dm, int Et_dm_size,
                 int Et_len = (lij + 1) * (lij + 2) * (lij + 3) / 6;
                 get_E_tensor(Et, li, lj, ai, aj, ri, rj, buf);
                 double cc = ci * cj;
-                if (ish == jsh) {
-                        cc *= .5;
+                if (ish != jsh) {
+                        cc *= 2.;
                 }
                 double *pdm = dm + ao_loc[ish] * nao + ao_loc[jsh];
                 for (int i_dm = 0; i_dm < n_dm; i_dm++) {

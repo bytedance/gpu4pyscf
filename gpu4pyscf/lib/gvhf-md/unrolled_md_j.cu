@@ -54,18 +54,18 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     double *tr_k = tr_i + (traces && LIJ == 3 ? 3*N : 0);
     int task_ij = ij0 + tx;
     bool valid_ij = task_ij < bounds.npairs_ij;
-    int ij_loc = bounds.pair_ij_loc[valid_ij ? task_ij : ij0];
+    int ij_loc = bounds.pair_ij_loc[0] + (valid_ij ? task_ij : ij0);
     for (int i = tid; i < KL; i += N*N) {
         if (active & (Mask(1) << (i/N))) {
             cache_pair_data(Rq+i, KL, envs, bounds.pair_kl_mapping, kl0+i, bounds.npairs_kl);
             if constexpr (traces && LKL == 3) {
-                int loc = bounds.pair_kl_loc[kl0+i < bounds.npairs_kl ? kl0+i : kl0];
-                cubic_trace(tr_k+i, jk.dm+loc, KL);
+                int loc = bounds.pair_kl_loc[0] + (kl0+i < bounds.npairs_kl ? kl0+i : kl0);
+                cubic_trace(tr_k+i, jk.dm+loc, KL, bounds.npairs_kl);
             }
         }
     }
     if (ty == 0) {
-        if constexpr (traces && LIJ == 3) cubic_trace(tr_i+tx, jk.dm+ij_loc, N);
+        if constexpr (traces && LIJ == 3) cubic_trace(tr_i+tx, jk.dm+ij_loc, N, bounds.npairs_ij);
         cache_pair_data(Rp+tx, N, envs, bounds.pair_ij_mapping, task_ij, bounds.npairs_ij);
         Rp[tx+4*N] *= PI_FAC;
     }
@@ -79,7 +79,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         int start = kl0 + batch*N;
         int task_kl = start + ty;
         bool valid_kl = task_kl < bounds.npairs_kl;
-        int kl_loc = bounds.pair_kl_loc[valid_kl ? task_kl : kl0];
+        int kl_loc = bounds.pair_kl_loc[0] + (valid_kl ? task_kl : kl0);
         int j = batch*N + ty;
         double fac = Rp[tx+4*N] * Rq[j+4*KL];
         if (same) {
@@ -91,8 +91,8 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         double z = Rp[tx+2*N] - Rq[j+2*KL];
         double vj_kl[(nf3(LKL)+3)/4*4] = {};
         contract_fp64<LIJ, LKL, KL>(jk, vj_ij, vj_kl, ij_loc, kl_loc,
-                Rp[tx+3*N], Rq[j+3*KL], x, y, z, fac, tr_i+tx, tr_k+j);
-        reduce_kl<LKL>(jk.vj+kl_loc, vj_kl, valid_kl);
+                Rp[tx+3*N], Rq[j+3*KL], x, y, z, fac, tr_i+tx, tr_k+j, bounds);
+        reduce_kl<LKL>(jk.vj+kl_loc, vj_kl, valid_kl, bounds.npairs_kl);
     }
     reduce_ij<LIJ>(jk, bounds, Rq, vj_ij, ij0, tx, ty);
 }

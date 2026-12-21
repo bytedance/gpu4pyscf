@@ -556,11 +556,11 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
         __syncthreads();
 
         if (pair_ij < shl_pair1) {
-            int ij_loc0 = pair_ij_loc[pair_ij];
+            int ij_loc0 = pair_ij_loc[shl_pair0] + (pair_ij - shl_pair0);
             const double *dm = jk.dm + ij_loc0;
             if (geom.spherical) {
                 for (int i = Rt_id; i < nf3ij; i += Rt_stride) {
-                    double dm_ij = dm[i];
+                    double dm_ij = dm[i*(shl_pair1-shl_pair0)];
 #pragma unroll
                     for (int k = 0; k < nf3k; k++) {
                         Component b = aux_terms.xyz[k];
@@ -572,7 +572,7 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
                 }
             } else {
                 for (int i = Rt_id; i < nf3ij; i += Rt_stride) {
-                    double dm_ij = dm[i];
+                    double dm_ij = dm[i*(shl_pair1-shl_pair0)];
 #pragma unroll
                     for (int k = 0; k < nf3k; k++) {
                         Component b = aux_terms.xyz[k];
@@ -625,29 +625,16 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
     }
 }
 
-__global__ static void pack_sources(ffloat *out, const double *d, const int *groups,
-                                    const int *loc, int first, int min_m, int max_m)
+// Different lanes own independent rows. CUDA votes to keep the warp
+// on one path. A partial SYCL subgroup cannot use a collective here.
+__device__ static inline bool packed_row_safe(const ffloat *coeff)
 {
-    setup_context();
-    int p0 = groups[blockIdx_x];
-    int n = groups[blockIdx_x+1] - p0;
-    p0 -= first;
-    if (n == 0) return;
-    int m = loc[p0+1] - loc[p0];
-    if (m < min_m || m > max_m) return;
-    d += loc[p0];
-    out += loc[p0];
-    for (int i = threadIdx_x + blockIdx_y*blockDim_x; i < n; i += blockDim_x*gridDim_y) {
-        // Transpose within the angular group so lanes read consecutive
-        // pairs. A leading word of 2^12 marks a row that needs FP64.
-        bool safe = true;
-        for (int j = 0; j < m; ++j) {
-            double v = d[i*m+j];
-            safe &= ffloat_coeff_in_range(v);
-            out[j*n+i] = double_to_ffloat_fast(v);
-        }
-        if (!safe) out[i] = {4096.f,0.f};
-    }
+    bool safe = fabsf(coeff[0].hi) < 4096.f;
+#ifdef USE_SYCL
+    return safe;
+#else
+    return __all_sync(__activemask(), safe);
+#endif
 }
 
 __device__ static constexpr int d_seed_row(int j, int k)
@@ -980,11 +967,10 @@ __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix j
         double center[5];
 #pragma unroll
         for (int d = 0; d < 5; ++d) center[d] = geom.data[p + d*geom.stride];
-        int loc = pair_base + (p-p0)*nf3(LIJ);
+        int loc = pair_base + (p-p0);
         double x = center[0] - rk0[0];
         double y = center[1] - rk0[1];
         double z = center[2] - rk0[2];
-#if defined(__CUDA_ARCH__)
         if constexpr (MIXED) {
             constexpr int shift = 32;
             constexpr float weight_scale = float(1ULL << shift);
@@ -1020,9 +1006,8 @@ __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix j
                 continue;
             } else {
                 int stride = p1 - p0;
-                const ffloat *coeff = geom.packed + pair_base + (p - p0);
-                bool safe = fabsf(coeff[0].hi) < 4096.f;
-                if (__all_sync(__activemask(), safe)) {
+                const ffloat *coeff = geom.packed + loc;
+                if (packed_row_safe(coeff)) {
                     ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
                     ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
                     ffloat m[LIJ+1];
@@ -1062,11 +1047,10 @@ __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix j
                 }
             }
         }
-#endif
         double rr = x*x + y*y + z*z;
         const double *src = jk.dm + loc;
         double m[LIJ+1];
-        dm_radial_moments<LIJ>(m, src, 1, x, y, z);
+        dm_radial_moments<LIJ>(m, src, p1-p0, x, y, z);
         bool have_far = false;
         double s_far = 0.;
 #pragma unroll 1
@@ -1149,11 +1133,10 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
         double center[5];
 #pragma unroll
         for (int d = 0; d < 5; ++d) center[d] = geom.data[p + d*geom.stride];
-        int loc = pair_base + (p-p0)*nf3(LIJ);
+        int loc = pair_base + (p-p0);
         double x = center[0] - rk0[0];
         double y = center[1] - rk0[1];
         double z = center[2] - rk0[2];
-#if defined(__CUDA_ARCH__)
         if constexpr (MIXED) {
             constexpr int shift = 32;
             constexpr float weight_scale = float(1ULL << shift);
@@ -1197,9 +1180,8 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
                 continue;
             } else {
                 int stride = p1 - p0;
-                const ffloat *coeff = geom.packed + pair_base + (p - p0);
-                bool safe = fabsf(coeff[0].hi) < 4096.f;
-                if (__all_sync(__activemask(), safe)) {
+                const ffloat *coeff = geom.packed + loc;
+                if (packed_row_safe(coeff)) {
                     ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
                     ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
                     ffloat pm[3][LIJ+1];
@@ -1268,16 +1250,15 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
                 }
             }
         }
-#endif
         double rr = x*x + y*y + z*z;
         const double *src = jk.dm + loc;
         double pm[3][LIJ+1];
         {
             double m[LIJ+1];
-            dm_radial_moments<LIJ>(m, src, 1, x, y, z);
+            dm_radial_moments<LIJ>(m, src, p1-p0, x, y, z);
             if constexpr (LIJ > 0) {
                 double g[3][LIJ > 0 ? LIJ : 1];
-                dm_p_grad_moments<LIJ>(g, src, 1, x, y, z);
+                dm_p_grad_moments<LIJ>(g, src, p1-p0, x, y, z);
                 double xyz[3] = {x, y, z};
 #pragma unroll
                 for (int ax = 0; ax < 3; ++ax) {
@@ -1372,7 +1353,7 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
 // Same-center s, p and d auxiliary contraction in ffloat.
 template<int LIJ, int LK>
 __device__ static inline void contract_aux_spd_ffloat(
-        const RysIntEnvVars &envs, const MDMatrix &jk, int p, int loc,
+        const RysIntEnvVars &envs, const MDMatrix &jk, int p, int loc, int pair_stride,
         int k0, int k1, int aux_base, const double center[5], const PairGeometry &geom)
 {
     constexpr int M = LIJ + LK;
@@ -1482,7 +1463,6 @@ __device__ static inline void contract_aux_spd_ffloat(
         if constexpr (LK == 1) scale = {-scale.hi, -scale.lo};
         ffloat inv = ffloat_add(p_inv, kp[0]);
         ffloat ff[M+1];
-#if defined(__CUDA_ARCH__)
         if (rr.hi >= threshold * inv.hi) {
             ffloat r2;
             ffloat s = ffloat_rsqrt(rr, r2);
@@ -1492,9 +1472,7 @@ __device__ static inline void contract_aux_spd_ffloat(
             for (int n = 1; n <= M; ++n) {
                 ff[n] = ffloat_mul_normalized(ff[n-1], -((2*n-1) * r2));
             }
-        } else
-#endif
-        {
+        } else {
             boys_ffloat<M>(jk.boys[M], ff, inv, rr, scale);
         }
         const ffloat *coeff = geom.packed + aux_base + (k - k0);
@@ -1550,7 +1528,7 @@ __device__ static inline void contract_aux_spd_ffloat(
     }
 #pragma unroll
     for (int i = 0; i < nf3(LIJ); ++i) {
-        atomicAdd(jk.vj+loc+i, widen_pair<shift>(v[i]));
+        atomicAdd(jk.vj+loc+i*pair_stride, widen_pair<shift>(v[i]));
     }
 }
 
@@ -1559,11 +1537,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
         int p0, int p1, int k0, int k1, PairGeometry geom, int *pair_loc, int *aux_loc)
 {
     setup_context();
-#if defined(__CUDA_ARCH__)
     constexpr bool ffloat_aux_spd = MIXED && !DM && LIJ <= 4 && LK <= 2;
-#else
-    constexpr bool ffloat_aux_spd = false;
-#endif
     constexpr int M = LIJ + LK;
     // Smallest integer T with Q(M + 1/2, T) < 3.5e-17 for each order.
     // Beyond it the radial integral depends only on distance. Allow
@@ -1587,10 +1561,10 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
         double center[5];
 #pragma unroll
         for (int d = 0; d < 5; ++d) center[d] = geom.data[p + d*geom.stride];
-        int loc = pair_base + (p-p0)*nf3(LIJ);
+        int loc = pair_base + (p-p0);
         if constexpr (ffloat_aux_spd) {
             if (group_safe) {
-                contract_aux_spd_ffloat<LIJ, LK>(envs, jk, p, loc, k0, k1, aux_base, center, geom);
+                contract_aux_spd_ffloat<LIJ, LK>(envs, jk, p, loc, p1-p0, k0, k1, aux_base, center, geom);
                 continue;
             }
         }
@@ -1676,12 +1650,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
             constexpr bool polynomial = LIJ >= 1 && LIJ <= 4 && LK >= (DM ? 1 : 2);
             double f[M+1];
             const double *src = jk.dm + (DM ? loc : aux_base + (k-k0)*nf3(LK));
-#if defined(__CUDA_ARCH__)
-            constexpr bool use_ffloat = MIXED;
-#else
-            constexpr bool use_ffloat = false;
-#endif
-            if constexpr (use_ffloat) {
+            if constexpr (MIXED) {
                 ffloat ff[M+1];
                 ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
                 // The three-center source may be as small as 2^-96.
@@ -1696,7 +1665,6 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                 // The squared terms are nonnegative, allowing an ordered sum.
                 ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
                 ffloat inv = ffloat_add(powers[2*p], kp[0]);
-#if defined(__CUDA_ARCH__)
                 if (rr.hi >= threshold * inv.hi) {
                     ffloat r2;
                     ffloat s = ffloat_rsqrt(rr, r2);
@@ -1707,9 +1675,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                         ffloat ratio = -((2*n-1) * r2);
                         ff[n] = ffloat_mul_normalized(ff[n-1], ratio);
                     }
-                } else
-#endif
-                {
+                } else {
                     boys_ffloat<M>(jk.boys[M], ff, inv, rr, scale);
                 }
                 constexpr bool scalar_dm = DM && LIJ == 0 && LK >= 1;
@@ -1739,16 +1705,14 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                     }
                     continue;
                 }
-#if defined(__CUDA_ARCH__)
                 constexpr bool dm_poly = DM && LIJ >= 1 && LIJ <= 4;
                 constexpr bool aux_poly = !DM && LIJ <= 4 && LK >= 3;
                 if constexpr (dm_poly || aux_poly) {
                     constexpr int L = DM ? LIJ : LK;
                     constexpr int K = DM ? LK : LIJ;
-                    int base = DM ? pair_base + p-p0 : aux_base + k-k0;
+                    int base = DM ? loc : aux_base + k-k0;
                     int stride = DM ? p1-p0 : k1-k0;
                     const ffloat *coeff = geom.packed + base;
-                    bool safe = fabsf(coeff[0].hi) < 4096.f;
                     constexpr HermiteComponents<L> source;
                     ffloat d[nf3(L)];
                     if constexpr (!DM) {
@@ -1769,7 +1733,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
 #pragma unroll
                         for (int i = 0; i < nf3(L); ++i) d[i] = coeff[i*stride];
                     }
-                    if (__all_sync(__activemask(), safe)) {
+                    if (packed_row_safe(coeff)) {
                         ffloat v[nf3(K)] = {};
                         if constexpr (DM && LIJ <= 2 && LK >= 2) {
                             if (geom.spherical) spherical_dm<L,K>(v, d, ff, xx, yy, zz);
@@ -1817,7 +1781,6 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                         continue;
                     }
                 }
-#endif
                 if constexpr (!scalar_dm) {
 #pragma unroll
                     for (int n = 0; n <= M; ++n) {
@@ -1863,6 +1826,12 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                         fac *= -2. * theta;
                     }
                 }
+            }
+            double d_ij[DM ? nf3(LIJ) : 1];
+            if constexpr (DM) {
+#pragma unroll
+                for (int i = 0; i < nf3(LIJ); ++i) d_ij[i] = src[i*(p1-p0)];
+                src = d_ij;
             }
             if constexpr (DM && LIJ <= 2 && LK >= 2) {
                 if (geom.spherical) {
@@ -1973,7 +1942,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
             }
 #pragma unroll
             for (int i = 0; i < nf3(LIJ); ++i) {
-                atomicAdd(jk.vj+loc+i, sum[i]);
+                atomicAdd(jk.vj+loc+i*(p1-p0), sum[i]);
                 sum[i] = 0.;
             }
         }
@@ -2009,8 +1978,7 @@ __device__ static inline bool try_small(RysIntEnvVars envs, MDMatrix jk, int lk,
     int p0 = offsets[0];
     int p1 = offsets[1];
     if (p0 == p1) return true;
-    // A pair at order I has exactly nf3(I) consecutive coefficients.
-    // The stride identifies I without decoding the two shell indices.
+    // Prefix sums give the component count even with component-major storage.
     int size = pair_loc[p0+1] - pair_loc[p0];
 #define SMALL(I,K) case nf3(I)*10+K: \
         if constexpr (!MIXED || (!DM && !SHORT) || SHORT == (I <= 2 && K <= 2)) { \
@@ -2277,11 +2245,11 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, MDMatrix& jk,
         }
 
         if (pair_ij < shl_pair1) {
-            int ij_loc0 = pair_ij_loc[pair_ij];
+            int ij_loc0 = pair_ij_loc[shl_pair0] + (pair_ij - shl_pair0);
 #pragma unroll
             for (int n = 0, i = Rt_id; n < IJ_SIZE; ++n, i += Rt_stride) {
                 if (i >= nf3ij) break;
-                atomicAdd(jk.vj+ij_loc0+i, vj_xyz[n]);
+                atomicAdd(jk.vj+ij_loc0+i*(shl_pair1-shl_pair0), vj_xyz[n]);
             }
         }
     }
@@ -2330,12 +2298,6 @@ int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int nk_low,
     assert(n_dm == 1);
     ffloat *pack = mixed ? (ffloat *)(dm+nxyz) : nullptr;
     PairGeometry geom = {centers, npairs, map, theta, pack, (bool)spherical};
-    if (mixed == 1) {
-        auto blocks = make_grid(nbatches_shl_pair, 32);
-        auto threads = make_block(THREADS, 1);
-        LAUNCH_KERNEL(pack_sources, blocks, threads, 0, stream,
-                      pack, dm, shl_pair_offsets, pair_ij_loc, 0, 4, nf3(6));
-    }
     MDMatrix jk = {vj, dm, n_dm, omega, boys};
     auto launch = [&](auto mode) {
         constexpr bool MIXED = decltype(mode)::value;
@@ -2388,12 +2350,6 @@ int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int nk_low,
     assert(n_dm == 1);
     ffloat *pack = mixed ? (ffloat *)(auxvec+nxyz) : nullptr;
     PairGeometry geom = {centers, npairs, map, theta, pack, (bool)spherical};
-    if (mixed == 1) {
-        auto blocks = make_grid(nbatches_ksh, 1);
-        auto threads = make_block(32, 1);
-        LAUNCH_KERNEL(pack_sources, blocks, threads, 0, stream,
-                      pack, auxvec, ksh_offsets, aux_loc, (int)envs->nbas, 1, nf3(4));
-    }
     MDMatrix jk = {vj, auxvec, n_dm, omega, boys};
     auto launch = [&](auto mode) {
         constexpr bool MIXED = decltype(mode)::value;

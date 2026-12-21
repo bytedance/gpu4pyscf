@@ -139,12 +139,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 1 * min(remaining_n_dm, 8);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 1;
             int i = n - i_dm * 1;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[8];
         for (int ij = 0; ij < 8; ++ij) {
@@ -171,7 +171,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             if (pair_ij_mapping == pair_kl_mapping) {
                 if (task_ij == task_kl) fac *= .5;
                 else if (task_ij < task_kl) fac = 0.;
@@ -204,7 +204,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             for (int m = 0; m < 8; ++m) {
                 vj_kl_cache[sq_kl+m*336+0] += vj_kl[m];
             } }
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             } else if (remaining_n_dm == 2) {
             for (int m = 0; m < 2; ++m) vj_kl[m] = 0.;
@@ -218,7 +218,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             for (int m = 0; m < 2; ++m) {
                 vj_kl_cache[sq_kl+m*336+0] += vj_kl[m];
             } }
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0]; }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[1] += gamma_inc[0*256] * dm_kl[1];
             } else {
@@ -241,7 +241,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             } }
             for (int m = 0; m < 8; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[1] += gamma_inc[0*256] * dm_kl[1];
@@ -268,7 +268,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else if (remaining_n_dm == 2) {
@@ -288,8 +288,8 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj        +ij_loc0+n, vj_cache [thread_id]);
-                    atomicAdd(vj+dm_size+ij_loc0+n, vj_cache1[thread_id]);
+                    atomicAdd(vj        +ij_loc0+n*npairs_ij, vj_cache [thread_id]);
+                    atomicAdd(vj+dm_size+ij_loc0+n*npairs_ij, vj_cache1[thread_id]);
                 }
             }
         } else {
@@ -311,7 +311,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(8, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -323,9 +323,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 336 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(8, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*336+kl*336]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*336+kl*336]);
             }
         }
     }
@@ -439,12 +439,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 4 * min(remaining_n_dm, 8);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 4;
             int i = n - i_dm * 4;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[32];
         for (int ij = 0; ij < 32; ++ij) {
@@ -468,7 +468,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             __syncthreads();
             double xij = Rp_cache[tx+0];
             double yij = Rp_cache[tx+16];
@@ -503,7 +503,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             for (int m = 0; m < 8; ++m) {
                 vj_kl_cache[sq_kl+m*336+0] += vj_kl[m];
             } }
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
             vj_ij[2] += R_0_0_1_0 * dm_kl[0];
@@ -529,7 +529,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             for (int m = 0; m < 2; ++m) {
                 vj_kl_cache[sq_kl+m*336+0] += vj_kl[m];
             } }
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0]; }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[4] += gamma_inc[0*256] * dm_kl[1];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
@@ -585,7 +585,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             } }
             for (int m = 0; m < 8; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[4] += gamma_inc[0*256] * dm_kl[1];
@@ -636,7 +636,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else if (remaining_n_dm == 2) {
@@ -656,8 +656,8 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj        +ij_loc0+n, vj_cache [thread_id]);
-                    atomicAdd(vj+dm_size+ij_loc0+n, vj_cache1[thread_id]);
+                    atomicAdd(vj        +ij_loc0+n*npairs_ij, vj_cache [thread_id]);
+                    atomicAdd(vj+dm_size+ij_loc0+n*npairs_ij, vj_cache1[thread_id]);
                 }
             }
         } else {
@@ -679,7 +679,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(8, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -691,9 +691,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 336 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(8, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*336+kl*336]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*336+kl*336]);
             }
         }
     }
@@ -810,12 +810,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 4 * min(remaining_n_dm, 8);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 4;
             int i = n - i_dm * 4;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[32];
         for (int ij = 0; ij < 32; ++ij) {
@@ -842,7 +842,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             if (pair_ij_mapping == pair_kl_mapping) {
                 if (task_ij == task_kl) fac *= .5;
                 else if (task_ij < task_kl) fac = 0.;
@@ -929,22 +929,22 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             for (int m = 0; m < 8; ++m) {
                 vj_kl_cache[sq_kl+m*384+288] += vj_kl[m];
             } }
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
             vj_ij[2] += R_0_0_1_0 * dm_kl[0];
             vj_ij[3] += R_0_1_0_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+1];
+            dm_kl[0] = -1 * dm[kl_loc0+1*npairs_kl];
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[1] += R_0_0_0_2 * dm_kl[0];
             vj_ij[2] += R_0_0_1_1 * dm_kl[0];
             vj_ij[3] += R_0_1_0_1 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+2];
+            dm_kl[0] = -1 * dm[kl_loc0+2*npairs_kl];
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[1] += R_0_0_1_1 * dm_kl[0];
             vj_ij[2] += R_0_0_2_0 * dm_kl[0];
             vj_ij[3] += R_0_1_1_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+3];
+            dm_kl[0] = -1 * dm[kl_loc0+3*npairs_kl];
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[1] += R_0_1_0_1 * dm_kl[0];
             vj_ij[2] += R_0_1_1_0 * dm_kl[0];
@@ -1030,7 +1030,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             for (int m = 0; m < 2; ++m) {
                 vj_kl_cache[sq_kl+m*384+288] += vj_kl[m];
             } }
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0]; }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[4] += gamma_inc[0*256] * dm_kl[1];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
@@ -1039,7 +1039,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             vj_ij[6] += R_0_0_1_0 * dm_kl[1];
             vj_ij[3] += R_0_1_0_0 * dm_kl[0];
             vj_ij[7] += R_0_1_0_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1*npairs_kl]; }
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[4] += R_0_0_0_1 * dm_kl[1];
             vj_ij[1] += R_0_0_0_2 * dm_kl[0];
@@ -1048,7 +1048,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             vj_ij[6] += R_0_0_1_1 * dm_kl[1];
             vj_ij[3] += R_0_1_0_1 * dm_kl[0];
             vj_ij[7] += R_0_1_0_1 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2*npairs_kl]; }
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[4] += R_0_0_1_0 * dm_kl[1];
             vj_ij[1] += R_0_0_1_1 * dm_kl[0];
@@ -1057,7 +1057,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             vj_ij[6] += R_0_0_2_0 * dm_kl[1];
             vj_ij[3] += R_0_1_1_0 * dm_kl[0];
             vj_ij[7] += R_0_1_1_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3*npairs_kl]; }
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[4] += R_0_1_0_0 * dm_kl[1];
             vj_ij[1] += R_0_1_0_1 * dm_kl[0];
@@ -1245,7 +1245,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             } }
             for (int m = 0; m < 8; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[4] += gamma_inc[0*256] * dm_kl[1];
@@ -1281,7 +1281,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             vj_ij[31] += R_0_1_0_0 * dm_kl[7];
             for (int m = 0; m < 8; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1*npairs_kl];
             }
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[4] += R_0_0_0_1 * dm_kl[1];
@@ -1317,7 +1317,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             vj_ij[31] += R_0_1_0_1 * dm_kl[7];
             for (int m = 0; m < 8; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2*npairs_kl];
             }
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[4] += R_0_0_1_0 * dm_kl[1];
@@ -1353,7 +1353,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             vj_ij[31] += R_0_1_1_0 * dm_kl[7];
             for (int m = 0; m < 8; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3*npairs_kl];
             }
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[4] += R_0_1_0_0 * dm_kl[1];
@@ -1404,7 +1404,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else if (remaining_n_dm == 2) {
@@ -1424,8 +1424,8 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj        +ij_loc0+n, vj_cache [thread_id]);
-                    atomicAdd(vj+dm_size+ij_loc0+n, vj_cache1[thread_id]);
+                    atomicAdd(vj        +ij_loc0+n*npairs_ij, vj_cache [thread_id]);
+                    atomicAdd(vj+dm_size+ij_loc0+n*npairs_ij, vj_cache1[thread_id]);
                 }
             }
         } else {
@@ -1447,7 +1447,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(8, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -1459,9 +1459,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 96 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(8, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*384+kl*96]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*384+kl*96]);
             }
         }
     }
@@ -1575,12 +1575,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 10 * min(remaining_n_dm, 8);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 10;
             int i = n - i_dm * 10;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[80];
         for (int ij = 0; ij < 80; ++ij) {
@@ -1604,7 +1604,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             __syncthreads();
             double xij = Rp_cache[tx+0];
             double yij = Rp_cache[tx+16];
@@ -1654,7 +1654,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             for (int m = 0; m < 8; ++m) {
                 vj_kl_cache[sq_kl+m*256+0] += vj_kl[m];
             } }
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
             vj_ij[2] += R_0_0_0_2 * dm_kl[0];
@@ -1707,7 +1707,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             for (int m = 0; m < 2; ++m) {
                 vj_kl_cache[sq_kl+m*256+0] += vj_kl[m];
             } }
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0]; }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[10] += gamma_inc[0*256] * dm_kl[1];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
@@ -1832,7 +1832,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
             } }
             for (int m = 0; m < 8; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[10] += gamma_inc[0*256] * dm_kl[1];
@@ -1931,7 +1931,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else if (remaining_n_dm == 2) {
@@ -1951,8 +1951,8 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj        +ij_loc0+n, vj_cache [thread_id]);
-                    atomicAdd(vj+dm_size+ij_loc0+n, vj_cache1[thread_id]);
+                    atomicAdd(vj        +ij_loc0+n*npairs_ij, vj_cache [thread_id]);
+                    atomicAdd(vj+dm_size+ij_loc0+n*npairs_ij, vj_cache1[thread_id]);
                 }
             }
         } else {
@@ -1974,7 +1974,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(8, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -1986,9 +1986,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 8) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 256 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(8, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*256+kl*256]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*256+kl*256]);
             }
         }
     }
@@ -2102,12 +2102,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 10 * min(remaining_n_dm, 4);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 10;
             int i = n - i_dm * 10;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[40];
         for (int ij = 0; ij < 40; ++ij) {
@@ -2131,7 +2131,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             __syncthreads();
             double xij = Rp_cache[tx+0];
             double yij = Rp_cache[tx+16];
@@ -2257,7 +2257,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             for (int m = 0; m < 4; ++m) {
                 vj_kl_cache[sq_kl+m*640+480] += vj_kl[m];
             } }
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
             vj_ij[2] += R_0_0_0_2 * dm_kl[0];
@@ -2268,7 +2268,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_1_0_1 * dm_kl[0];
             vj_ij[8] += R_0_1_1_0 * dm_kl[0];
             vj_ij[9] += R_0_2_0_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+1];
+            dm_kl[0] = -1 * dm[kl_loc0+1*npairs_kl];
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[1] += R_0_0_0_2 * dm_kl[0];
             vj_ij[2] += R_0_0_0_3 * dm_kl[0];
@@ -2279,7 +2279,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_1_0_2 * dm_kl[0];
             vj_ij[8] += R_0_1_1_1 * dm_kl[0];
             vj_ij[9] += R_0_2_0_1 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+2];
+            dm_kl[0] = -1 * dm[kl_loc0+2*npairs_kl];
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[1] += R_0_0_1_1 * dm_kl[0];
             vj_ij[2] += R_0_0_1_2 * dm_kl[0];
@@ -2290,7 +2290,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_1_1_1 * dm_kl[0];
             vj_ij[8] += R_0_1_2_0 * dm_kl[0];
             vj_ij[9] += R_0_2_1_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+3];
+            dm_kl[0] = -1 * dm[kl_loc0+3*npairs_kl];
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[1] += R_0_1_0_1 * dm_kl[0];
             vj_ij[2] += R_0_1_0_2 * dm_kl[0];
@@ -2449,7 +2449,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             for (int m = 0; m < 2; ++m) {
                 vj_kl_cache[sq_kl+m*640+480] += vj_kl[m];
             } }
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0]; }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[10] += gamma_inc[0*256] * dm_kl[1];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
@@ -2470,7 +2470,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_1_1_0 * dm_kl[1];
             vj_ij[9] += R_0_2_0_0 * dm_kl[0];
             vj_ij[19] += R_0_2_0_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1*npairs_kl]; }
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[10] += R_0_0_0_1 * dm_kl[1];
             vj_ij[1] += R_0_0_0_2 * dm_kl[0];
@@ -2491,7 +2491,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_1_1_1 * dm_kl[1];
             vj_ij[9] += R_0_2_0_1 * dm_kl[0];
             vj_ij[19] += R_0_2_0_1 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2*npairs_kl]; }
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[10] += R_0_0_1_0 * dm_kl[1];
             vj_ij[1] += R_0_0_1_1 * dm_kl[0];
@@ -2512,7 +2512,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_1_2_0 * dm_kl[1];
             vj_ij[9] += R_0_2_1_0 * dm_kl[0];
             vj_ij[19] += R_0_2_1_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3*npairs_kl]; }
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[10] += R_0_1_0_0 * dm_kl[1];
             vj_ij[1] += R_0_1_0_1 * dm_kl[0];
@@ -2763,7 +2763,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             } }
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[10] += gamma_inc[0*256] * dm_kl[1];
@@ -2807,7 +2807,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_2_0_0 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1*npairs_kl];
             }
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[10] += R_0_0_0_1 * dm_kl[1];
@@ -2851,7 +2851,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_2_0_1 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2*npairs_kl];
             }
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[10] += R_0_0_1_0 * dm_kl[1];
@@ -2895,7 +2895,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_2_1_0 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3*npairs_kl];
             }
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[10] += R_0_1_0_0 * dm_kl[1];
@@ -2954,7 +2954,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else if (remaining_n_dm == 2) {
@@ -2974,8 +2974,8 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj        +ij_loc0+n, vj_cache [thread_id]);
-                    atomicAdd(vj+dm_size+ij_loc0+n, vj_cache1[thread_id]);
+                    atomicAdd(vj        +ij_loc0+n*npairs_ij, vj_cache [thread_id]);
+                    atomicAdd(vj+dm_size+ij_loc0+n*npairs_ij, vj_cache1[thread_id]);
                 }
             }
         } else {
@@ -2997,7 +2997,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(4, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -3009,9 +3009,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 160 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(4, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*640+kl*160]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*640+kl*160]);
             }
         }
     }
@@ -3128,12 +3128,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 10 * min(remaining_n_dm, 4);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 10;
             int i = n - i_dm * 10;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[40];
         for (int ij = 0; ij < 40; ++ij) {
@@ -3160,7 +3160,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             if (pair_ij_mapping == pair_kl_mapping) {
                 if (task_ij == task_kl) fac *= .5;
                 else if (task_ij < task_kl) fac = 0.;
@@ -3438,7 +3438,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             for (int m = 0; m < 4; ++m) {
                 vj_kl_cache[sq_kl+m*640+576] += vj_kl[m];
             } }
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
             vj_ij[2] += R_0_0_0_2 * dm_kl[0];
@@ -3449,7 +3449,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_1_0_1 * dm_kl[0];
             vj_ij[8] += R_0_1_1_0 * dm_kl[0];
             vj_ij[9] += R_0_2_0_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+1];
+            dm_kl[0] = -1 * dm[kl_loc0+1*npairs_kl];
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[1] += R_0_0_0_2 * dm_kl[0];
             vj_ij[2] += R_0_0_0_3 * dm_kl[0];
@@ -3460,7 +3460,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_1_0_2 * dm_kl[0];
             vj_ij[8] += R_0_1_1_1 * dm_kl[0];
             vj_ij[9] += R_0_2_0_1 * dm_kl[0];
-            dm_kl[0] = 1 * dm[kl_loc0+2];
+            dm_kl[0] = 1 * dm[kl_loc0+2*npairs_kl];
             vj_ij[0] += R_0_0_0_2 * dm_kl[0];
             vj_ij[1] += R_0_0_0_3 * dm_kl[0];
             vj_ij[2] += R_0_0_0_4 * dm_kl[0];
@@ -3471,7 +3471,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_1_0_3 * dm_kl[0];
             vj_ij[8] += R_0_1_1_2 * dm_kl[0];
             vj_ij[9] += R_0_2_0_2 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+3];
+            dm_kl[0] = -1 * dm[kl_loc0+3*npairs_kl];
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[1] += R_0_0_1_1 * dm_kl[0];
             vj_ij[2] += R_0_0_1_2 * dm_kl[0];
@@ -3482,7 +3482,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_1_1_1 * dm_kl[0];
             vj_ij[8] += R_0_1_2_0 * dm_kl[0];
             vj_ij[9] += R_0_2_1_0 * dm_kl[0];
-            dm_kl[0] = 1 * dm[kl_loc0+4];
+            dm_kl[0] = 1 * dm[kl_loc0+4*npairs_kl];
             vj_ij[0] += R_0_0_1_1 * dm_kl[0];
             vj_ij[1] += R_0_0_1_2 * dm_kl[0];
             vj_ij[2] += R_0_0_1_3 * dm_kl[0];
@@ -3493,7 +3493,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_1_1_2 * dm_kl[0];
             vj_ij[8] += R_0_1_2_1 * dm_kl[0];
             vj_ij[9] += R_0_2_1_1 * dm_kl[0];
-            dm_kl[0] = 1 * dm[kl_loc0+5];
+            dm_kl[0] = 1 * dm[kl_loc0+5*npairs_kl];
             vj_ij[0] += R_0_0_2_0 * dm_kl[0];
             vj_ij[1] += R_0_0_2_1 * dm_kl[0];
             vj_ij[2] += R_0_0_2_2 * dm_kl[0];
@@ -3504,7 +3504,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_1_2_1 * dm_kl[0];
             vj_ij[8] += R_0_1_3_0 * dm_kl[0];
             vj_ij[9] += R_0_2_2_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+6];
+            dm_kl[0] = -1 * dm[kl_loc0+6*npairs_kl];
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[1] += R_0_1_0_1 * dm_kl[0];
             vj_ij[2] += R_0_1_0_2 * dm_kl[0];
@@ -3515,7 +3515,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_2_0_1 * dm_kl[0];
             vj_ij[8] += R_0_2_1_0 * dm_kl[0];
             vj_ij[9] += R_0_3_0_0 * dm_kl[0];
-            dm_kl[0] = 1 * dm[kl_loc0+7];
+            dm_kl[0] = 1 * dm[kl_loc0+7*npairs_kl];
             vj_ij[0] += R_0_1_0_1 * dm_kl[0];
             vj_ij[1] += R_0_1_0_2 * dm_kl[0];
             vj_ij[2] += R_0_1_0_3 * dm_kl[0];
@@ -3526,7 +3526,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_2_0_2 * dm_kl[0];
             vj_ij[8] += R_0_2_1_1 * dm_kl[0];
             vj_ij[9] += R_0_3_0_1 * dm_kl[0];
-            dm_kl[0] = 1 * dm[kl_loc0+8];
+            dm_kl[0] = 1 * dm[kl_loc0+8*npairs_kl];
             vj_ij[0] += R_0_1_1_0 * dm_kl[0];
             vj_ij[1] += R_0_1_1_1 * dm_kl[0];
             vj_ij[2] += R_0_1_1_2 * dm_kl[0];
@@ -3537,7 +3537,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[7] += R_0_2_1_1 * dm_kl[0];
             vj_ij[8] += R_0_2_2_0 * dm_kl[0];
             vj_ij[9] += R_0_3_1_0 * dm_kl[0];
-            dm_kl[0] = 1 * dm[kl_loc0+9];
+            dm_kl[0] = 1 * dm[kl_loc0+9*npairs_kl];
             vj_ij[0] += R_0_2_0_0 * dm_kl[0];
             vj_ij[1] += R_0_2_0_1 * dm_kl[0];
             vj_ij[2] += R_0_2_0_2 * dm_kl[0];
@@ -3904,7 +3904,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             for (int m = 0; m < 2; ++m) {
                 vj_kl_cache[sq_kl+m*640+576] += vj_kl[m];
             } }
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0]; }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[10] += gamma_inc[0*256] * dm_kl[1];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
@@ -3925,7 +3925,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_1_1_0 * dm_kl[1];
             vj_ij[9] += R_0_2_0_0 * dm_kl[0];
             vj_ij[19] += R_0_2_0_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1*npairs_kl]; }
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[10] += R_0_0_0_1 * dm_kl[1];
             vj_ij[1] += R_0_0_0_2 * dm_kl[0];
@@ -3946,7 +3946,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_1_1_1 * dm_kl[1];
             vj_ij[9] += R_0_2_0_1 * dm_kl[0];
             vj_ij[19] += R_0_2_0_1 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+2]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+2*npairs_kl]; }
             vj_ij[0] += R_0_0_0_2 * dm_kl[0];
             vj_ij[10] += R_0_0_0_2 * dm_kl[1];
             vj_ij[1] += R_0_0_0_3 * dm_kl[0];
@@ -3967,7 +3967,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_1_1_2 * dm_kl[1];
             vj_ij[9] += R_0_2_0_2 * dm_kl[0];
             vj_ij[19] += R_0_2_0_2 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3*npairs_kl]; }
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[10] += R_0_0_1_0 * dm_kl[1];
             vj_ij[1] += R_0_0_1_1 * dm_kl[0];
@@ -3988,7 +3988,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_1_2_0 * dm_kl[1];
             vj_ij[9] += R_0_2_1_0 * dm_kl[0];
             vj_ij[19] += R_0_2_1_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+4]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+4*npairs_kl]; }
             vj_ij[0] += R_0_0_1_1 * dm_kl[0];
             vj_ij[10] += R_0_0_1_1 * dm_kl[1];
             vj_ij[1] += R_0_0_1_2 * dm_kl[0];
@@ -4009,7 +4009,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_1_2_1 * dm_kl[1];
             vj_ij[9] += R_0_2_1_1 * dm_kl[0];
             vj_ij[19] += R_0_2_1_1 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+5]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+5*npairs_kl]; }
             vj_ij[0] += R_0_0_2_0 * dm_kl[0];
             vj_ij[10] += R_0_0_2_0 * dm_kl[1];
             vj_ij[1] += R_0_0_2_1 * dm_kl[0];
@@ -4030,7 +4030,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_1_3_0 * dm_kl[1];
             vj_ij[9] += R_0_2_2_0 * dm_kl[0];
             vj_ij[19] += R_0_2_2_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+6]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+6*npairs_kl]; }
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[10] += R_0_1_0_0 * dm_kl[1];
             vj_ij[1] += R_0_1_0_1 * dm_kl[0];
@@ -4051,7 +4051,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_2_1_0 * dm_kl[1];
             vj_ij[9] += R_0_3_0_0 * dm_kl[0];
             vj_ij[19] += R_0_3_0_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+7]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+7*npairs_kl]; }
             vj_ij[0] += R_0_1_0_1 * dm_kl[0];
             vj_ij[10] += R_0_1_0_1 * dm_kl[1];
             vj_ij[1] += R_0_1_0_2 * dm_kl[0];
@@ -4072,7 +4072,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_2_1_1 * dm_kl[1];
             vj_ij[9] += R_0_3_0_1 * dm_kl[0];
             vj_ij[19] += R_0_3_0_1 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+8]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+8*npairs_kl]; }
             vj_ij[0] += R_0_1_1_0 * dm_kl[0];
             vj_ij[10] += R_0_1_1_0 * dm_kl[1];
             vj_ij[1] += R_0_1_1_1 * dm_kl[0];
@@ -4093,7 +4093,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[18] += R_0_2_2_0 * dm_kl[1];
             vj_ij[9] += R_0_3_1_0 * dm_kl[0];
             vj_ij[19] += R_0_3_1_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+9]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+9*npairs_kl]; }
             vj_ij[0] += R_0_2_0_0 * dm_kl[0];
             vj_ij[10] += R_0_2_0_0 * dm_kl[1];
             vj_ij[1] += R_0_2_0_1 * dm_kl[0];
@@ -4672,7 +4672,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             } }
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[10] += gamma_inc[0*256] * dm_kl[1];
@@ -4716,7 +4716,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_2_0_0 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1*npairs_kl];
             }
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[10] += R_0_0_0_1 * dm_kl[1];
@@ -4760,7 +4760,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_2_0_1 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+2];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+2*npairs_kl];
             }
             vj_ij[0] += R_0_0_0_2 * dm_kl[0];
             vj_ij[10] += R_0_0_0_2 * dm_kl[1];
@@ -4804,7 +4804,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_2_0_2 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3*npairs_kl];
             }
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[10] += R_0_0_1_0 * dm_kl[1];
@@ -4848,7 +4848,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_2_1_0 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+4];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+4*npairs_kl];
             }
             vj_ij[0] += R_0_0_1_1 * dm_kl[0];
             vj_ij[10] += R_0_0_1_1 * dm_kl[1];
@@ -4892,7 +4892,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_2_1_1 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+5];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+5*npairs_kl];
             }
             vj_ij[0] += R_0_0_2_0 * dm_kl[0];
             vj_ij[10] += R_0_0_2_0 * dm_kl[1];
@@ -4936,7 +4936,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_2_2_0 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+6];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+6*npairs_kl];
             }
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[10] += R_0_1_0_0 * dm_kl[1];
@@ -4980,7 +4980,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_3_0_0 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+7];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+7*npairs_kl];
             }
             vj_ij[0] += R_0_1_0_1 * dm_kl[0];
             vj_ij[10] += R_0_1_0_1 * dm_kl[1];
@@ -5024,7 +5024,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_3_0_1 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+8];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+8*npairs_kl];
             }
             vj_ij[0] += R_0_1_1_0 * dm_kl[0];
             vj_ij[10] += R_0_1_1_0 * dm_kl[1];
@@ -5068,7 +5068,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[39] += R_0_3_1_0 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+9];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+9*npairs_kl];
             }
             vj_ij[0] += R_0_2_0_0 * dm_kl[0];
             vj_ij[10] += R_0_2_0_0 * dm_kl[1];
@@ -5127,7 +5127,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else if (remaining_n_dm == 2) {
@@ -5147,8 +5147,8 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj        +ij_loc0+n, vj_cache [thread_id]);
-                    atomicAdd(vj+dm_size+ij_loc0+n, vj_cache1[thread_id]);
+                    atomicAdd(vj        +ij_loc0+n*npairs_ij, vj_cache [thread_id]);
+                    atomicAdd(vj+dm_size+ij_loc0+n*npairs_ij, vj_cache1[thread_id]);
                 }
             }
         } else {
@@ -5170,7 +5170,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(4, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -5182,9 +5182,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 64 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(4, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*640+kl*64]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*640+kl*64]);
             }
         }
     }
@@ -5298,12 +5298,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 20 * min(remaining_n_dm, 4);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 20;
             int i = n - i_dm * 20;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[80];
         for (int ij = 0; ij < 80; ++ij) {
@@ -5327,7 +5327,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             __syncthreads();
             double xij = Rp_cache[tx+0];
             double yij = Rp_cache[tx+16];
@@ -5406,7 +5406,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             for (int m = 0; m < 4; ++m) {
                 vj_kl_cache[sq_kl+m*336+0] += vj_kl[m];
             } }
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
             vj_ij[2] += R_0_0_0_2 * dm_kl[0];
@@ -5508,7 +5508,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             for (int m = 0; m < 2; ++m) {
                 vj_kl_cache[sq_kl+m*336+0] += vj_kl[m];
             } }
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0]; }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[20] += gamma_inc[0*256] * dm_kl[1];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
@@ -5672,7 +5672,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             } }
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[20] += gamma_inc[0*256] * dm_kl[1];
@@ -5771,7 +5771,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else if (remaining_n_dm == 2) {
@@ -5791,8 +5791,8 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj        +ij_loc0+n, vj_cache [thread_id]);
-                    atomicAdd(vj+dm_size+ij_loc0+n, vj_cache1[thread_id]);
+                    atomicAdd(vj        +ij_loc0+n*npairs_ij, vj_cache [thread_id]);
+                    atomicAdd(vj+dm_size+ij_loc0+n*npairs_ij, vj_cache1[thread_id]);
                 }
             }
         } else {
@@ -5814,7 +5814,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(4, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -5826,9 +5826,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 336 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(4, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*336+kl*336]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*336+kl*336]);
             }
         }
     }
@@ -5942,12 +5942,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 20 * min(remaining_n_dm, 4);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 20;
             int i = n - i_dm * 20;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[80];
         for (int ij = 0; ij < 80; ++ij) {
@@ -5971,7 +5971,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             __syncthreads();
             double xij = Rp_cache[tx+0];
             double yij = Rp_cache[tx+16];
@@ -6173,7 +6173,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 vj_kl_cache[sq_kl+m*384+288] += vj_kl[m];
             } }
             }{
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             double R_0_0_0_1 = zpq * gamma_inc[1*256];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
@@ -6225,7 +6225,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double R_1_2_0_0 = xpq * R_2_1_0_0 + 1 * gamma_inc[2*256];
             double R_0_3_0_0 = xpq * R_1_2_0_0 + 2 * R_1_1_0_0;
             vj_ij[19] += R_0_3_0_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+1];
+            dm_kl[0] = -1 * dm[kl_loc0+1*npairs_kl];
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[1] += R_0_0_0_2 * dm_kl[0];
             vj_ij[2] += R_0_0_0_3 * dm_kl[0];
@@ -6266,7 +6266,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double R_1_2_0_1 = xpq * R_2_1_0_1 + 1 * R_2_0_0_1;
             double R_0_3_0_1 = xpq * R_1_2_0_1 + 2 * R_1_1_0_1;
             vj_ij[19] += R_0_3_0_1 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+2];
+            dm_kl[0] = -1 * dm[kl_loc0+2*npairs_kl];
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[1] += R_0_0_1_1 * dm_kl[0];
             vj_ij[2] += R_0_0_1_2 * dm_kl[0];
@@ -6297,7 +6297,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double R_1_2_1_0 = xpq * R_2_1_1_0 + 1 * R_2_0_1_0;
             double R_0_3_1_0 = xpq * R_1_2_1_0 + 2 * R_1_1_1_0;
             vj_ij[19] += R_0_3_1_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+3];
+            dm_kl[0] = -1 * dm[kl_loc0+3*npairs_kl];
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[1] += R_0_1_0_1 * dm_kl[0];
             vj_ij[2] += R_0_1_0_2 * dm_kl[0];
@@ -6587,7 +6587,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 vj_kl_cache[sq_kl+m*384+288] += vj_kl[m];
             } }
             }{
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = 1 * dm[m*dm_size+kl_loc0]; }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[20] += gamma_inc[0*256] * dm_kl[1];
             double R_0_0_0_1 = zpq * gamma_inc[1*256];
@@ -6659,7 +6659,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double R_0_3_0_0 = xpq * R_1_2_0_0 + 2 * R_1_1_0_0;
             vj_ij[19] += R_0_3_0_0 * dm_kl[0];
             vj_ij[39] += R_0_3_0_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1*npairs_kl]; }
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[20] += R_0_0_0_1 * dm_kl[1];
             vj_ij[1] += R_0_0_0_2 * dm_kl[0];
@@ -6720,7 +6720,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double R_0_3_0_1 = xpq * R_1_2_0_1 + 2 * R_1_1_0_1;
             vj_ij[19] += R_0_3_0_1 * dm_kl[0];
             vj_ij[39] += R_0_3_0_1 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2*npairs_kl]; }
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[20] += R_0_0_1_0 * dm_kl[1];
             vj_ij[1] += R_0_0_1_1 * dm_kl[0];
@@ -6771,7 +6771,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             double R_0_3_1_0 = xpq * R_1_2_1_0 + 2 * R_1_1_1_0;
             vj_ij[19] += R_0_3_1_0 * dm_kl[0];
             vj_ij[39] += R_0_3_1_0 * dm_kl[1];
-            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3]; }
+            for (int m = 0; m < 2; ++m) { dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3*npairs_kl]; }
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[20] += R_0_1_0_0 * dm_kl[1];
             vj_ij[1] += R_0_1_0_1 * dm_kl[0];
@@ -7243,7 +7243,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             }{
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[20] += gamma_inc[0*256] * dm_kl[1];
@@ -7358,7 +7358,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[79] += R_0_3_0_0 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1*npairs_kl];
             }
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[20] += R_0_0_0_1 * dm_kl[1];
@@ -7462,7 +7462,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[79] += R_0_3_0_1 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2*npairs_kl];
             }
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[20] += R_0_0_1_0 * dm_kl[1];
@@ -7556,7 +7556,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
             vj_ij[79] += R_0_3_1_0 * dm_kl[3];
             for (int m = 0; m < 4; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3*npairs_kl];
             }
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[20] += R_0_1_0_0 * dm_kl[1];
@@ -7660,7 +7660,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else if (remaining_n_dm == 2) {
@@ -7680,8 +7680,8 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj        +ij_loc0+n, vj_cache [thread_id]);
-                    atomicAdd(vj+dm_size+ij_loc0+n, vj_cache1[thread_id]);
+                    atomicAdd(vj        +ij_loc0+n*npairs_ij, vj_cache [thread_id]);
+                    atomicAdd(vj+dm_size+ij_loc0+n*npairs_ij, vj_cache1[thread_id]);
                 }
             }
         } else {
@@ -7703,7 +7703,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(4, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -7715,9 +7715,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 4) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 96 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(4, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*384+kl*96]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*384+kl*96]);
             }
         }
     }
@@ -7831,12 +7831,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 35 * min(remaining_n_dm, 2);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 35;
             int i = n - i_dm * 35;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[70];
         for (int ij = 0; ij < 70; ++ij) {
@@ -7860,7 +7860,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             __syncthreads();
             double xij = Rp_cache[tx+0];
             double yij = Rp_cache[tx+16];
@@ -7988,7 +7988,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             for (int m = 0; m < 2; ++m) {
                 vj_kl_cache[sq_kl+m*384+0] += vj_kl[m];
             } }
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
             vj_ij[2] += R_0_0_0_2 * dm_kl[0];
@@ -8171,7 +8171,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             } }
             for (int m = 0; m < 2; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[35] += gamma_inc[0*256] * dm_kl[1];
@@ -8260,7 +8260,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else {
@@ -8282,7 +8282,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(2, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -8294,9 +8294,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 384 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(2, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*384+kl*384]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*384+kl*384]);
             }
         }
     }
@@ -8410,12 +8410,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 35 * min(remaining_n_dm, 2);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 35;
             int i = n - i_dm * 35;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[70];
         for (int ij = 0; ij < 70; ++ij) {
@@ -8439,7 +8439,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             __syncthreads();
             double xij = Rp_cache[tx+0];
             double yij = Rp_cache[tx+16];
@@ -8756,7 +8756,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 vj_kl_cache[sq_kl+m*576+432] += vj_kl[m];
             } }
             }{
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             double R_0_0_0_1 = zpq * gamma_inc[1*256];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
@@ -8857,7 +8857,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             double R_1_3_0_0 = xpq * R_2_2_0_0 + 2 * R_2_1_0_0;
             double R_0_4_0_0 = xpq * R_1_3_0_0 + 3 * R_1_2_0_0;
             vj_ij[34] += R_0_4_0_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+1];
+            dm_kl[0] = -1 * dm[kl_loc0+1*npairs_kl];
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[1] += R_0_0_0_2 * dm_kl[0];
             vj_ij[2] += R_0_0_0_3 * dm_kl[0];
@@ -8928,7 +8928,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             double R_1_3_0_1 = xpq * R_2_2_0_1 + 2 * R_2_1_0_1;
             double R_0_4_0_1 = xpq * R_1_3_0_1 + 3 * R_1_2_0_1;
             vj_ij[34] += R_0_4_0_1 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+2];
+            dm_kl[0] = -1 * dm[kl_loc0+2*npairs_kl];
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[1] += R_0_0_1_1 * dm_kl[0];
             vj_ij[2] += R_0_0_1_2 * dm_kl[0];
@@ -8979,7 +8979,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             double R_1_3_1_0 = xpq * R_2_2_1_0 + 2 * R_2_1_1_0;
             double R_0_4_1_0 = xpq * R_1_3_1_0 + 3 * R_1_2_1_0;
             vj_ij[34] += R_0_4_1_0 * dm_kl[0];
-            dm_kl[0] = -1 * dm[kl_loc0+3];
+            dm_kl[0] = -1 * dm[kl_loc0+3*npairs_kl];
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[1] += R_0_1_0_1 * dm_kl[0];
             vj_ij[2] += R_0_1_0_2 * dm_kl[0];
@@ -9462,7 +9462,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             }{
             for (int m = 0; m < 2; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[35] += gamma_inc[0*256] * dm_kl[1];
@@ -9601,7 +9601,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             vj_ij[69] += R_0_4_0_0 * dm_kl[1];
             for (int m = 0; m < 2; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+1*npairs_kl];
             }
             vj_ij[0] += R_0_0_0_1 * dm_kl[0];
             vj_ij[35] += R_0_0_0_1 * dm_kl[1];
@@ -9710,7 +9710,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             vj_ij[69] += R_0_4_0_1 * dm_kl[1];
             for (int m = 0; m < 2; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+2*npairs_kl];
             }
             vj_ij[0] += R_0_0_1_0 * dm_kl[0];
             vj_ij[35] += R_0_0_1_0 * dm_kl[1];
@@ -9799,7 +9799,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             vj_ij[69] += R_0_4_1_0 * dm_kl[1];
             for (int m = 0; m < 2; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3];
+                dm_kl[m] = -1 * dm[m*dm_size+kl_loc0+3*npairs_kl];
             }
             vj_ij[0] += R_0_1_0_0 * dm_kl[0];
             vj_ij[35] += R_0_1_0_0 * dm_kl[1];
@@ -9894,7 +9894,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else {
@@ -9916,7 +9916,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(2, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -9928,9 +9928,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 144 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(2, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*576+kl*144]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*576+kl*144]);
             }
         }
     }
@@ -10044,12 +10044,12 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = 56 * min(remaining_n_dm, 2);
         for (int n = ty; n < nf3ij_dm; n += 16) {
             int i_dm = n / 56;
             int i = n - i_dm * 56;
-            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*16] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[112];
         for (int ij = 0; ij < 112; ++ij) {
@@ -10073,7 +10073,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 task_kl = task_kl0;
                 fac = 0.;
             }
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             __syncthreads();
             double xij = Rp_cache[tx+0];
             double yij = Rp_cache[tx+16];
@@ -10279,7 +10279,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 vj_kl_cache[sq_kl+m*192+0] += vj_kl[m];
             } }
             }{
-            dm_kl[0] = 1 * dm[kl_loc0+0];
+            dm_kl[0] = 1 * dm[kl_loc0];
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             double R_0_0_0_1 = zpq * gamma_inc[1*256];
             vj_ij[1] += R_0_0_0_1 * dm_kl[0];
@@ -10703,7 +10703,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
             }{
             for (int m = 0; m < 2; ++m) {
                 if (m >= remaining_n_dm) break;
-                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0+0];
+                dm_kl[m] = 1 * dm[m*dm_size+kl_loc0];
             }
             vj_ij[0] += gamma_inc[0*256] * dm_kl[0];
             vj_ij[56] += gamma_inc[0*256] * dm_kl[1];
@@ -10955,7 +10955,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 }
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+n, vj_cache[thread_id]);
+                    atomicAdd(vj+ij_loc0+n*npairs_ij, vj_cache[thread_id]);
                 }
             }
         } else {
@@ -10977,7 +10977,7 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
                 __syncthreads();
                 if (ty == 0 && task_ij < npairs_ij) {
                     for (int m = 0; m < min(2, remaining_n_dm); ++m) {
-                        atomicAdd(vj+m*dm_size +ij_loc0+n, vj_cache[thread_id+256*m]);
+                        atomicAdd(vj+m*dm_size +ij_loc0+n*npairs_ij, vj_cache[thread_id+256*m]);
                     }
                 }
             }
@@ -10989,9 +10989,9 @@ for (int dm_offset = 0; dm_offset < jk.n_dm; dm_offset += 2) {
         int sq_kl = ty + batch_kl * 16;
         int task_kl = blockIdx_y * 192 + sq_kl;
         if (task_kl < npairs_kl) {
-            int kl_loc0 = pair_kl_loc[task_kl];
+            int kl_loc0 = pair_kl_loc[0] + task_kl;
             for (int m = 0; m < min(2, remaining_n_dm); ++m) {
-                atomicAdd(vj+m*dm_size+kl_loc0+kl, vj_kl_cache[sq_kl+m*192+kl*192]);
+                atomicAdd(vj+m*dm_size+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+m*192+kl*192]);
             }
         }
     }

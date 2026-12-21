@@ -25,7 +25,8 @@ from gpu4pyscf.gto.mole import SortedGTO, PTR_BAS_COORD, RysIntEnvVars, libvhf_r
 from gpu4pyscf.scf.jk import _scale_sp_ctr_coeff, _nearest_power2, SHM_SIZE
 from gpu4pyscf.df.int3c2e_bdiv import _conc_locs, LMAX, L_AUX_MAX
 from gpu4pyscf.scf.j_engine import (
-    libvhf_md, _cache_q_cond_and_non0pairs, _dm_to_Rt, _Rt_to_dm, _sparse_ao, _VHFOpt)
+    libvhf_md, _cache_q_cond_and_non0pairs, _sparse_ao, _VHFOpt,
+    _Et_dot_dm, _jengine_dot_Et)
 
 THREADS = 128
 
@@ -154,10 +155,8 @@ class Int3c2eOpt:
         self._pair_data = (asarray(shl_pair_idx, dtype=np.int32),
                            asarray(self.shl_pair_offsets), asarray(self.pair_loc))
         # The first angular groups contain orbital shells through d.
-        self._low_blocks = sum(i <= 2 for i, j in self.bas_pair_cache)
-        self._low_pairs = int(offsets[self._low_blocks])
-        if BACKEND == 'cuda' and self._low_pairs < len(shl_pair_idx):
-            self._et_stream = cp.cuda.Stream(non_blocking=True)
+        low_blocks = sum(i <= 2 for i, j in self.bas_pair_cache)
+        self._low_pairs = int(offsets[low_blocks])
         # Product centers and inverse exponents are common to both contractions.
         geom[:3] = geom[:3,order]
         geom[3] = inv[order]
@@ -202,7 +201,7 @@ class Int3c2eOpt:
         self._dm_scheme, self._dm_shm_simple = _int3c2e_dm_scheme(lmax, aux_lmax)
         self._auxvec_scheme, self._aux_shm_simple = _int3c2e_auxvec_scheme(lmax, aux_lmax)
         # The first four groups, ss, ps, pp and ds, have pair order at most two.
-        self._short_blocks = min(4, self._low_blocks) if simple_aux else 0
+        self._short_blocks = min(4, low_blocks) if simple_aux else 0
         l = auxmol._bas[:,ANG_OF]
         self._low_aux = int(np.count_nonzero(l <= 2))
         nf3 = (l+1)*(l+2)*(l+3)//6
@@ -275,7 +274,7 @@ class Int3c2eOpt:
             self._ao_data = _sparse_ao(self.mol)
         n = len(self._ao_data[not inverse][0]) - 1
         assert mat.shape == (n, n)
-        return _VHFOpt._ao_transform(self, mat, inverse)[0]
+        return _VHFOpt._ao_transform(self, mat[None], inverse)[0]
 
     def _aux_transform(self, vec, inverse):
         auxmol = self.auxmol
@@ -299,35 +298,6 @@ class Int3c2eOpt:
             raise RuntimeError('Auxiliary basis transform failed')
         return out
 
-    def _apply_et(self, dm, rt, inverse, pack_ptr=0):
-        pairs, pair_offsets, loc = self._pair_data
-        stream = cp.cuda.get_current_stream()
-        high = stream
-        if self._low_pairs < len(pairs):
-            # The low and high angular blocks touch disjoint AO pairs.
-            high = self._et_stream
-            high.wait_event(stream.record())
-        if pack_ptr:
-            err = libvhf_md.MD_j_et_pack(
-                ctypes.c_void_p(dm.data.ptr), ctypes.c_void_p(rt.data.ptr),
-                ctypes.c_void_p(pack_ptr), ctypes.c_void_p(pair_offsets.data.ptr),
-                ctypes.byref(self.int3c2e_envs), ctypes.c_void_p(pairs.data.ptr),
-                ctypes.c_void_p(loc.data.ptr), len(pairs), self._low_pairs,
-                ctypes.c_void_p(stream.ptr), ctypes.c_void_p(high.ptr))
-        else:
-            err = libvhf_md.MD_j_et(
-                ctypes.c_void_p(dm.data.ptr), ctypes.c_void_p(rt.data.ptr),
-                ctypes.byref(self.int3c2e_envs), ctypes.c_void_p(pairs.data.ptr),
-                ctypes.c_void_p(loc.data.ptr), len(pairs), self._low_pairs,
-                int(inverse), ctypes.c_void_p(stream.ptr), ctypes.c_void_p(high.ptr))
-        if high is not stream:
-            ready = high.record()
-            if not inverse and not err:
-                return ready
-            stream.wait_event(ready)
-        if err:
-            raise RuntimeError('MD_j_et failed')
-
     def contract_dm(self, dm, hermi=0, *, mixed_precision=None, _spherical=False):
         if self.int3c2e_envs is None:
             self.build()
@@ -346,6 +316,7 @@ class Int3c2eOpt:
         dm = cp.asarray(dm.reshape(n_dm,nao,nao), order='C')
         if hermi != 1:
             dm = transpose_sum(dm)
+            dm *= .5
 
         nsp_lookup, shm_size = self._dm_scheme
         if self._simple_aux and mol.omega == 0:
@@ -359,55 +330,38 @@ class Int3c2eOpt:
         if mixed_precision is None:
             mixed_precision = __config__.mixed_precision
         mixed = bool(mixed_precision and n_dm == 1 and omega == 0 and self._mixed_eligible)
-        dm_xyz = cp.empty(dm_xyz_size * (2 if mixed else 1))
+        # The optional ffloat copy starts one FP64 row after the coefficients.
+        dm_xyz = cp.empty((2 if mixed else 1, dm_xyz_size))
         boys = _get_boys_table()
         int3c2e_envs = self.int3c2e_envs
         stream = cp.cuda.get_current_stream()
         vj_aux = cp.zeros((n_dm, naux))
+        dm_ksh = self._dm_ksh_offsets
+        theta_map_ptr = ctypes.c_void_p(self._theta_map.data.ptr if self._theta_map.size else 0)
         for i_dm in range(n_dm):
-            if BACKEND == 'cuda':
-                fuse_dm_pack = mixed and len(shl_pair_idx) < 100000
-                pack_ptr = int(dm_xyz.data.ptr) + int(dm_xyz_size) * 8 if fuse_dm_pack else 0
-                ready = self._apply_et(dm[i_dm], dm_xyz, False, pack_ptr)
-                mixed_flag = 2 if fuse_dm_pack else int(mixed)
-            else:
-                ready = None
-                _dm_to_Rt(mol, dm[i_dm], shl_pair_idx, pair_loc, int3c2e_envs, out=dm_xyz)
-                mixed_flag = int(mixed)
-            # Start the low orders while the other stream transforms f/g pairs.
-            batches = (pair_ij_offsets,)
-            if ready is not None:
-                batches = (pair_ij_offsets[:self._low_blocks+1],
-                           pair_ij_offsets[self._low_blocks:])
-            dm_ksh = self._dm_ksh_offsets
-            dm_nk_low = self._dm_low_aux_blocks
-            theta_map_ptr = ctypes.c_void_p(self._theta_map.data.ptr if self._theta_map.size else 0)
-            for n, groups in enumerate(batches):
-                if n:
-                    stream.wait_event(ready)
-                err = libvhf_md.contract_int3c2e_dm(
-                    ctypes.cast(vj_aux[i_dm].data.ptr, ctypes.c_void_p),
-                    ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
-                    ctypes.c_int(1), ctypes.c_int(dm_nk_low),
-                    ctypes.byref(int3c2e_envs), ctypes.c_int(0 if (n == 0 and ready is not None and self._simple_aux and omega == 0) else shm_size),
-                    ctypes.c_int(len(groups)-1),
-                    ctypes.c_int(len(dm_ksh)-1),
-                    ctypes.cast(groups.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(dm_ksh.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
-                    ctypes.c_void_p(self._pair_geom.data.ptr), ctypes.c_int(len(shl_pair_idx)),
-                    theta_map_ptr,
-                    ctypes.c_void_p(self._theta_cache.data.ptr),
-                    ctypes.c_double(omega), boys, ctypes.c_int(mixed_flag),
-                    ctypes.c_int(_spherical), ctypes.c_int(dm_xyz_size),
-                    ctypes.c_int(self._short_blocks if n == 0 and omega == 0 else 0),
-                    ctypes.c_void_p(stream.ptr))
-                if err != 0:
-                    raise RuntimeError('contract_int3c2e_dm kernel failed')
-        if hermi == 1:
-            vj_aux *= 2
+            _Et_dot_dm(dm_xyz, dm[i_dm], int3c2e_envs, shl_pair_idx, pair_loc,
+                       self._low_pairs, pair_ij_offsets, mixed=mixed)
+            err = libvhf_md.contract_int3c2e_dm(
+                ctypes.cast(vj_aux[i_dm].data.ptr, ctypes.c_void_p),
+                ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(1), ctypes.c_int(self._dm_low_aux_blocks),
+                ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
+                ctypes.c_int(sp_blocks),
+                ctypes.c_int(len(dm_ksh)-1),
+                ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
+                ctypes.cast(dm_ksh.data.ptr, ctypes.c_void_p),
+                ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
+                ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
+                ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
+                ctypes.c_void_p(self._pair_geom.data.ptr), ctypes.c_int(len(shl_pair_idx)),
+                theta_map_ptr,
+                ctypes.c_void_p(self._theta_cache.data.ptr),
+                ctypes.c_double(omega), boys, ctypes.c_int(mixed),
+                ctypes.c_int(_spherical), ctypes.c_int(dm_xyz_size),
+                ctypes.c_int(self._short_blocks if omega == 0 else 0),
+                ctypes.c_void_p(stream.ptr))
+            if err != 0:
+                raise RuntimeError('contract_int3c2e_dm kernel failed')
         if dm_ndim == 2:
             vj_aux = vj_aux[0]
         log.timer_debug1('processing contract_int3c2e_dm', *t0)
@@ -455,29 +409,16 @@ class Int3c2eOpt:
         aux_xyz_loc = self._aux_xyz_loc
         stream = cp.cuda.get_current_stream()
         for i_dm in range(n_dm):
-            if mixed and BACKEND == 'cuda':
-                pack_ptr = int(aux_xyz.data.ptr) + int(self._aux_xyz_size) * 8
-                err = libvhf_md.aux_to_Rt_pack(
-                    ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
-                    ctypes.c_void_p(pack_ptr),
-                    ctypes.cast(self._aux_group_info.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(auxvec[i_dm].data.ptr, ctypes.c_void_p),
-                    ctypes.byref(int3c2e_envs),
-                    ctypes.cast(aux_loc.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
-                    ctypes.c_int(auxmol.nbas),
-                    ctypes.c_void_p(stream.ptr))
-                aux_mixed_flag = 2
-            else:
-                err = libvhf_md.aux_to_Rt(
-                    ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(auxvec[i_dm].data.ptr, ctypes.c_void_p),
-                    ctypes.byref(int3c2e_envs),
-                    ctypes.cast(aux_loc.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
-                    ctypes.c_int(auxmol.nbas),
-                    ctypes.c_void_p(stream.ptr))
-                aux_mixed_flag = int(mixed)
+            err = libvhf_md.aux_to_Rt(
+                ctypes.c_void_p(aux_xyz.data.ptr),
+                ctypes.c_void_p(auxvec[i_dm].data.ptr),
+                ctypes.byref(int3c2e_envs),
+                ctypes.c_void_p(aux_loc.data.ptr),
+                ctypes.c_void_p(aux_xyz_loc.data.ptr),
+                ctypes.c_int(auxmol.nbas),
+                ctypes.c_int(mixed),
+                ctypes.c_void_p(self._aux_group_info.data.ptr),
+                ctypes.c_void_p(stream.ptr))
             if err:
                 raise RuntimeError('aux_to_Rt kernel failed')
             theta_map_ptr = ctypes.c_void_p(self._theta_map.data.ptr if self._theta_map.size else 0)
@@ -497,17 +438,15 @@ class Int3c2eOpt:
                 ctypes.c_void_p(self._pair_geom.data.ptr), ctypes.c_int(len(shl_pair_idx)),
                 theta_map_ptr,
                 ctypes.c_void_p(self._theta_cache.data.ptr),
-                ctypes.c_double(omega), boys, ctypes.c_int(aux_mixed_flag), ctypes.c_int(_spherical),
+                ctypes.c_double(omega), boys, ctypes.c_int(mixed), ctypes.c_int(_spherical),
                 ctypes.c_int(self._aux_xyz_size),
                 ctypes.c_int(self._aux_short if omega == 0 else 0),
                 ctypes.c_void_p(stream.ptr))
             if err != 0:
                 raise RuntimeError('contract_int3c2e_auxvec kernel failed')
-            if BACKEND == 'cuda':
-                vj[i_dm].fill(0.)
-                self._apply_et(vj[i_dm], vj_xyz[i_dm], 2)
-            else:
-                _Rt_to_dm(mol, vj_xyz[i_dm], shl_pair_idx, pair_loc, int3c2e_envs, out=vj[i_dm])
+            vj[i_dm].fill(0.)
+            _jengine_dot_Et(vj[i_dm], vj_xyz[i_dm], int3c2e_envs, shl_pair_idx,
+                            pair_loc, self._low_pairs, pair_ij_offsets)
         log.timer_debug1('processing contract_int3c2e_auxvec', *t0)
 
         if auxvec_ndim == 1:

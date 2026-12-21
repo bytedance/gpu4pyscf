@@ -231,7 +231,7 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     if constexpr (traces && LIJ == 3) tr_k += 3*N;
     int task_ij = ij0 + tx;
     bool valid_ij = task_ij < bounds.npairs_ij;
-    int ij_loc = bounds.pair_ij_loc[valid_ij ? task_ij : ij0];
+    int ij_loc = bounds.pair_ij_loc[0] + (valid_ij ? task_ij : ij0);
     for (int i = tid; i < KL; i += N*N) {
         if (active & (Mask(1) << (i/N))) {
             if constexpr (FP32_ONLY) {
@@ -242,15 +242,15 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             }
             if constexpr (traces && LKL == 3) {
                 if (!(ffloat_mask & (Mask(1) << (i/N)))) {
-                    int loc = bounds.pair_kl_loc[kl0+i < bounds.npairs_kl ? kl0+i : kl0];
-                    cubic_trace(tr_k+i, jk.dm+loc, KL);
+                    int loc = bounds.pair_kl_loc[0] + (kl0+i < bounds.npairs_kl ? kl0+i : kl0);
+                    cubic_trace(tr_k+i, jk.dm+loc, KL, bounds.npairs_kl);
                 }
             }
         }
     }
     if (ty == 0) {
         if constexpr (traces && LIJ == 3) {
-            if (active & ~ffloat_mask) cubic_trace(tr_i+tx, jk.dm+ij_loc, N);
+            if (active & ~ffloat_mask) cubic_trace(tr_i+tx, jk.dm+ij_loc, N, bounds.npairs_ij);
         }
         if constexpr (FP32_ONLY) {
             stage_single(Rp+tx, N, gi, task_ij, gi+ij0*5, PI_FAC);
@@ -268,7 +268,7 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     if constexpr (reuse) {
 #pragma unroll
         for (int i = 0; i < nf3(LIJ); ++i)
-            dij0[i] = dens[ij_loc+i].hi;
+            dij0[i] = dens[ij_loc+i*bounds.npairs_ij].hi;
     }
     double vj_ij[nf3(LIJ)] = {};
     // Pack short kl vectors across batches to keep more shuffle lanes busy.
@@ -291,7 +291,7 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
         int start = kl0 + batch*N;
         int task_kl = start + ty;
         bool valid_kl = task_kl < bounds.npairs_kl;
-        int kl_loc = bounds.pair_kl_loc[valid_kl ? task_kl : kl0];
+        int kl_loc = bounds.pair_kl_loc[0] + (valid_kl ? task_kl : kl0);
         int j = batch*N + ty;
         // When both sides use the same pair list, each quartet updates
         // both outputs. Apply the same symmetry factor in all precisions.
@@ -342,9 +342,9 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             if constexpr (polynomial && LIJ >= 3 && LKL >= 2) {
                 float dij[nf3(LIJ)], dkl[nf3(LKL)];
 #pragma unroll
-                for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i].hi;
+                for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i*bounds.npairs_ij].hi;
 #pragma unroll
-                for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc+k].hi;
+                for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc+k*bounds.npairs_kl].hi;
                 contract_polynomial<LKL, LIJ>(vij, dkl, ff, -xx, -yy, -zz);
                 contract_polynomial<LIJ, LKL>(vkl, dij, ff, xx, yy, zz);
             } else {
@@ -358,8 +358,8 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
                         Component b = kl.xyz[k];
                         float s = rf[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
                         if ((b.x + b.y + b.z) & 1) s = -s;
-                        vkl[k] += s * (reuse ? dij0[i] : dens[ij_loc+i].hi);
-                        vij[i] += s * dens[kl_loc+k].hi;
+                        vkl[k] += s * (reuse ? dij0[i] : dens[ij_loc+i*bounds.npairs_ij].hi);
+                        vij[i] += s * dens[kl_loc+k*bounds.npairs_kl].hi;
                     }
                 }
             }
@@ -380,15 +380,20 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             scale = {scale.hi*weight, scale.lo*weight};
             boys_ffloat<M>(jk.boys[M], fs, ffloat_add(a, b), ffloat_norm2(xx,yy,zz), scale);
             ffloat vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
+            ffloat dij[nf3(LIJ)], dkl[nf3(LKL)];
+#pragma unroll
+            for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i*bounds.npairs_ij];
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc+k*bounds.npairs_kl];
             // With a linear kl pair, each ij output needs only four terms.
             // Polynomial setup cost outweighed the savings for 3+1 and 4+1.
             if constexpr (polynomial && LKL >= 2) {
-                contract_polynomial<LKL, LIJ>(vij, dens+kl_loc, fs, -xx, -yy, -zz);
-                contract_polynomial<LIJ, LKL>(vkl, dens+ij_loc, fs, xx, yy, zz);
+                contract_polynomial<LKL, LIJ>(vij, dkl, fs, -xx, -yy, -zz);
+                contract_polynomial<LIJ, LKL>(vkl, dij, fs, xx, yy, zz);
             } else {
                 ffloat rs[nf3(M)];
                 hermite_R<M>(rs, fs, xx, yy, zz);
-                contract_hermite<LIJ, LKL>(vij, vkl, rs, dens+ij_loc, dens+kl_loc);
+                contract_hermite<LIJ, LKL>(vij, vkl, rs, dij, dkl);
             }
 #pragma unroll
             for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_contraction<LIJ, LKL>(vij[i]);
@@ -396,7 +401,7 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_contraction<LIJ, LKL>(vkl[k]);
         } else {
             contract_fp64<LIJ, LKL, KL>(jk, vj_ij, vj_kl, ij_loc, kl_loc,
-                    Rp[tx+3*N], Rq[j+3*KL], x, y, z, fac, tr_i+tx, tr_k+j);
+                    Rp[tx+3*N], Rq[j+3*KL], x, y, z, fac, tr_i+tx, tr_k+j, bounds);
         }
         // Buffering eight doubles for LKL=1 competes with the larger
         // ffloat/FP64 ij accumulators above order 2. Reduce those batches
@@ -414,17 +419,17 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             }
             if (tx / (N/vectors) == row) {
                 int k = tx / (N/row_width) % components;
-                dst = valid_kl ? kl_loc + k : -1;
+                dst = valid_kl ? kl_loc + k*bounds.npairs_kl : -1;
             }
             // active shifts right after each batch. A mask of 1 means
             // this is the last live batch, so flush even a partial row.
             if (++row == vectors || active == 1) {
-                reduce_row<row_width, 0>(jk.vj+(dst >= 0 ? dst : 0), rows, row_width, dst >= 0);
+                reduce_row<row_width>(jk.vj+(dst >= 0 ? dst : 0), rows, row_width, dst >= 0, 0);
                 row = 0;
                 dst = -1;
             }
         } else {
-            reduce_kl<LKL>(jk.vj+kl_loc, vj_kl, valid_kl);
+            reduce_kl<LKL>(jk.vj+kl_loc, vj_kl, valid_kl, bounds.npairs_kl);
         }
     }
     reduce_ij<LIJ>(jk, bounds, Rq, vj_ij, ij0, tx, ty);
@@ -631,12 +636,13 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
         // The transformed source already includes the E coefficients.
         double deriv_bound[7] = {1., g1/inv_sqrt_2p, 2.*g2*p, 2.*g3*p/inv_sqrt_2p,
                                  4.*g4*p*p, 4.*g5*p*p/inv_sqrt_2p, 8.*g6*p*p*p};
-        int dm_offset = pair_loc[pair_idx];
+        int dm_offset = pair_loc[0]+pair_idx;
         for (int tx = 0; tx <= li+lj; ++tx)
         for (int txy = tx; txy <= li+lj; ++txy)
         for (int order = txy; order <= li+lj; ++order) {
             double dm_coeff = dm_xyz[dm_offset];
-            dm_ffloat[dm_offset++] = double_to_ffloat(dm_coeff);
+            dm_ffloat[dm_offset] = double_to_ffloat(dm_coeff);
+            dm_offset += npairs;
             qd += fabs(dm_coeff) * deriv_bound[order];
         }
         qd *= pair_scale;
@@ -709,6 +715,7 @@ template<int N>
 __device__ static inline
 double warp_prefix_cumsum(double x, int lane)
 {
+    setup_context();
 #pragma unroll
     for (int offset = 1; offset < N; offset *= 2) {
         double prev = __shfl_up_sync(~lane_mask_t(0), x, offset);
@@ -731,7 +738,8 @@ void block_cumsum(double &fp32, double &ffloat_qd, double &fp32_total, double &f
 {
     setup_context();
     constexpr int nwarps = PRECISION_SCAN_THREADS / WARP_SIZE;
-    __shared__ double fp32_warp_totals[nwarps], ffloat_warp_totals[nwarps];
+    DECLARE_SHARED(double, fp32_warp_totals, [nwarps]);
+    DECLARE_SHARED(double, ffloat_warp_totals, [nwarps]);
     int lane = threadIdx_x % WARP_SIZE;
     int warp = threadIdx_x / WARP_SIZE;
     fp32 = warp_prefix_cumsum<WARP_SIZE>(fp32, lane);

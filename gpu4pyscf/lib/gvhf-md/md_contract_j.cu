@@ -175,9 +175,9 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         if (task_ij >= npairs_ij) {
             task_ij = task_ij0;
         }
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0]+task_ij;
         for (int n = yslot_id; n < nf3ij; n += yslots) {
-            dm_ij_cache[n*threadsx] = dm[ij_loc0+n];
+            dm_ij_cache[n*threadsx] = dm[ij_loc0+n*npairs_ij];
         }
         double vj_ij[IJ_SIZE];
 #pragma unroll
@@ -316,9 +316,9 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             }
 
             if (task_kl < npairs_kl) {
-                int kl_loc0 = pair_kl_loc[task_kl];
+                int kl_loc0 = pair_kl_loc[0]+task_kl;
                 for (int k = 0; k < nf3kl; ++k) {
-                    double dm_kl = efg_phase[k] * dm[kl_loc0+k];
+                    double dm_kl = efg_phase[k] * dm[kl_loc0+k*npairs_kl];
                     int p1_ij = k * nf3ij;
 #pragma unroll
                     for (int n = 0, i = gout_id; n < IJ_SIZE; ++n, i += gout_stride) {
@@ -334,7 +334,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             int task_ij = task_ij0 + tx;
             int ij_loc0 = 0;
             if (task_ij < npairs_ij) {
-                ij_loc0 = pair_ij_loc[task_ij];
+                ij_loc0 = pair_ij_loc[0]+task_ij;
             }
 #pragma unroll
             for (int n = 0, i = gout_id; n < IJ_SIZE; ++n, i += gout_stride) {
@@ -349,7 +349,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 }
                 __syncthreads();
                 if (ty == 0 && i < nf3ij && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+i, vj_cache[0]);
+                    atomicAdd(vj+ij_loc0+i*npairs_ij, vj_cache[0]);
                 }
             }
         }
@@ -365,8 +365,8 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             int sq_kl = ty + batch_kl * threadsy;
             int task_kl = kl_block * bsizey + sq_kl;
             if (task_kl < npairs_kl) {
-                int kl_loc0 = pair_kl_loc[task_kl];
-                atomicAdd(vj+kl_loc0+kl, vj_kl_cache[sq_kl+kl*bsizey]);
+                int kl_loc0 = pair_kl_loc[0]+task_kl;
+                atomicAdd(vj+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+kl*bsizey]);
             }
         }
     }
@@ -515,12 +515,12 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             task_ij = task_ij0;
         }
         double *dm = jk.dm;
-        int ij_loc0 = pair_ij_loc[task_ij];
+        int ij_loc0 = pair_ij_loc[0] + task_ij;
         int nf3ij_dm = nf3ij * min(jk.n_dm, DM_BLOCK);
         for (int n = yslot_id; n < nf3ij_dm; n += yslots) {
             int i_dm = n / nf3ij;
             int i = n - i_dm * nf3ij;
-            dm_ij_cache[n*threadsx] = dm[i_dm*dm_size+ij_loc0+i];
+            dm_ij_cache[n*threadsx] = dm[i_dm*dm_size+ij_loc0+i*npairs_ij];
         }
         double vj_ij[IJ_SIZE_FOR_MULTIDM*DM_BLOCK];
 #pragma unroll
@@ -657,9 +657,9 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                     }
                 }
                 if (task_kl < npairs_kl) {
-                    int kl_loc0 = pair_kl_loc[task_kl];
+                    int kl_loc0 = pair_kl_loc[0] + task_kl;
                     for (int k = 0; k < nf3kl; ++k) {
-                        double dm_kl = efg_phase[k] * dm[kl_loc0+k];
+                        double dm_kl = efg_phase[k] * dm[kl_loc0+k*npairs_kl];
                         int p1_ij = k * nf3ij;
 #pragma unroll
                         for (int n = 0, i = gout_id; n < IJ_SIZE_FOR_MULTIDM; ++n, i += gout_stride) {
@@ -699,11 +699,11 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                     }
                 }
                 if (task_kl < npairs_kl) {
-                    int kl_loc0 = pair_kl_loc[task_kl];
+                    int kl_loc0 = pair_kl_loc[0] + task_kl;
                     for (int k = 0; k < nf3kl; ++k) {
                         double phase = efg_phase[k];
-                        double dm_kl  = phase * dm [kl_loc0+k];
-                        double dm_kl1 = phase * dm1[kl_loc0+k];
+                        double dm_kl  = phase * dm [kl_loc0+k*npairs_kl];
+                        double dm_kl1 = phase * dm1[kl_loc0+k*npairs_kl];
                         int p1_ij = k * nf3ij;
 #pragma unroll
                         for (int n = 0, i = gout_id; n < IJ_SIZE_FOR_MULTIDM; ++n, i += gout_stride) {
@@ -762,13 +762,13 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                     }
                 }
                 if (task_kl < npairs_kl) {
-                    int kl_loc0 = pair_kl_loc[task_kl];
+                    int kl_loc0 = pair_kl_loc[0] + task_kl;
                     for (int k = 0; k < nf3kl; ++k) {
                         double phase = efg_phase[k];
-                        double dm_kl0 = phase * dm [kl_loc0+k];
-                        double dm_kl1 = phase * dm1[kl_loc0+k];
-                        double dm_kl2 = phase * dm2[kl_loc0+k];
-                        double dm_kl3 = phase * dm3[kl_loc0+k];
+                        double dm_kl0 = phase * dm [kl_loc0+k*npairs_kl];
+                        double dm_kl1 = phase * dm1[kl_loc0+k*npairs_kl];
+                        double dm_kl2 = phase * dm2[kl_loc0+k*npairs_kl];
+                        double dm_kl3 = phase * dm3[kl_loc0+k*npairs_kl];
                         int p1_ij = k * nf3ij;
 #pragma unroll
                         for (int n = 0, i = gout_id; n < IJ_SIZE_FOR_MULTIDM; ++n, i += gout_stride) {
@@ -801,7 +801,7 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 }
                 __syncthreads();
                 if (ty == 0 && i < nf3ij && task_ij < npairs_ij) {
-                    atomicAdd(vj+ij_loc0+i, vj_cache[0]);
+                    atomicAdd(vj+ij_loc0+i*npairs_ij, vj_cache[0]);
                 }
             }
         } else if (jk.n_dm == 2) {
@@ -822,8 +822,8 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 }
                 __syncthreads();
                 if (ty == 0 && i < nf3ij && task_ij < npairs_ij) {
-                    atomicAdd(vj        +ij_loc0+i, vj_cache [0]);
-                    atomicAdd(vj+dm_size+ij_loc0+i, vj_cache1[0]);
+                    atomicAdd(vj        +ij_loc0+i*npairs_ij, vj_cache [0]);
+                    atomicAdd(vj+dm_size+ij_loc0+i*npairs_ij, vj_cache1[0]);
                 }
             }
         } else {
@@ -846,7 +846,7 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 __syncthreads();
                 if (ty == 0 && i < nf3ij && task_ij < npairs_ij) {
                     for (int m = 0; m < min(jk.n_dm, DM_BLOCK); ++m) {
-                        atomicAdd(vj+dm_size*m+ij_loc0+i, vj_cache[threads*m]);
+                        atomicAdd(vj+dm_size*m+ij_loc0+i*npairs_ij, vj_cache[threads*m]);
                     }
                 }
             }
@@ -870,25 +870,25 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             int sq_kl = ty + batch_kl * threadsy;
             int task_kl = blockIdx_y * bsizey + sq_kl;
             if (task_kl < npairs_kl) {
-                int kl_loc0 = pair_kl_loc[task_kl];
+                int kl_loc0 = pair_kl_loc[0] + task_kl;
                 switch (jk.n_dm) {
                 case 1:
-                    atomicAdd(vj+kl_loc0+kl, vj_kl_cache[sq_kl+kl*bsizey]);
+                    atomicAdd(vj+kl_loc0+kl*npairs_kl, vj_kl_cache[sq_kl+kl*bsizey]);
                     break;
                 case 2:
-                    atomicAdd(vj +kl_loc0+kl, vj_kl_cache [sq_kl+kl*bsizey]);
-                    atomicAdd(vj1+kl_loc0+kl, vj_kl_cache1[sq_kl+kl*bsizey]);
+                    atomicAdd(vj +kl_loc0+kl*npairs_kl, vj_kl_cache [sq_kl+kl*bsizey]);
+                    atomicAdd(vj1+kl_loc0+kl*npairs_kl, vj_kl_cache1[sq_kl+kl*bsizey]);
                     break;
                 case 3:
-                    atomicAdd(vj +kl_loc0+kl, vj_kl_cache [sq_kl+kl*bsizey]);
-                    atomicAdd(vj1+kl_loc0+kl, vj_kl_cache1[sq_kl+kl*bsizey]);
-                    atomicAdd(vj2+kl_loc0+kl, vj_kl_cache2[sq_kl+kl*bsizey]);
+                    atomicAdd(vj +kl_loc0+kl*npairs_kl, vj_kl_cache [sq_kl+kl*bsizey]);
+                    atomicAdd(vj1+kl_loc0+kl*npairs_kl, vj_kl_cache1[sq_kl+kl*bsizey]);
+                    atomicAdd(vj2+kl_loc0+kl*npairs_kl, vj_kl_cache2[sq_kl+kl*bsizey]);
                     break;
                 default:
-                    atomicAdd(vj +kl_loc0+kl, vj_kl_cache [sq_kl+kl*bsizey]);
-                    atomicAdd(vj1+kl_loc0+kl, vj_kl_cache1[sq_kl+kl*bsizey]);
-                    atomicAdd(vj2+kl_loc0+kl, vj_kl_cache2[sq_kl+kl*bsizey]);
-                    atomicAdd(vj3+kl_loc0+kl, vj_kl_cache3[sq_kl+kl*bsizey]);
+                    atomicAdd(vj +kl_loc0+kl*npairs_kl, vj_kl_cache [sq_kl+kl*bsizey]);
+                    atomicAdd(vj1+kl_loc0+kl*npairs_kl, vj_kl_cache1[sq_kl+kl*bsizey]);
+                    atomicAdd(vj2+kl_loc0+kl*npairs_kl, vj_kl_cache2[sq_kl+kl*bsizey]);
+                    atomicAdd(vj3+kl_loc0+kl*npairs_kl, vj_kl_cache3[sq_kl+kl*bsizey]);
                 }
             }
         }

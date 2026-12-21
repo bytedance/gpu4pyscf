@@ -26,6 +26,7 @@
 #include <atomic>
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/math.hpp>
 
 #define warpSize (item.get_sub_group().get_max_local_range()[0])
 
@@ -124,7 +125,27 @@ static inline int __syncthreads_or(int predicate) {
 // which equals the full sub-group here.
 #define __shfl_down_sync(mask, val, delta, ...) (sycl::shift_group_left((item.get_sub_group()), (val), (delta)))
 #define __ballot_sync(mask, predicate) (sycl::reduce_over_group(item.get_sub_group(), (predicate) ? (0x1 << item.get_sub_group().get_local_linear_id()) : 0, sycl::plus<>()))
+#define __shfl_up_sync(mask, val, delta, ...) sycl::shift_group_right(item.get_sub_group(), (val), (delta))
+#define __shfl_sync(mask, val, src, ...) sycl::select_from_group(item.get_sub_group(), (val), sycl::id<1>(src))
 #define __popc(x) (sycl::popcount(x))
+
+// Bit conversions and explicit rounding for float-float arithmetic.
+#define __double2hiint sycl::ext::intel::math::double2hiint
+#define __double2loint sycl::ext::intel::math::double2loint
+#define __hiloint2double sycl::ext::intel::math::hiloint2double
+#define __int_as_float sycl::ext::intel::math::int_as_float
+#define __uint_as_float sycl::ext::intel::math::uint_as_float
+#define __float_as_int sycl::ext::intel::math::float_as_int
+#define __float_as_uint sycl::ext::intel::math::float_as_uint
+#define __longlong_as_double sycl::ext::intel::math::longlong_as_double
+#define __double_as_longlong sycl::ext::intel::math::double_as_longlong
+#define __int2float_rn sycl::ext::intel::math::int2float_rn
+#define __fadd_rn sycl::ext::intel::math::fadd_rn
+#define __fsub_rn sycl::ext::intel::math::fsub_rn
+#define __fmul_rn sycl::ext::intel::math::fmul_rn
+#define __fmaf_rn sycl::ext::intel::math::fmaf_rn
+inline float __fdividef(float x, float y) { return x / y; }
+inline float rsqrtf(float x) { return sycl::rsqrt(x); }
 
 template <typename T> __attribute__((always_inline)) auto ceil(T x) { return sycl::ceil(x); }
 template <typename T> __attribute__((always_inline)) auto ceilf(T x) { return sycl::ceil(x); }

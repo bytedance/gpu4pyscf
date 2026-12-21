@@ -120,14 +120,14 @@ __device__ static constexpr int quartic_factor(int i, int j, int k, int l)
 }
 
 // Trace the two repeated indices of a cubic coefficient tensor once per pair.
-__device__ static inline void cubic_trace(double *out, const double *d, int stride)
+__device__ static inline void cubic_trace(double *out, const double *d, int stride, int component_stride)
 {
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
         double a = 0.;
 #pragma unroll
         for (int j = 0; j < 3; ++j)
-            a += cubic_factor(i,j,j) * d[derivative<3>(i,j,j)];
+            a += cubic_factor(i,j,j) * d[derivative<3>(i,j,j)*component_stride];
         out[i*stride] = a;
     }
 }
@@ -352,8 +352,8 @@ static constexpr int ij_reduction_width[] = {1, 4, 4, 8, 8, 8, 8};
 
 // A 16-lane row reduces C independent components. Each exchange splits
 // their ownership between the two halves and keeps the same addition tree.
-template<int C, int STRIDE = 1>
-__device__ static inline void reduce_row(double *out, double *values, int count, bool valid)
+template<int C>
+__device__ static inline void reduce_row(double *out, double *values, int count, bool valid, int stride)
 {
     setup_context();
     constexpr int N = MD_J_TILE_THREADS;
@@ -381,7 +381,7 @@ __device__ static inline void reduce_row(double *out, double *values, int count,
         v += __shfl_down_sync(~lane_mask_t(0), v, offset, W);
     }
     if (valid && tx % W == 0 && tx/W < count) {
-        atomicAdd(out+STRIDE*(tx/W), v);
+        atomicAdd(out+stride*(tx/W), v);
     }
 }
 
@@ -430,20 +430,26 @@ __device__ static inline void contract_hermite(T *vj_ij, T *vj_kl, const T *r,
 template<int LIJ, int LKL, int KL>
 __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, double *vj_kl,
         int ij_loc, int kl_loc, double p2, double q2, double x, double y, double z,
-        double fac, const double *tr_i, const double *tr_k)
+        double fac, const double *tr_i, const double *tr_k, const MDBoundsInfo &bounds)
 {
+    // Each component spans all pairs in its angular group.
+    double dij[nf3(LIJ)], dkl[nf3(LKL)];
+#pragma unroll
+    for (int i = 0; i < nf3(LIJ); ++i) dij[i] = jk.dm[ij_loc+i*bounds.npairs_ij];
+#pragma unroll
+    for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
     constexpr int M = LIJ + LKL;
     constexpr int N = MD_J_TILE_THREADS;
     double f[2*(M+1)], r[nf3(M)];
     boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
     if (use_polynomial<LIJ, LKL> && jk.omega == 0) {
-        contract_polynomial<LKL, LIJ>(vj_ij, jk.dm+kl_loc, f, -x, -y, -z,
+        contract_polynomial<LKL, LIJ>(vj_ij, dkl, f, -x, -y, -z,
                                       LKL == 3 ? tr_k : nullptr, KL);
-        contract_polynomial<LIJ, LKL>(vj_kl, jk.dm+ij_loc, f, x, y, z,
+        contract_polynomial<LIJ, LKL>(vj_kl, dij, f, x, y, z,
                                       LIJ == 3 ? tr_i : nullptr, N);
     } else {
         hermite_R<M>(r, f, x, y, z);
-        contract_hermite<LIJ, LKL>(vj_ij, vj_kl, r, jk.dm+ij_loc, jk.dm+kl_loc);
+        contract_hermite<LIJ, LKL>(vj_ij, vj_kl, r, dij, dkl);
     }
 }
 
@@ -456,17 +462,17 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
 //  3     20   16 + 4
 //  4     35   16 + 16 + 3 (last group padded to 4)
 template<int LKL>
-__device__ static inline void reduce_kl(double *out, double *vj_kl, bool valid_kl)
+__device__ static inline void reduce_kl(double *out, double *vj_kl, bool valid_kl, int component_stride)
 {
         constexpr int C = LKL >= 3 ? 16 : LKL == 2 ? 8 : LKL ? 4 : 1;
 #pragma unroll
     for (int k = 0; k+C <= nf3(LKL); k += C) {
-        reduce_row<C>(out+k, vj_kl+k, C, valid_kl);
+        reduce_row<C>(out+k*component_stride, vj_kl+k, C, valid_kl, component_stride);
     }
     constexpr int rem = nf3(LKL) % C;
     if constexpr (rem) {
         constexpr int k = nf3(LKL) - rem;
-        reduce_row<(rem == 2 ? 2 : 4)>(out+k, vj_kl+k, rem, valid_kl);
+        reduce_row<(rem == 2 ? 2 : 4)>(out+k*component_stride, vj_kl+k, rem, valid_kl, component_stride);
     }
 }
 
@@ -479,7 +485,7 @@ __device__ static inline void reduce_ij(const MDMatrix &jk, const MDBoundsInfo &
     // reduction can be used. XOR the coordinates to avoid bank conflicts.
     constexpr int B = ij_reduction_width[LIJ];
     bool valid = ij0+ty < bounds.npairs_ij;
-    int loc = bounds.pair_ij_loc[valid ? ij0+ty : ij0];
+    int loc = bounds.pair_ij_loc[0] + (valid ? ij0+ty : ij0);
 #pragma unroll
     for (int i = 0; i < nf3(LIJ); i += B) {
         __syncthreads();
@@ -493,6 +499,6 @@ __device__ static inline void reduce_ij(const MDMatrix &jk, const MDBoundsInfo &
         for (int j = 0; j < B && i+j < nf3(LIJ); ++j) {
             v[j] = Rq[tx*N+(tx^ty)+j*N*N];
         }
-        reduce_row<B>(jk.vj+loc+i, v, nf3(LIJ)-i, valid);
+        reduce_row<B>(jk.vj+loc+i*bounds.npairs_ij, v, nf3(LIJ)-i, valid, bounds.npairs_ij);
     }
 }

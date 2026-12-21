@@ -630,8 +630,7 @@ C    -.3    .2     -.7''',
     assert abs(dat.get() - ref).max() < 1e-10
 
 def test_contract_Et():
-    import ctypes
-    from gpu4pyscf.df import j_engine_3c2e
+    from gpu4pyscf.scf import j_engine
     mol = pyscf.M(
         atom = '''
         O   0.000   -0.    0.1174
@@ -639,22 +638,39 @@ def test_contract_Et():
         H   0.757    0.   -0.4696
         ''',
         basis=[[l, [1., 1.]] for l in range(5)])
-    opt = j_engine_3c2e.Int3c2eOpt(mol, mol).build()
-    ao_loc = opt.mol.ao_loc
-    nao = ao_loc[-1]
-    np.random.seed(10)
-    dm = np.random.rand(nao,nao) - .5
-    dm = dm.dot(dm.T)
-
-    ref = j_engine_3c2e._dm_to_Rt(opt.mol, dm, opt.shl_pair_idx, opt.pair_loc)
-    dm_xyz = j_engine_3c2e._dm_to_Rt(opt.mol, dm, opt.shl_pair_idx,
-                                     opt.pair_loc, opt.int3c2e_envs)
+    opt = j_engine._VHFOpt(mol).build()
+    nao = opt.sorted_mol.nao
+    dm = np.random.default_rng(10).random((3, nao, nao)) - .5
+    dm = cp.asarray(dm @ dm.transpose(0, 2, 1))
+    pairs = opt._flat_pairs[0]
+    groups = opt._pair_offsets
+    ref = j_engine._Et_dot_dm_cpu(opt.sorted_mol, dm, pairs, opt.pair_loc, groups)
+    dm_xyz = cp.empty_like(ref)
+    j_engine._Et_dot_dm(dm_xyz, dm, opt.rys_envs, pairs, opt.pair_loc, opt._low_pairs, groups)
     assert abs(dm_xyz - ref).max().get() < 1e-12
 
-    ref = j_engine_3c2e._Rt_to_dm(opt.mol, dm_xyz, opt.shl_pair_idx, opt.pair_loc)
-    dm = j_engine_3c2e._Rt_to_dm(opt.mol, dm_xyz, opt.shl_pair_idx,
-                                 opt.pair_loc, opt.int3c2e_envs)
-    assert abs(dm - ref).max().get() < 1e-12
+    ref = j_engine._jengine_dot_Et_cpu(opt.sorted_mol, dm_xyz, pairs, opt.pair_loc, groups)
+    vj = cp.zeros_like(dm)
+    j_engine._jengine_dot_Et(vj, dm_xyz, opt.rys_envs, pairs, opt.pair_loc, opt._low_pairs, groups)
+    assert abs(vj - ref).max().get() < 1e-12
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_contract_pair_batches(mixed):
+    from gpu4pyscf.df import j_engine_3c2e
+    # The p-s group spans multiple batches with different splits in each mode.
+    mol = pyscf.M(atom='O 0 0 0; O 1 0 0; O 0 1 0; O 0 0 1; O 1 1 1', basis='def2-svp')
+    auxmol = pyscf.M(atom=mol.atom, basis=[[l, [1., 1.]] for l in range(4)])
+    opt = j_engine_3c2e.Int3c2eOpt(mol, auxmol).build(cutoff=1e-14)
+    rng = np.random.default_rng(10)
+    dm = rng.random((mol.nao, mol.nao)) - .5
+    aux = rng.random(auxmol.nao) - .5
+    eri = incore.aux_e2(mol, auxmol)
+    rho = j_engine_3c2e.contract_int3c2e_dm(
+        mol, auxmol, dm, int3c2e_opt=opt, mixed_precision=mixed)
+    vj = j_engine_3c2e.contract_int3c2e_auxvec(
+        mol, auxmol, aux, int3c2e_opt=opt, mixed_precision=mixed)
+    assert abs(rho.get() - np.einsum('ijP,ji->P', eri, dm)).max() < 1e-11
+    assert abs(vj.get() - np.einsum('ijP,P->ij', eri, aux)).max() < 1e-11
 
 def test_contract_auxvec_g_shell_nuclear_attraction():
     from gpu4pyscf.df import j_engine_3c2e
