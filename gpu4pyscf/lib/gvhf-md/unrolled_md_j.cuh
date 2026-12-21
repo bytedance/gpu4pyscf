@@ -140,60 +140,76 @@ __device__ static inline T third_factor() { return T(1./3.); }
 // For the quartic tensor Q the trace terms multiply F_2 and F_3.
 // Project Q on p one index at a time, reusing each partial derivative
 // for the next lower degree (Euler's identity for homogeneous terms).
-template<int SRC, int DST, class T>
+template<int SRC, int DST, class T, bool SPH_DST = false, bool SPH_SRC = false>
 __device__ static inline void contract_polynomial(T *out, const T *d,
                                                  const T *f, T x, T y, T z,
                                                  const T *pre=nullptr, int stride=0)
 {
     T p[3] = {x, y, z};
-    T g[3], h[3][3] = {}, cp[3][3] = {}, hp[3] = {}, cpp[3] = {};
-    T qp[3][3][3] = {}, qpp[3][3] = {}, qppp[3] = {};
+    T g[3] = {}, h[3][3] = {}, cp[3][3] = {}, hp[3] = {}, cpp[3] = {};
+    T qp[SRC == 4 ? 3 : 1][3][3] = {}, qpp[3][3] = {}, qppp[3] = {};
     T a = {}, b = {}, c = {}, q = {};
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
-        g[i] = d[derivative<SRC>(i)];
-        a += p[i] * g[i];
-        if (SRC >= 2) {
+        if constexpr (!SPH_SRC) {
+            g[i] = d[derivative<SRC>(i)];
+            a += p[i] * g[i];
+        }
+        if constexpr (SRC >= 2) {
             T trace = {}, qtrace_p = {};
 #pragma unroll
             for (int j = 0; j < 3; ++j) {
-                h[i][j] = (i == j ? 2 : 1) * d[derivative<SRC>(i,j)];
-                hp[i] += h[i][j] * p[j];
-                if (SRC >= 3) {
+                if constexpr (!SPH_SRC) {
+                    h[i][j] = (i == j ? 2 : 1) * d[derivative<SRC>(i,j)];
+                    hp[i] += h[i][j] * p[j];
+                }
+                if constexpr (SRC >= 3) {
                     T qtrace = {};
 #pragma unroll
                     for (int k = 0; k < 3; ++k) {
-                        T v = cubic_factor(i,j,k) * d[derivative<SRC>(i,j,k)];
-                        cp[i][j] += v * p[k];
-                        if ((SRC != 3 || !pre) && j == k) trace += v;
-                        if (SRC == 4) {
+                        if constexpr (!SPH_SRC || SRC == 3) {
+                            T v = cubic_factor(i,j,k) * d[derivative<SRC>(i,j,k)];
+                            cp[i][j] += v * p[k];
+                            if constexpr (!SPH_SRC) {
+                                if ((SRC != 3 || !pre) && j == k) trace += v;
+                            }
+                        }
+                        if constexpr (SRC == 4) {
 #pragma unroll
                             for (int l = 0; l < 3; ++l) {
                                 T u = quartic_factor(i,j,k,l) * d[derivative<SRC>(i,j,k,l)];
                                 qp[i][j][k] += u * p[l];
-                                if (k == l) qtrace += u;
+                                if constexpr (!SPH_SRC) {
+                                    if (k == l) qtrace += u;
+                                }
                             }
                             qpp[i][j] += qp[i][j][k] * p[k];
                         }
                     }
-                    cpp[i] += cp[i][j] * p[j];
-                    if (SRC == 4) {
+                    if constexpr (!SPH_SRC || SRC == 3) cpp[i] += cp[i][j] * p[j];
+                    if constexpr (SRC == 4) {
                         qpp[i][j] *= .5f;
                         qppp[i] += qpp[i][j] * p[j];
-                        cp[i][j] += .5f * qtrace;
-                        qtrace_p += p[j] * qtrace;
-                        if (i == j) b += .25f * qtrace;
+                        if constexpr (!SPH_SRC) {
+                            cp[i][j] += .5f * qtrace;
+                            qtrace_p += p[j] * qtrace;
+                            if (i == j) b += .25f * qtrace;
+                        }
                     }
                 }
             }
-            if (SRC == 3 && pre) trace = pre[i*stride];
-            a += .5f * h[i][i];
-            b += p[i] * (hp[i] + trace);
-            hp[i] += .5f * trace;
-            cpp[i] *= .5f;
-            if (SRC == 4) {
-                c += p[i] * (cpp[i] + .75f * qtrace_p);
-                cpp[i] += .5f * qtrace_p;
+            if constexpr (!SPH_SRC) {
+                if (SRC == 3 && pre) trace = pre[i*stride];
+                a += .5f * h[i][i];
+                b += p[i] * (hp[i] + trace);
+                hp[i] += .5f * trace;
+            }
+            if constexpr (!SPH_SRC || SRC == 3) cpp[i] *= .5f;
+            if constexpr (SRC == 4) {
+                if constexpr (!SPH_SRC) {
+                    c += p[i] * (cpp[i] + .75f * qtrace_p);
+                    cpp[i] += .5f * qtrace_p;
+                }
                 qppp[i] *= third_factor<T>();
                 q += p[i] * qppp[i];
             } else {
@@ -201,50 +217,70 @@ __device__ static inline void contract_polynomial(T *out, const T *d,
             }
         }
     }
-    b *= .5f;
-    c *= third_factor<T>();
-    q *= .25f;
+    if constexpr (!SPH_SRC) b *= .5f;
+    if constexpr (!SPH_SRC || SRC == 3) c *= third_factor<T>();
+    if constexpr (SRC == 4) q *= .25f;
     // T_m = d(grad) F_m. Differentiate using grad F_m = p F_(m+1).
     T t[5], w[4][3], grad[4][3];
+    constexpr int m_t0 = SPH_DST ? DST : 0;
 #pragma unroll
-    for (int m = 0; m <= DST; ++m) {
-        t[m] = d[0] * f[m] + a * f[m+1];
-        if (SRC >= 2) t[m] += b * f[m+2];
-        if (SRC >= 3) t[m] += c * f[m+3];
-        if (SRC == 4) t[m] += q * f[m+4];
+    for (int m = m_t0; m <= DST; ++m) {
+        if constexpr (SPH_SRC) {
+            t[m] = (SRC == 3) ? c * f[m+3] : q * f[m+4];
+        } else {
+            t[m] = d[0] * f[m] + a * f[m+1];
+            if constexpr (SRC >= 2) t[m] += b * f[m+2];
+            if constexpr (SRC >= 3) t[m] += c * f[m+3];
+            if constexpr (SRC == 4) t[m] += q * f[m+4];
+        }
     }
-    out[0] += t[0];
+    if constexpr (!SPH_DST) out[0] += t[0];
+    constexpr int m_w0 = SPH_DST ? DST - 1 : 0;
 #pragma unroll
-    for (int m = 0; m < DST; ++m) {
+    for (int m = m_w0; m < DST; ++m) {
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
-            w[m][i] = g[i] * f[m+1];
-            if (SRC >= 2) w[m][i] += hp[i] * f[m+2];
-            if (SRC >= 3) w[m][i] += cpp[i] * f[m+3];
-            if (SRC == 4) w[m][i] += qppp[i] * f[m+4];
+            if constexpr (SPH_SRC) {
+                w[m][i] = (SRC == 3) ? cpp[i] * f[m+3] : qppp[i] * f[m+4];
+            } else {
+                w[m][i] = g[i] * f[m+1];
+                if constexpr (SRC >= 2) w[m][i] += hp[i] * f[m+2];
+                if constexpr (SRC >= 3) w[m][i] += cpp[i] * f[m+3];
+                if constexpr (SRC == 4) w[m][i] += qppp[i] * f[m+4];
+            }
             grad[m][i] = p[i] * t[m+1] + w[m][i];
-            if (m == 0) out[derivative<DST>(i)] -= grad[m][i];
+            if constexpr (!SPH_DST) {
+                if (m == 0) out[derivative<DST>(i)] -= grad[m][i];
+            }
         }
     }
     T hess[3][3][3], v[3][3][3];
+    constexpr int m_v0 = SPH_DST ? (DST >= 2 ? DST - 2 : 0) : 0;
 #pragma unroll
-    for (int m = 0; m < DST-1; ++m) {
+    for (int m = m_v0; m < DST-1; ++m) {
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
 #pragma unroll
             for (int j = 0; j <= i; ++j) {
-                v[m][i][j] = h[i][j] * f[m+2];
-                if (SRC >= 3) v[m][i][j] += cp[i][j] * f[m+3];
-                if (SRC == 4) v[m][i][j] += qpp[i][j] * f[m+4];
+                if constexpr (SPH_SRC) {
+                    v[m][i][j] = (SRC == 3) ? cp[i][j] * f[m+3] : qpp[i][j] * f[m+4];
+                } else {
+                    v[m][i][j] = h[i][j] * f[m+2];
+                    if constexpr (SRC >= 3) v[m][i][j] += cp[i][j] * f[m+3];
+                    if constexpr (SRC == 4) v[m][i][j] += qpp[i][j] * f[m+4];
+                }
                 T r = v[m][i][j] + p[i] * grad[m+1][j] + p[j] * w[m+1][i];
-                hess[m][i][j] = i == j ? r + t[m+1] : r;
-                if (m == 0) out[derivative<DST>(i,j)] += hess[m][i][j];
+                hess[m][i][j] = (!SPH_DST && i == j) ? r + t[m+1] : r;
+                if constexpr (!SPH_DST || DST == 2) {
+                    if (m == 0) out[derivative<DST>(i,j)] += hess[m][i][j];
+                }
             }
         }
     }
     T third[3][3][3], dw[3][3][3], u[3][3][3];
+    constexpr int m_30 = SPH_DST ? (DST >= 3 ? DST - 3 : 0) : 0;
 #pragma unroll
-    for (int m = 0; m < DST-2; ++m) {
+    for (int m = m_30; m < DST-2; ++m) {
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
 #pragma unroll
@@ -252,15 +288,24 @@ __device__ static inline void contract_polynomial(T *out, const T *d,
 #pragma unroll
                 for (int k = 0; k <= j; ++k) {
                     T g3 = {};
-                    if (SRC >= 3) g3 = cubic_factor(i,j,k) * d[derivative<SRC>(i,j,k)] * f[m+3];
-                    if (SRC == 4) g3 += qp[i][j][k] * f[m+4];
+                    if constexpr (SPH_SRC) {
+                        g3 = (SRC == 3) ? cubic_factor(i,j,k) * d[derivative<3>(i,j,k)] * f[m+3]
+                                        : qp[i][j][k] * f[m+4];
+                    } else {
+                        if constexpr (SRC >= 3) g3 = cubic_factor(i,j,k) * d[derivative<SRC>(i,j,k)] * f[m+3];
+                        if constexpr (SRC == 4) g3 += qp[i][j][k] * f[m+4];
+                    }
                     T h3 = p[j] * (p[k] * w[m+2][i] + v[m+1][i][k]) + p[k] * v[m+1][i][j];
-                    if (j == k) h3 += w[m+1][i];
+                    if constexpr (!SPH_DST) {
+                        if (j == k) h3 += w[m+1][i];
+                    }
                     T r = p[i] * hess[m+1][j][k] + h3;
-                    if (i == j) r += grad[m+1][k];
-                    if (i == k) r += grad[m+1][j];
+                    if constexpr (!SPH_DST) {
+                        if (i == j) r += grad[m+1][k];
+                        if (i == k) r += grad[m+1][j];
+                    }
                     if (m == 0) {
-                        out[derivative<DST>(i,j,k)] -= r + g3;
+                        if constexpr (!SPH_DST || DST == 3) out[derivative<DST>(i,j,k)] -= r + g3;
                     } else {
                         u[i][j][k] = g3;
                         dw[i][j][k] = h3 + g3;
@@ -270,7 +315,7 @@ __device__ static inline void contract_polynomial(T *out, const T *d,
             }
         }
     }
-    if (DST == 4) {
+    if constexpr (DST == 4) {
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
 #pragma unroll
@@ -281,13 +326,15 @@ __device__ static inline void contract_polynomial(T *out, const T *d,
                     for (int l = 0; l <= k; ++l) {
                         T r = p[i] * third[j][k][l] + p[j] * dw[i][k][l]
                                  + p[k] * (p[l] * v[2][i][j] + u[i][j][l]) + p[l] * u[i][j][k];
-                        if (i == j) r += hess[1][k][l];
-                        if (i == k) r += hess[1][j][l];
-                        if (i == l) r += hess[1][j][k];
-                        if (j == k) r += p[l]*w[2][i] + v[1][i][l];
-                        if (j == l) r += p[k]*w[2][i] + v[1][i][k];
-                        if (k == l) r += v[1][i][j];
-                        if (SRC == 4) r += quartic_factor(i,j,k,l)*d[derivative<SRC>(i,j,k,l)]*f[4];
+                        if constexpr (!SPH_DST) {
+                            if (i == j) r += hess[1][k][l];
+                            if (i == k) r += hess[1][j][l];
+                            if (i == l) r += hess[1][j][k];
+                            if (j == k) r += p[l]*w[2][i] + v[1][i][l];
+                            if (j == l) r += p[k]*w[2][i] + v[1][i][k];
+                            if (k == l) r += v[1][i][j];
+                        }
+                        if constexpr (SRC == 4) r += quartic_factor(i,j,k,l)*d[derivative<SRC>(i,j,k,l)]*f[4];
                         out[derivative<DST>(i,j,k,l)] += r;
                     }
                 }
