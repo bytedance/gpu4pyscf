@@ -625,15 +625,6 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
     }
 }
 
-// Check each coefficient before converting. For out-of-range values
-// the original FP64 vector remains available to the general contraction.
-__device__ static inline bool can_split(double x)
-{
-    unsigned hi = __double2hiint(x) & 0x7fffffffU;
-    constexpr unsigned low = (1023-96) << 20;
-    return hi-low < ((96+12) << 20) || (hi | __double2loint(x)) == 0;
-}
-
 __global__ static void pack_sources(ffloat *out, const double *d, const int *groups,
                                     const int *loc, int first, int min_m, int max_m)
 {
@@ -652,8 +643,8 @@ __global__ static void pack_sources(ffloat *out, const double *d, const int *gro
         bool safe = true;
         for (int j = 0; j < m; ++j) {
             double v = d[i*m+j];
-            safe &= can_split(v);
-            out[j*n+i] = split_double(v);
+            safe &= ffloat_coeff_in_range(v);
+            out[j*n+i] = double_to_ffloat_fast(v);
         }
         if (!safe) out[i] = {4096.f,0.f};
     }
@@ -1002,7 +993,7 @@ __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix j
             ffloat p_pow = {powers[2*p+1].hi * weight_scale, powers[2*p+1].lo * weight_scale};
             if constexpr (LIJ == 0) {
                 double d0 = jk.dm[loc];
-                ffloat xx = split_double(x), yy = split_double(y), zz = split_double(z);
+                ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
                 ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
                 bool have_far = false;
                 double s_far = 0.;
@@ -1014,15 +1005,15 @@ __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix j
                     if (rr.hi >= threshold * inv.hi) {
                         if (!have_far) {
                             ffloat r2;
-                            ffloat s = paired_fp32_rsqrt(rr, r2);
-                            ffloat f0 = paired_fp32_product(p_pow*s, split_double(HALF_SQRT_PI));
+                            ffloat s = ffloat_rsqrt(rr, r2);
+                            ffloat f0 = ffloat_mul_normalized(p_pow*s, double_to_ffloat_fast(HALF_SQRT_PI));
                             s_far = d0 * widen_pair<shift>(f0);
                             have_far = true;
                         }
                         sum_s[b] += s_far * rk[4];
                     } else {
                         ffloat ff[1];
-                        boys_paired_fp32<0>(jk.boys[0], ff, inv, rr, p_pow * kp[1]);
+                        boys_ffloat<0>(jk.boys[0], ff, inv, rr, p_pow * kp[1]);
                         sum_s[b] += d0 * widen_pair<shift>(ff[0]);
                     }
                 }
@@ -1032,7 +1023,7 @@ __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix j
                 const ffloat *coeff = geom.packed + pair_base + (p - p0);
                 bool safe = fabsf(coeff[0].hi) < 4096.f;
                 if (__all_sync(__activemask(), safe)) {
-                    ffloat xx = split_double(x), yy = split_double(y), zz = split_double(z);
+                    ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
                     ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
                     ffloat m[LIJ+1];
                     dm_radial_moments<LIJ>(m, coeff, stride, xx, yy, zz);
@@ -1046,12 +1037,12 @@ __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix j
                         if (rr.hi >= threshold * inv.hi) {
                             if (!have_far) {
                                 ffloat r2;
-                                ffloat s = paired_fp32_rsqrt(rr, r2);
-                                ffloat f = paired_fp32_product(p_pow*s, split_double(HALF_SQRT_PI));
+                                ffloat s = ffloat_rsqrt(rr, r2);
+                                ffloat f = ffloat_mul_normalized(p_pow*s, double_to_ffloat_fast(HALF_SQRT_PI));
                                 ffloat v = m[0] * f;
 #pragma unroll
                                 for (int n = 1; n <= LIJ; ++n) {
-                                    f = paired_fp32_product(f, -((2*n-1) * r2));
+                                    f = ffloat_mul_normalized(f, -((2*n-1) * r2));
                                     v += m[n] * f;
                                 }
                                 s_far = widen_pair<shift>(v);
@@ -1060,7 +1051,7 @@ __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix j
                             sum_s[b] += s_far * rk[4];
                         } else {
                             ffloat ff[LIJ+1];
-                            boys_paired_fp32<LIJ>(jk.boys[LIJ], ff, inv, rr, p_pow * kp[1]);
+                            boys_ffloat<LIJ>(jk.boys[LIJ], ff, inv, rr, p_pow * kp[1]);
                             ffloat v = m[0] * ff[0];
 #pragma unroll
                             for (int n = 1; n <= LIJ; ++n) v += m[n] * ff[n];
@@ -1171,7 +1162,7 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
             ffloat p_pow = {powers[2*p+1].hi * weight_scale, powers[2*p+1].lo * weight_scale};
             if constexpr (LIJ == 0) {
                 double d0 = jk.dm[loc];
-                ffloat xx = split_double(x), yy = split_double(y), zz = split_double(z);
+                ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
                 ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
                 bool have_far = false;
                 double s_far[3] = {};
@@ -1183,9 +1174,9 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
                     if (rr.hi >= threshold * inv.hi) {
                         if (!have_far) {
                             ffloat r2;
-                            ffloat s = paired_fp32_rsqrt(rr, r2);
-                            ffloat f0 = paired_fp32_product(p_pow*s, split_double(HALF_SQRT_PI));
-                            double f1 = d0 * widen_pair<shift>(paired_fp32_product(f0, -r2));
+                            ffloat s = ffloat_rsqrt(rr, r2);
+                            ffloat f0 = ffloat_mul_normalized(p_pow*s, double_to_ffloat_fast(HALF_SQRT_PI));
+                            double f1 = d0 * widen_pair<shift>(ffloat_mul_normalized(f0, -r2));
                             s_far[0] = x * f1;
                             s_far[1] = y * f1;
                             s_far[2] = z * f1;
@@ -1196,7 +1187,7 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
                         sum_p[b][2] += s_far[2] * rk[4];
                     } else {
                         ffloat ff[2];
-                        boys_paired_fp32<1>(jk.boys[1], ff, inv, rr, p_pow * kp[1]);
+                        boys_ffloat<1>(jk.boys[1], ff, inv, rr, p_pow * kp[1]);
                         double f1 = d0 * widen_pair<shift>(ff[1]);
                         sum_p[b][0] += x * f1;
                         sum_p[b][1] += y * f1;
@@ -1209,7 +1200,7 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
                 const ffloat *coeff = geom.packed + pair_base + (p - p0);
                 bool safe = fabsf(coeff[0].hi) < 4096.f;
                 if (__all_sync(__activemask(), safe)) {
-                    ffloat xx = split_double(x), yy = split_double(y), zz = split_double(z);
+                    ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
                     ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
                     ffloat pm[3][LIJ+1];
                     {
@@ -1239,13 +1230,13 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
                         if (rr.hi >= threshold * inv.hi) {
                             if (!have_far) {
                                 ffloat r2;
-                                ffloat s = paired_fp32_rsqrt(rr, r2);
-                                ffloat f = paired_fp32_product(p_pow*s, split_double(HALF_SQRT_PI));
-                                f = paired_fp32_product(f, -r2);
+                                ffloat s = ffloat_rsqrt(rr, r2);
+                                ffloat f = ffloat_mul_normalized(p_pow*s, double_to_ffloat_fast(HALF_SQRT_PI));
+                                f = ffloat_mul_normalized(f, -r2);
                                 ffloat v0 = pm[0][0] * f, v1 = pm[1][0] * f, v2 = pm[2][0] * f;
 #pragma unroll
                                 for (int n = 1; n <= LIJ; ++n) {
-                                    f = paired_fp32_product(f, -((2*n+1) * r2));
+                                    f = ffloat_mul_normalized(f, -((2*n+1) * r2));
                                     v0 += pm[0][n] * f;
                                     v1 += pm[1][n] * f;
                                     v2 += pm[2][n] * f;
@@ -1260,7 +1251,7 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
                             sum_p[b][2] += s_far[2] * rk[4];
                         } else {
                             ffloat ff[M+1];
-                            boys_paired_fp32<M>(jk.boys[M], ff, inv, rr, p_pow * kp[1]);
+                            boys_ffloat<M>(jk.boys[M], ff, inv, rr, p_pow * kp[1]);
                             ffloat v0 = pm[0][0] * ff[1], v1 = pm[1][0] * ff[1], v2 = pm[2][0] * ff[1];
 #pragma unroll
                             for (int n = 1; n <= LIJ; ++n) {
@@ -1378,9 +1369,9 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
     }
 }
 
-// Same-center s, p and d auxiliary contraction in paired FP32.
+// Same-center s, p and d auxiliary contraction in ffloat.
 template<int LIJ, int LK>
-__device__ static inline void contract_aux_spd_paired(
+__device__ static inline void contract_aux_spd_ffloat(
         const RysIntEnvVars &envs, const MDMatrix &jk, int p, int loc,
         int k0, int k1, int aux_base, const double center[5], const PairGeometry &geom)
 {
@@ -1395,7 +1386,7 @@ __device__ static inline void contract_aux_spd_paired(
     double x = center[0] - rk0[0];
     double y = center[1] - rk0[1];
     double z = center[2] - rk0[2];
-    ffloat xx = split_double(x), yy = split_double(y), zz = split_double(z);
+    ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
     ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
 
     const ffloat *powers = (const ffloat *)(geom.data + 5*geom.stride);
@@ -1435,27 +1426,27 @@ __device__ static inline void contract_aux_spd_paired(
         if (first > k0) {
             constexpr double HALF_SQRT_PI = 0.88622692545275801365;
             ffloat r2;
-            ffloat s = paired_fp32_rsqrt(rr, r2);
-            ffloat base_f = paired_fp32_product(p_pow * s, split_double(HALF_SQRT_PI));
+            ffloat s = ffloat_rsqrt(rr, r2);
+            ffloat base_f = ffloat_mul_normalized(p_pow * s, double_to_ffloat_fast(HALF_SQRT_PI));
             if constexpr (LK == 0) {
                 fweight[0] = exact_add(fweight[0].hi, fweight[0].lo);
-                ffloat f = paired_fp32_product(base_f, fweight[0]);
+                ffloat f = ffloat_mul_normalized(base_f, fweight[0]);
                 fseeds[0][0] = f;
 #pragma unroll
                 for (int n = 1; n <= M; ++n) {
-                    f = paired_fp32_product(f, -((2*n-1) * r2));
+                    f = ffloat_mul_normalized(f, -((2*n-1) * r2));
                     fseeds[0][n] = f;
                 }
             } else if constexpr (LK == 1) {
 #pragma unroll
                 for (int j = 0; j < 3; ++j)
                     fweight[j] = exact_add(fweight[j].hi, fweight[j].lo);
-                ffloat f = paired_fp32_product(base_f, r2);
+                ffloat f = ffloat_mul_normalized(base_f, r2);
 #pragma unroll
                 for (int n = 0; n <= LIJ; ++n) {
 #pragma unroll
-                    for (int j = 0; j < 3; ++j) fseeds[j][n] = paired_fp32_product(fweight[j], f);
-                    if (n < LIJ) f = paired_fp32_product(f, -((2*n+3) * r2));
+                    for (int j = 0; j < 3; ++j) fseeds[j][n] = ffloat_mul_normalized(fweight[j], f);
+                    if (n < LIJ) f = ffloat_mul_normalized(f, -((2*n+3) * r2));
                 }
             } else {
 #pragma unroll
@@ -1465,7 +1456,7 @@ __device__ static inline void contract_aux_spd_paired(
                 uf[0] = base_f;
 #pragma unroll
                 for (int n = 1; n <= M; ++n)
-                    uf[n] = paired_fp32_product(uf[n-1], -((2*n-1) * r2));
+                    uf[n] = ffloat_mul_normalized(uf[n-1], -((2*n-1) * r2));
                 if (!geom.spherical) {
                     fweight[0] = exact_add(fweight[0].hi, fweight[0].lo);
                     ffloat w_trace = fweight[1] + fweight[4] + fweight[6];
@@ -1494,17 +1485,17 @@ __device__ static inline void contract_aux_spd_paired(
 #if defined(__CUDA_ARCH__)
         if (rr.hi >= threshold * inv.hi) {
             ffloat r2;
-            ffloat s = paired_fp32_rsqrt(rr, r2);
+            ffloat s = ffloat_rsqrt(rr, r2);
             constexpr double HALF_SQRT_PI = 0.88622692545275801365;
-            ff[0] = paired_fp32_product(scale*s, split_double(HALF_SQRT_PI));
+            ff[0] = ffloat_mul_normalized(scale*s, double_to_ffloat_fast(HALF_SQRT_PI));
 #pragma unroll
             for (int n = 1; n <= M; ++n) {
-                ff[n] = paired_fp32_product(ff[n-1], -((2*n-1) * r2));
+                ff[n] = ffloat_mul_normalized(ff[n-1], -((2*n-1) * r2));
             }
         } else
 #endif
         {
-            boys_paired_fp32<M>(jk.boys[M], ff, inv, rr, scale);
+            boys_ffloat<M>(jk.boys[M], ff, inv, rr, scale);
         }
         const ffloat *coeff = geom.packed + aux_base + (k - k0);
         if constexpr (LK == 0) {
@@ -1569,9 +1560,9 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
 {
     setup_context();
 #if defined(__CUDA_ARCH__)
-    constexpr bool paired_aux_spd = MIXED && !DM && LIJ <= 4 && LK <= 2;
+    constexpr bool ffloat_aux_spd = MIXED && !DM && LIJ <= 4 && LK <= 2;
 #else
-    constexpr bool paired_aux_spd = false;
+    constexpr bool ffloat_aux_spd = false;
 #endif
     constexpr int M = LIJ + LK;
     // Smallest integer T with Q(M + 1/2, T) < 3.5e-17 for each order.
@@ -1586,7 +1577,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
     int pair_base = pair_loc[p0];
     int aux_base = DM ? 0 : aux_loc[k0-envs.nbas];
     bool group_safe = false;
-    if constexpr (paired_aux_spd) {
+    if constexpr (ffloat_aux_spd) {
         group_safe = true;
         for (int k = k0; k < k1; ++k) {
             group_safe &= fabsf(geom.packed[aux_base + (k - k0)].hi) < 4096.f;
@@ -1597,9 +1588,9 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
 #pragma unroll
         for (int d = 0; d < 5; ++d) center[d] = geom.data[p + d*geom.stride];
         int loc = pair_base + (p-p0)*nf3(LIJ);
-        if constexpr (paired_aux_spd) {
+        if constexpr (ffloat_aux_spd) {
             if (group_safe) {
-                contract_aux_spd_paired<LIJ, LK>(envs, jk, p, loc, k0, k1, aux_base, center, geom);
+                contract_aux_spd_ffloat<LIJ, LK>(envs, jk, p, loc, k0, k1, aux_base, center, geom);
                 continue;
             }
         }
@@ -1686,16 +1677,16 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
             double f[M+1];
             const double *src = jk.dm + (DM ? loc : aux_base + (k-k0)*nf3(LK));
 #if defined(__CUDA_ARCH__)
-            constexpr bool paired = MIXED;
+            constexpr bool use_ffloat = MIXED;
 #else
-            constexpr bool paired = false;
+            constexpr bool use_ffloat = false;
 #endif
-            if constexpr (paired) {
+            if constexpr (use_ffloat) {
                 ffloat ff[M+1];
-                ffloat xx = split_double(x), yy = split_double(y), zz = split_double(z);
+                ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
                 // The three-center source may be as small as 2^-96.
                 // Protect its low word even for s and p interactions.
-                constexpr int shift = M <= 4 ? 32 : paired_fp32_boys_shift(M);
+                constexpr int shift = M <= 4 ? 32 : ffloat_boys_shift(M);
                 const ffloat *powers = (const ffloat *)(geom.data + 5*geom.stride);
                 const ffloat *kp = (const ffloat *)(rk+5);
                 ffloat scale = powers[2*p+1] * kp[1];
@@ -1708,18 +1699,18 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
 #if defined(__CUDA_ARCH__)
                 if (rr.hi >= threshold * inv.hi) {
                     ffloat r2;
-                    ffloat s = paired_fp32_rsqrt(rr, r2);
+                    ffloat s = ffloat_rsqrt(rr, r2);
                     constexpr double HALF_SQRT_PI = 0.88622692545275801365;
-                    ff[0] = paired_fp32_product(scale*s, split_double(HALF_SQRT_PI));
+                    ff[0] = ffloat_mul_normalized(scale*s, double_to_ffloat_fast(HALF_SQRT_PI));
 #pragma unroll
                     for (int n = 1; n <= M; ++n) {
                         ffloat ratio = -((2*n-1) * r2);
-                        ff[n] = paired_fp32_product(ff[n-1], ratio);
+                        ff[n] = ffloat_mul_normalized(ff[n-1], ratio);
                     }
                 } else
 #endif
                 {
-                    boys_paired_fp32<M>(jk.boys[M], ff, inv, rr, scale);
+                    boys_ffloat<M>(jk.boys[M], ff, inv, rr, scale);
                 }
                 constexpr bool scalar_dm = DM && LIJ == 0 && LK >= 1;
                 if constexpr (scalar_dm) {
@@ -1802,7 +1793,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                                 Component a = terms.xyz[j];
                                 if (a.x+a.y+a.z != K) continue;
                                 if constexpr (M <= 6) sum[j] += widen_pair<shift>(v[j]);
-                                else sum[j] += ffloat_to_double(v[j]) / paired_fp32_boys_scale<M>;
+                                else sum[j] += ffloat_to_double(v[j]) / ffloat_boys_scale<M>;
                             }
                             if (!geom.spherical) {
 #pragma unroll
@@ -1810,7 +1801,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                                     Component a = terms.xyz[j];
                                     if (a.x+a.y+a.z == K || (a.x+a.y+a.z+K) % 2) continue;
                                     if constexpr (M <= 6) sum[j] += widen_pair<shift>(v[j]);
-                                    else sum[j] += ffloat_to_double(v[j]) / paired_fp32_boys_scale<M>;
+                                    else sum[j] += ffloat_to_double(v[j]) / ffloat_boys_scale<M>;
                                 }
                             }
                         } else {
@@ -1820,7 +1811,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                                 Component a = terms.xyz[j];
                                 if (DM && (a.x+a.y+a.z+K) % 2) continue;
                                 if constexpr (M <= 6) sum[j] += widen_pair<shift>(v[j]);
-                                else sum[j] += ffloat_to_double(v[j]) / paired_fp32_boys_scale<M>;
+                                else sum[j] += ffloat_to_double(v[j]) / ffloat_boys_scale<M>;
                             }
                         }
                         continue;
@@ -1833,7 +1824,7 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                         // The 2^24 normalization in widen_pair can overflow for
                         // uncontracted order-seven and order-eight Boys seeds.
                         if constexpr (M <= 6) f[n] = widen_normalized<shift>(ff[n]);
-                        else f[n] = ffloat_to_double(ff[n]) / paired_fp32_boys_scale<M>;
+                        else f[n] = ffloat_to_double(ff[n]) / ffloat_boys_scale<M>;
                     }
                 }
             } else {

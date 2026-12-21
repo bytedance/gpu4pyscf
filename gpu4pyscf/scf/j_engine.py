@@ -199,7 +199,7 @@ class _VHFOpt(jk._VHFOpt):
             flat, q, tags = self._flat_pairs
             keys = _md_pair_keys(flat, q, tags, dm_cond)
             index = cp.argsort(keys)
-            sorted_pairs = cp.empty_like(flat)
+            pair_lst = cp.empty_like(flat)
             scaled_q = cp.empty_like(q)
             pair_groups, length, max_pairs = self._qd_groups
             max_dm = dm_cond.max()
@@ -209,36 +209,21 @@ class _VHFOpt(jk._VHFOpt):
                 ctypes.c_void_p(q.data.ptr), ctypes.c_void_p(dm_cond.data.ptr),
                 ctypes.c_void_p(pair_groups.data.ptr), len(pair_groups), max_pairs, len(flat),
                 ctypes.c_void_p(cp.cuda.get_current_stream().ptr),
-                ctypes.c_void_p(index.data.ptr), ctypes.c_void_p(sorted_pairs.data.ptr),
+                ctypes.c_void_p(index.data.ptr), ctypes.c_void_p(pair_lst.data.ptr),
                 ctypes.c_void_p(scaled_q.data.ptr), ctypes.c_void_p(max_dm.data.ptr))
             if err:
                 raise RuntimeError('MD_j_make_and_sort_qd_max_hierarchy failed')
-            pair_mappings = {k: (sorted_pairs[a], scaled_q[a], qd[b])
+            pair_mappings = {k: (pair_lst[a], scaled_q[a], qd[b])
                              for k, (a, b) in self._pair_slices.items()}
         else:
-            sorted_pairs = None
-            pair_mappings = _make_pair_qd_cond(group_by_density, self.bas_pair_cache, dm_cond)
+            pair_lst = self._flat_pairs[0]
+            pair_mappings = _make_pair_qd_cond(self.bas_pair_cache, dm_cond)
         dm_cond = None
-
-        pair_lst = []
-        task_offsets = {} # the pair_loc offsets for each ij pair
-        p0 = p1 = 0
-        ij_tasks = ((i, j) for i in range(n_groups) for j in range(i+1))
-        for key in ij_tasks:
-            pair_ij_mapping = pair_mappings[key][0]
-            pair_lst.append(pair_ij_mapping)
-            p0, p1 = p1, p1 + pair_ij_mapping.size
-            task_offsets[key] = p0
-        pair_mapping_size = p1
-        if sorted_pairs is None:
-            pair_lst = cp.asarray(cp.hstack(pair_lst), dtype=np.int32)
-        else:
-            pair_lst = sorted_pairs
 
         pair_loc = self.pair_loc
         dm_xyz_size = self.dm_xyz_size
         log.debug1('dm_xyz_size = %s, nao = %s, pair_mapping_size = %s',
-                   dm_xyz_size, nao, pair_mapping_size)
+                   dm_xyz_size, nao, pair_lst.size)
 
         cooperative = group_by_density and self._ao_data is not None and dms.dtype == np.float64
         if cooperative:
@@ -296,8 +281,8 @@ class _VHFOpt(jk._VHFOpt):
                 npairs_kl = pair_kl_mapping.size
                 if npairs_ij == 0 or npairs_kl == 0:
                     continue
-                pair_ij_loc = _pair_loc_gpu[task_offsets[i,j]:]
-                pair_kl_loc = _pair_loc_gpu[task_offsets[k,l]:]
+                pair_ij_loc = _pair_loc_gpu[self._pair_slices[i,j][0].start:]
+                pair_kl_loc = _pair_loc_gpu[self._pair_slices[k,l][0].start:]
                 scheme = schemes[task]
                 if mixed:
                     extra = (None,) * 5
@@ -450,7 +435,7 @@ def _ao_norm(mol):
 
 
 def _fp32_tiles(dm, pairs, pair_loc, pair_groups, max_pairs, ntile, envs, norm, stream):
-    # Each row holds q_cond, FP32 qd and paired-FP32 qd before the scan.
+    # Each row holds q_cond, FP32 qd and ffloat qd before the scan.
     tile_bounds = cp.empty((ntile, 3), dtype=cp.float64)
     split = cp.empty((dm.size, 2), dtype=cp.float32)
     geometry = cp.empty((ntile, 5, 16), dtype=cp.float64)
@@ -492,7 +477,7 @@ _md_pair_keys = cp.ElementwiseKernel(
     """, 'md_pair_keys')
 
 
-def _make_pair_qd_cond(group_by_density, bas_pair_cache, dm_cond):
+def _make_pair_qd_cond(bas_pair_cache, dm_cond):
     dm_cond = dm_cond.ravel()
     # Scale both Schwarz factors by sqrt(max|D|) for the coarse block test.
     # Cancel the scale in the directional tests, which use the local density.
@@ -502,22 +487,6 @@ def _make_pair_qd_cond(group_by_density, bas_pair_cache, dm_cond):
     for k, (pair, q_cond) in bas_pair_cache.items():
         if len(pair) == 0:
             qd_batch_max = q_cond
-        elif group_by_density:
-            if len(pair) >= 2048:
-                # Group similar density bounds while keeping a descending
-                # upper bound on the Schwarz estimate for each tile.
-                q_cond = cp.ceil(q_cond)
-                # Finite log densities span less than 2048.
-                idx = cp.argsort(q_cond*2048 + dm_cond[pair])[::-1]
-                pair = pair[idx]
-            # One warp writes 32 + 16 + 8 + 4 + 2 + 1 maxima.
-            qd_batch_max = cp.empty(((pair.size+31)//32)*63, dtype=np.float32)
-            err = libvhf_md.MD_j_make_single_group_qd_max_hierarchy(
-                ctypes.c_void_p(qd_batch_max.data.ptr), ctypes.c_void_p(pair.data.ptr),
-                ctypes.c_void_p(q_cond.data.ptr), ctypes.c_void_p(scaled_dm.data.ptr),
-                ctypes.c_int(pair.size), ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
-            if err:
-                raise RuntimeError('MD_j_make_single_group_qd_max_hierarchy failed')
         else:
             qd_batch_max = _make_tile_max_hierarchy(q_cond + scaled_dm[pair])
         out[k] = pair, q_cond + shift, qd_batch_max

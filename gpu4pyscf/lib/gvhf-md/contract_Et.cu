@@ -20,28 +20,8 @@
 #include <assert.h>
 #include "gvhf-rys/vhf.cuh"
 #if defined(__CUDACC__) && !defined(__HIPCC__)
+#include "gvhf-md/md_j.cuh"
 #include "gdft/ffloat.cuh"
-
-__device__ static inline bool et_can_split(double x)
-{
-    unsigned hi = __double2hiint(x) & 0x7fffffffU;
-    constexpr unsigned low = (1023-96) << 20;
-    return hi-low < ((96+12) << 20) || (hi | __double2loint(x)) == 0;
-}
-
-__device__ static inline ffloat et_split_double(double x)
-{
-    unsigned top = __double2hiint(x);
-    unsigned exponent = (top >> 20) & 2047;
-    if (exponent < 926 || exponent > 1149) return FFLOAT_ZERO;
-    unsigned low = __double2loint(x);
-    unsigned bits = ((top << 3) | (low >> 29)) - (896U << 23);
-    bits += (low & 0x1fffffffU) > 0x10000000U - (bits & 1);
-    float hi = __uint_as_float(bits | (top & 0x80000000U));
-    int delta = (low << 2) - (bits << 31);
-    unsigned scale = (top & 0x80000000U) | ((exponent - 919) << 23);
-    return {hi, (__int2float_rn(delta)*0x1p-31f) * __uint_as_float(scale)};
-}
 #endif
 
 #define THREADS         256
@@ -534,8 +514,8 @@ void aux_to_Rt_kernel(double *out, double *aux, RysIntEnvVars envs,
         bool safe = true;
         for (int j = 0; j < nf3k; ++j) {
             double v = Rt[j];
-            safe &= et_can_split(v);
-            pout[j*n + i] = et_split_double(v);
+            safe &= ffloat_coeff_in_range(v);
+            pout[j*n + i] = double_to_ffloat_fast(v);
         }
         if (!safe) pout[i] = {4096.f, 0.f};
     }
@@ -721,8 +701,8 @@ __global__ static void et_single(double *dm, double *Rt, RysIntEnvVars envs,
             Rt[n] = val;
             if constexpr (PACK) {
                 if (do_pack) {
-                    lane_safe &= et_can_split(val);
-                    pout[n * group_len + group_off] = et_split_double(val);
+                    lane_safe &= ffloat_coeff_in_range(val);
+                    pout[n * group_len + group_off] = double_to_ffloat_fast(val);
                 }
             }
         }

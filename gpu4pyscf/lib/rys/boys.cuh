@@ -35,8 +35,8 @@ constexpr int BOYS_INTERVALS = 32 * boys_cutoff(BOYS_MAX_ORDER);
 // c          FP64      coefficients 0..3                  FP64
 // exp_half   FP64      exp(-x)/2 for downward recurrence  FP64
 // tail       FP32      coefficients 3..6                  all precisions
-// low        FP32      coefficients 0..2 and exp(-x)/2    plain and paired FP32
-// residual   FP32      FP64 values minus low              paired FP32
+// low        FP32      coefficients 0..2 and exp(-x)/2    FP32 and ffloat
+// residual   FP32      FP64 values minus low              ffloat
 struct BoysTaylor {
     double c[4][BOYS_INTERVALS];
     // The reduced-precision paths also need the cubic term in float.

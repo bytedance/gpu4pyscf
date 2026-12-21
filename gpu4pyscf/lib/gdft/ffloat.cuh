@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+// Float-float arithmetic represents a number as the sum of two FP32 words.
 struct ffloat {
     float hi;
     float lo;
@@ -27,6 +28,23 @@ __device__ __forceinline__ ffloat double_to_ffloat(double a)
     float hi = (float)a;
     float lo = (float)(a - (double)hi);
     return {hi, lo};
+}
+
+// Returns zero outside 2^-97 <= |x| < 2^127.
+// Keep the nearest high word and compute its signed residual in
+// units of 1/2^31 of an FP32 ulp. The shared leading bits cancel.
+__device__ __forceinline__ ffloat double_to_ffloat_fast(double x)
+{
+    unsigned top = __double2hiint(x);
+    unsigned exponent = (top >> 20) & 2047;
+    if (exponent < 926 || exponent > 1149) return FFLOAT_ZERO;
+    unsigned low = __double2loint(x);
+    unsigned bits = ((top << 3) | (low >> 29)) - (896U << 23);
+    bits += (low & 0x1fffffffU) > 0x10000000U - (bits & 1);
+    float hi = __uint_as_float(bits | (top & 0x80000000U));
+    int delta = (low << 2) - (bits << 31);
+    unsigned scale = (top & 0x80000000U) | ((exponent - 919) << 23);
+    return {hi, (__int2float_rn(delta)*0x1p-31f) * __uint_as_float(scale)};
 }
 
 __device__ __forceinline__ double ffloat_to_double(ffloat a)
@@ -84,6 +102,37 @@ __device__ __forceinline__ ffloat ffloat_mul(ffloat a, ffloat b)
     e = __fmaf_rn(a.hi, b.lo, e);
     e = __fmaf_rn(a.lo, b.hi, e);
     return {p, e};
+}
+
+__device__ __forceinline__ ffloat ffloat_mul_normalized(ffloat a, ffloat b)
+{
+    ffloat p = ffloat_mul(a, b);
+    return exact_add_ordered(p.hi, p.lo);
+}
+
+// Compensate the reciprocal square root with the residual of
+// 1 - x*y*y. Keep the exact low word of the rounded square.
+__device__ __forceinline__ ffloat ffloat_rsqrt(ffloat x, ffloat &theta)
+{
+    float y = rsqrtf(x.hi);
+    float p = __fmul_rn(y, y);
+    float q = __fmaf_rn(y, y, -p);
+    float r = __fmaf_rn(-x.hi, p, 1.f);
+    r = __fmaf_rn(-x.hi, q, r);
+    r = __fmaf_rn(-x.lo, p, r);
+    // theta = (p+q)/(1-r). Reuse the same square for the
+    // reciprocal and reciprocal square root. Each omitted series term
+    // contains at least three factors of the rounding error.
+    float t = __fmaf_rn(p, r, q);
+    theta = exact_add_ordered(p, __fmaf_rn(r, t, t));
+    return {y, .5f*y*__fmaf_rn(.75f*r, r, r)};
+}
+
+// Squared Euclidean norm.
+__device__ __forceinline__ ffloat ffloat_norm2(ffloat x, ffloat y, ffloat z)
+{
+    ffloat xy = ffloat_add_unnormalized(ffloat_mul(x, x), ffloat_mul(y, y));
+    return ffloat_add(xy, ffloat_mul(z, z));
 }
 
 __device__ __forceinline__ ffloat ffloat_rcp(ffloat a)

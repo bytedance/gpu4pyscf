@@ -397,7 +397,7 @@ __device__ static inline void reduce_row(double *out, double *values, int count,
 // other  none
 //
 // Range-separated FP64 always uses R. Among eligible cases, plain FP32
-// uses polynomials only for LIJ >= 3 and paired FP32 only for LKL >= 2.
+// uses polynomials only for LIJ >= 3 and ffloat only for LKL >= 2.
 template<int LIJ, int LKL>
 static constexpr bool use_polynomial = (LIJ == 1 && LKL == 1) ||
                                        (LIJ == 2 && (LKL == 1 || LKL == 2)) ||

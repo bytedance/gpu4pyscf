@@ -909,42 +909,31 @@ int md_j_4dm_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
 // tiles of 1, 2, 4, 8, 16 and 32 shell pairs. J kernels combine each maximum
 // with the opposite tile's Schwarz bound to screen both contraction directions.
 //
-// With pair_groups == nullptr, the caller supplies one ordered shell-pair
-// list and a shifted dm_cond. Write its hierarchy at the start of out.
-// Otherwise pair_groups[blockIdx_y] describes one (li, lj) shell-pair group.
+// pair_groups[blockIdx_y] describes one (li, lj) shell-pair group.
 // Its count pairs start at pair0 in the flattened pair list, and qd0 is
 // the start of its hierarchy in out. Gather pairs using the sort index
 // and apply opposite log shifts to q_cond and dm_cond in the same pass.
 __global__ static
 void qd_tile_max_hierarchy_kernel(float *out, const uint32_t *pairs, const float *q_cond,
-                                  const float *dm_cond, int npairs, const MDPairGroup *pair_groups,
+                                  const float *dm_cond, int total, const MDPairGroup *pair_groups,
                                   const int64_t *index, uint32_t *sorted, float *scaled, const float *max_dm)
 {
     setup_context();
     int i = global_x;
-    int total = npairs;
-    int base = 0;
-    if (pair_groups) {
-        const MDPairGroup &group = pair_groups[blockIdx_y];
-        base = group.pair0;
-        out += group.qd0;
-        npairs = group.count;
-    }
+    const MDPairGroup &group = pair_groups[blockIdx_y];
+    int npairs = group.count;
+    out += group.qd0;
     int aligned = (npairs + 31) & ~31;
     if (i >= aligned) return;
     float v = -700.f;
     if (i < npairs) {
-        if (pair_groups) {
-            int p = base+i;
-            float shift = .5f * *max_dm;
-            // Reverse the stable sort, including the original tie order.
-            uint32_t pair = pairs[index[total-1-p]];
-            sorted[p] = pair;
-            scaled[p] = q_cond[p] + shift;
-            v = q_cond[p] + (dm_cond[pair] - shift);
-        } else {
-            v = q_cond[i] + dm_cond[pairs[i]];
-        }
+        int p = group.pair0+i;
+        float shift = .5f * *max_dm;
+        // Reverse the stable sort, including the original tie order.
+        uint32_t pair = pairs[index[total-1-p]];
+        sorted[p] = pair;
+        scaled[p] = q_cond[p] + shift;
+        v = q_cond[p] + (dm_cond[pair] - shift);
     }
     out[i] = v;
     // Each 32-pair group may be the final half of a wider wavefront.
@@ -960,17 +949,6 @@ void qd_tile_max_hierarchy_kernel(float *out, const uint32_t *pairs, const float
 }
 
 extern "C" {
-
-int MD_j_make_single_group_qd_max_hierarchy(
-        float *out, const uint32_t *pairs, const float *q_cond, const float *dm_cond,
-        int npairs, cudaStream_t stream)
-{
-    auto blocks = make_grid((npairs + 255)/256);
-    auto threads = make_block(256);
-    LAUNCH_KERNEL(qd_tile_max_hierarchy_kernel, blocks, threads, 0, stream,
-                  out, pairs, q_cond, dm_cond, npairs, nullptr, nullptr, nullptr, nullptr, nullptr);
-    return cudaGetLastError() != cudaSuccess;
-}
 
 int MD_j_make_and_sort_qd_max_hierarchy(
         float *out, const uint32_t *pairs, const float *q_cond, const float *dm_cond,

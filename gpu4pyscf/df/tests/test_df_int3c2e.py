@@ -656,6 +656,16 @@ def test_contract_Et():
                                  opt.pair_loc, opt.int3c2e_envs)
     assert abs(dm - ref).max().get() < 1e-12
 
+def test_contract_auxvec_g_shell_nuclear_attraction():
+    from gpu4pyscf.df import j_engine_3c2e
+    mol = pyscf.M(atom='He 0 0 0; He 1 0 2', verbose=0,
+                  basis=[[3, [1., 1.]], [4, [.8, 1.]]])
+    auxmol = pyscf.gto.fakemol_for_charges(mol.atom_coords())
+    charges = cp.asarray(mol.atom_charges(), dtype=np.float64)
+    v = j_engine_3c2e.contract_int3c2e_auxvec(mol, auxmol, -charges)
+    ref = mol.intor_symmetric('int1e_nuc')
+    assert abs(v.get() - ref).max() < 1e-11
+
 def test_short_range_contract_auxvec():
     from gpu4pyscf.df import j_engine_3c2e
     mol = pyscf.M(atom='He 0 0 0; He 0 0 2', basis='cc-pvdz', verbose=0)

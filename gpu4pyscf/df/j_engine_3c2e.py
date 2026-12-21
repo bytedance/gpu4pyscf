@@ -94,6 +94,8 @@ class Int3c2eOpt:
         auxmol = self.auxmol = SortedGTO.from_mol(
             self.auxmol, decontract=True, diffuse_cutoff=1e200)
 
+        aux_lmax = int(auxmol.uniq_l_ctr[:,0].max())
+        assert aux_lmax <= L_AUX_MAX
         _atm_cpu, _bas_cpu, _env_cpu = conc_env(
             mol._atm, mol._bas, _scale_sp_ctr_coeff(mol),
             auxmol._atm, auxmol._bas, _scale_sp_ctr_coeff(auxmol))
@@ -165,7 +167,7 @@ class Int3c2eOpt:
         aux[:,:3] = _env_cpu[bas[:,PTR_BAS_COORD,None] + np.arange(3)]
         aux[:,3] = 1. / _env_cpu[bas[:,PTR_EXP]]
         aux[:,4] = aux[:,3] * np.sqrt(aux[:,3])
-        # Store paired FP32 inverse exponents and powers beside the FP64 data.
+        # Store ffloat inverse exponents and powers beside the FP64 data.
         def split(powers):
             words = np.empty(powers.shape+(2,), dtype=np.float32)
             words[...,0] = powers
@@ -195,10 +197,8 @@ class Int3c2eOpt:
         else:
             self._theta_map = cp.empty(0, dtype=np.int32)
             self._theta_cache = cp.empty(0)
-        aux_lmax = int(auxmol.uniq_l_ctr[:,0].max())
         simple_aux = bool(aux_lmax <= 4 and auxmol.uniq_l_ctr[:,1].max() == 1)
         self._simple_aux = simple_aux
-        self._register_only = lmax <= 2 and simple_aux
         self._dm_scheme, self._dm_shm_simple = _int3c2e_dm_scheme(lmax, aux_lmax)
         self._auxvec_scheme, self._aux_shm_simple = _int3c2e_auxvec_scheme(lmax, aux_lmax)
         # The first four groups, ss, ps, pp and ds, have pair order at most two.
@@ -261,11 +261,8 @@ class Int3c2eOpt:
         self._ksh_offsets = asarray(ksh_offsets)
         k_starts = ksh_offsets[:-1] - mol.nbas
         k_lens = np.diff(ksh_offsets)
-        if k_lens.size:
-            aux_group_info = np.repeat(np.column_stack([k_starts, k_lens]), k_lens, axis=0)
-            self._aux_group_info = asarray(aux_group_info, dtype=np.int32)
-        else:
-            self._aux_group_info = cp.empty(0, dtype=np.int32)
+        aux_group_info = np.repeat(np.column_stack([k_starts, k_lens]), k_lens, axis=0)
+        self._aux_group_info = asarray(aux_group_info, dtype=np.int32)
         dm_ksh_offsets.append(np.int32(k1))
         dm_ksh_offsets = np.hstack(dm_ksh_offsets, dtype=np.int32)
         self._dm_low_aux_blocks = int(np.searchsorted(dm_ksh_offsets, mol.nbas + self._low_aux))
@@ -352,7 +349,7 @@ class Int3c2eOpt:
 
         nsp_lookup, shm_size = self._dm_scheme
         if self._simple_aux and mol.omega == 0:
-            shm_size = 0 if self._register_only else self._dm_shm_simple
+            shm_size = self._dm_shm_simple
         shl_pair_idx, pair_ij_offsets, pair_loc = self._pair_data
         sp_blocks = len(pair_ij_offsets) - 1
         log.debug1('sp_blocks = %d, shm_size = %d B', sp_blocks, shm_size)
@@ -423,7 +420,6 @@ class Int3c2eOpt:
         t0 = log.init_timer()
         mol = self.mol
         auxmol = self.auxmol
-        _spherical = int(bool(_spherical) and not auxmol.mol.cart)
         naux = auxmol.p_ao_loc[-1]
         assert auxvec.shape[-1] == naux
 
@@ -437,7 +433,7 @@ class Int3c2eOpt:
         mixed = bool(mixed_precision and n_dm == 1 and omega == 0 and self._mixed_eligible)
         nsp_lookup, shm_size = self._auxvec_scheme
         if self._simple_aux and omega == 0:
-            shm_size = 0 if self._register_only else self._aux_shm_simple
+            shm_size = self._aux_shm_simple
         shl_pair_idx, _, pair_loc = self._pair_data
         pair_ij_offsets = self._mixed_pair_offsets if mixed else self._aux_pair_offsets
         sp_blocks = len(pair_ij_offsets) - 1
@@ -471,11 +467,9 @@ class Int3c2eOpt:
                     ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
                     ctypes.c_int(auxmol.nbas),
                     ctypes.c_void_p(stream.ptr))
-                if err != 0:
-                    raise RuntimeError('aux_to_Rt_pack kernel failed')
                 aux_mixed_flag = 2
             else:
-                libvhf_md.aux_to_Rt(
+                err = libvhf_md.aux_to_Rt(
                     ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
                     ctypes.cast(auxvec[i_dm].data.ptr, ctypes.c_void_p),
                     ctypes.byref(int3c2e_envs),
@@ -484,6 +478,8 @@ class Int3c2eOpt:
                     ctypes.c_int(auxmol.nbas),
                     ctypes.c_void_p(stream.ptr))
                 aux_mixed_flag = int(mixed)
+            if err:
+                raise RuntimeError('aux_to_Rt kernel failed')
             theta_map_ptr = ctypes.c_void_p(self._theta_map.data.ptr if self._theta_map.size else 0)
             err = libvhf_md.contract_int3c2e_auxvec(
                 ctypes.cast(vj_xyz[i_dm].data.ptr, ctypes.c_void_p),
@@ -533,19 +529,16 @@ def _int3c2e_dm_scheme(lmax=LMAX, aux_lmax=L_AUX_MAX):
     nsp_per_block = _nearest_power2(nsp_per_block)
     nsp_per_block[nsp_per_block>THREADS] = THREADS
 
-    words = nsp_per_block * unit
-    li_hi = min(LMAX*2, lmax*2)
-    lk_hi = min(L_AUX_MAX, aux_lmax)
-    shm_size = int(words[:li_hi+1, :lk_hi+1].max() * 8)
-    shm_simple = int(words[5:li_hi+1, :lk_hi+1].max() * 8) if li_hi >= 5 else 0
+    words = (nsp_per_block * unit)[:2*lmax+1, :aux_lmax+1]
+    shm_size = int(words.max() * 8)
+    shm_simple = int(words[5:].max(initial=0) * 8)
     nsp_lookup = cp.asarray(nsp_per_block, dtype=np.int32)
     return (nsp_lookup, shm_size), shm_simple
 
 def _int3c2e_auxvec_scheme(lmax=LMAX, aux_lmax=L_AUX_MAX):
     li = np.arange(LMAX*2+1)
     lk = np.arange(L_AUX_MAX+1)
-    lk_hi = min(L_AUX_MAX, aux_lmax)
-    nf3k = (lk_hi+1)*(lk_hi+2)*(lk_hi+3)//6
+    nf3k = (aux_lmax+1)*(aux_lmax+2)*(aux_lmax+3)//6
     order = li[:,None] + lk
     nf3ijkl = (order + 1) * (order + 2) * (order + 3) // 6
     Rt_swap_size = np.array([35, 35, 35, 35, 35, 21, 21])
@@ -563,14 +556,11 @@ def _int3c2e_auxvec_scheme(lmax=LMAX, aux_lmax=L_AUX_MAX):
     nsp_per_block = _nearest_power2(nsp_per_block)
     nsp_per_block[nsp_per_block>THREADS] = THREADS
 
-    words = nsp_per_block * unit
-    li_hi = min(LMAX*2, lmax*2)
-    shm_size = int((words[:li_hi+1, :lk_hi+1].max() + nf3k) * 8)
-    simple_vals = []
-    if li_hi >= 5 and lk_hi >= 2:
-        simple_vals.append(int(words[5, 2:lk_hi+1].max()))
-    if li_hi >= 6 and lk_hi >= 1:
-        simple_vals.append(int(words[6, 1:lk_hi+1].max()))
-    shm_simple = (max(simple_vals) + nf3k) * 8 if simple_vals else 0
+    words = (nsp_per_block * unit)[:2*lmax+1, :aux_lmax+1]
+    shm_size = int((words.max() + nf3k) * 8)
+    # try_small handles pair orders through 4, plus (5,0), (5,1) and (6,0).
+    general = (li[:,None] >= 5) & (order >= 7)
+    general_words = words[general[:2*lmax+1, :aux_lmax+1]]
+    shm_simple = int((general_words.max() + nf3k) * 8) if general_words.size else 0
     nsp_lookup = asarray(nsp_per_block, dtype=np.int32)
     return (nsp_lookup, shm_size), shm_simple
