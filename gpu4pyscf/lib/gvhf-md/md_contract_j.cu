@@ -1188,4 +1188,110 @@ int MD_build_j_compact(double *vj, double *dm, int dm_size,
     return 0;
 }
 
+namespace {
+struct MD1DMStreamPool {
+    static constexpr int NSTREAMS = 4;
+    cudaStream_t streams[NSTREAMS] = {};
+    cudaEvent_t start_ev = nullptr;
+    cudaEvent_t done_ev[NSTREAMS] = {};
+    int dev = -1;
+
+    bool ensure() {
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess) return false;
+        if (dev == cur_dev && streams[0] != nullptr) return true;
+        if (streams[0] != nullptr) {
+            for (int i = 0; i < NSTREAMS; ++i) {
+                if (streams[i]) cudaStreamDestroy(streams[i]);
+                if (done_ev[i]) cudaEventDestroy(done_ev[i]);
+                streams[i] = nullptr;
+                done_ev[i] = nullptr;
+            }
+            if (start_ev) { cudaEventDestroy(start_ev); start_ev = nullptr; }
+        }
+        dev = cur_dev;
+        if (cudaEventCreateWithFlags(&start_ev, cudaEventDisableTiming) != cudaSuccess) return false;
+        for (int i = 0; i < NSTREAMS; ++i) {
+            if (cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking) != cudaSuccess) return false;
+            if (cudaEventCreateWithFlags(&done_ev[i], cudaEventDisableTiming) != cudaSuccess) return false;
+        }
+        return true;
+    }
+};
+
+static MD1DMStreamPool g_md_1dm_pools[16];
+} // namespace
+
+// Batch launcher for compacted 1-DM J tasks with 4-stream concurrent dispatch
+// (caller sorts tasks in LPT descending-work order).
+int MD_build_j_compact_batch(
+    double *vj, double *dm, int dm_size,
+    RysIntEnvVars *envs,
+    int ntasks,
+    const int *task_lij, const int *task_lkl,
+    const int *task_m_ij, const int *task_m_kl,
+    const int *task_p_ij, const int *task_p_kl,
+    const int *task_h_ij, const int *task_h_kl,
+    const int *task_t_ij, const int *task_t_kl,
+    const int *task_schemes, // 6 ints per task
+    const int *task_use_mixed,
+    int *out_pairs, int *out_loc,
+    float *out_qd_hier, float *out_q_hier,
+    const double *out_pdata,
+    float cutoff, const BoysTaylor *boys, cudaStream_t stream,
+    const float *dm32, const float *precision_bounds)
+{
+    if (ntasks <= 0) return 0;
+    int cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    bool any_mixed = false;
+    for (int t = 0; t < ntasks; ++t) if (task_use_mixed[t]) { any_mixed = true; break; }
+    bool use_pool = (any_mixed && ntasks > 1 && cur_dev >= 0 && cur_dev < 16 && g_md_1dm_pools[cur_dev].ensure());
+    MD1DMStreamPool *pool = use_pool ? &g_md_1dm_pools[cur_dev] : nullptr;
+    int active_streams = 0;
+    if (pool) {
+        active_streams = ntasks < MD1DMStreamPool::NSTREAMS ? ntasks : MD1DMStreamPool::NSTREAMS;
+        cudaEventRecord(pool->start_ev, stream);
+        for (int s = 0; s < active_streams; ++s) {
+            cudaStreamWaitEvent(pool->streams[s], pool->start_ev, 0);
+        }
+    }
+
+    int err = 0;
+    for (int t = 0; t < ntasks; ++t) {
+        cudaStream_t st = pool ? pool->streams[t % active_streams] : stream;
+        int lij = task_lij[t];
+        int lkl = task_lkl[t];
+        int m_ij = task_m_ij[t];
+        int m_kl = task_m_kl[t];
+        int p_ij = task_p_ij[t];
+        int p_kl = task_p_kl[t];
+        int h_ij = task_h_ij[t];
+        int h_kl = task_h_kl[t];
+        int use_m = task_use_mixed[t];
+        const float *wi = (use_m && precision_bounds) ? (precision_bounds + (size_t)task_t_ij[t] * 3) : NULL;
+        const float *wk = (use_m && precision_bounds) ? (precision_bounds + (size_t)task_t_kl[t] * 3) : NULL;
+        const float *d32 = (use_m && dm32) ? dm32 : NULL;
+        int scheme[6];
+        for (int k = 0; k < 6; ++k) scheme[k] = task_schemes[t * 6 + k];
+        err = MD_build_j_compact(
+            vj, dm, dm_size, envs, scheme, lij, lkl, m_ij, m_kl,
+            out_pairs + p_ij, out_pairs + p_kl,
+            out_loc + p_ij, out_loc + p_kl,
+            out_qd_hier + h_ij, out_qd_hier + h_kl,
+            out_q_hier + h_ij, out_q_hier + h_kl,
+            out_pdata + (size_t)p_ij * 5, out_pdata + (size_t)p_kl * 5,
+            cutoff, boys, st, d32, wi, wk);
+        if (err) break;
+    }
+
+    if (pool) {
+        for (int s = 0; s < active_streams; ++s) {
+            cudaEventRecord(pool->done_ev[s], pool->streams[s]);
+            cudaStreamWaitEvent(stream, pool->done_ev[s], 0);
+        }
+    }
+    return err;
+}
+
 }

@@ -386,14 +386,20 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             float q2 = __int_as_float(__double2hiint(q23.y));
             boys_fp32<M>(jk.boys[M], ff, rp_p2, q2, xx*xx+yy*yy+zz*zz, fp32_fac);
             float vkl[(nf3(LKL)+3)/4*4] = {};
-            if constexpr (polynomial && LIJ >= 3 && LKL >= 2) {
-                float dij[nf3(LIJ)], dkl[nf3(LKL)];
-#pragma unroll
-                for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i*bounds.npairs_ij].hi;
+            constexpr bool fp32_poly = (polynomial && LIJ >= 2 && LKL >= 1) || (LIJ == 3 && LKL == 1);
+            if constexpr (fp32_poly) {
+                float dkl[nf3(LKL)];
 #pragma unroll
                 for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc+k*bounds.npairs_kl].hi;
                 contract_polynomial<LKL, LIJ>(vj_ij_f, dkl, ff, -xx, -yy, -zz);
-                contract_polynomial<LIJ, LKL>(vkl, dij, ff, xx, yy, zz);
+                if constexpr (reuse) {
+                    contract_polynomial<LIJ, LKL>(vkl, dij0, ff, xx, yy, zz);
+                } else {
+                    float dij[nf3(LIJ)];
+#pragma unroll
+                    for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i*bounds.npairs_ij].hi;
+                    contract_polynomial<LIJ, LKL>(vkl, dij, ff, xx, yy, zz);
+                }
             } else {
                 float rf[nf3(M)];
                 hermite_R<M>(rf, ff, xx, yy, zz);

@@ -210,8 +210,9 @@ class _VHFOpt(jk._VHFOpt):
             p_b = cp.concatenate([x[0] for x in parts]).astype(cp.int32, copy=False)
             q_b = cp.concatenate([x[1] for x in parts]).astype(cp.float32, copy=False)
             n_b = int(p_b.size)
-            # Adaptive per-bucket 2D (q, qd) resolution (H15 + H23): 32x32 / 64x64 / 128x128.
-            bshift = 5 if n_b < 2048 else (6 if n_b < 8192 else 7)
+            # Adaptive per-bucket 2D (q, qd) resolution (H15 + H23): 16x16 / 32x32 / 64x64
+            # keeps enough pairs per cell for 3D PCA Morton spatial coherence (warp_asymp).
+            bshift = 4 if n_b < 2048 else (5 if n_b < 100000 else 6)
             binfo_list.append(cp.full(n_b, (bshift << 4) | b_idx, dtype=cp.uint8))
             nf3 = (lij + 1) * (lij + 2) * (lij + 3) // 6
             bucket_meta.append((nf3, lij))
@@ -409,48 +410,67 @@ class _VHFOpt(jk._VHFOpt):
             if err:
                 raise RuntimeError('MD_j_precision_bounds failed')
 
-        out_pairs_ptr = ws['out_pairs'].data.ptr
-        out_loc_ptr = ws['out_loc'].data.ptr
-        out_pdata_ptr = ws['out_pdata'].data.ptr
-        out_q_ptr = ws['out_q_hier'].data.ptr
-        out_qd_ptr = ws['out_qd_hier'].data.ptr
         pb_ptr = precision_bounds.data.ptr if precision_bounds is not None else 0
         split_ptr = split.data.ptr if split is not None else 0
 
+        # Order active (lij, lkl) tasks by LPT (Longest Processing Time First) and
+        # dispatch concurrently across 4 non-blocking streams to eliminate SM tail bubbles.
+        task_rows = []
         for lij, lkl in self._1dm_tasks:
             if lij not in bmeta or lkl not in bmeta:
                 continue
             m_ij, p_ij, h_ij, t_ij = bmeta[lij]
             m_kl, p_kl, h_kl, t_kl = bmeta[lkl]
+            nf3ij = (lij + 1) * (lij + 2) * (lij + 3) // 6
+            nf3kl = (lkl + 1) * (lkl + 2) * (lkl + 3) // 6
+            work = (m_ij * m_kl) * (nf3ij * nf3kl + 4) * (0.5 if lij == lkl else 1.0)
+            use_mixed = 1 if (mixed and lij <= 6 and lkl <= 4 and lij + lkl <= 9 and pb_ptr != 0) else 0
             scheme = _md_j_engine_quartets_scheme((lij, 0, lkl, 0), n_dm=1)
-            use_mixed = mixed and (lij <= 6 and lkl <= 4 and lij + lkl <= 9 and pb_ptr != 0)
-            wi_ptr = pb_ptr + t_ij * 12 if use_mixed else 0
-            wk_ptr = pb_ptr + t_kl * 12 if use_mixed else 0
-            dm32_ptr = split_ptr if use_mixed else 0
-            err = libvhf_md.MD_build_j_compact(
+            task_rows.append((work, lij, lkl, m_ij, m_kl, p_ij, p_kl, h_ij, h_kl, t_ij, t_kl, use_mixed, scheme))
+        if task_rows:
+            task_rows.sort(key=lambda x: x[0], reverse=True)
+            ntasks = len(task_rows)
+            arr_lij = np.array([r[1] for r in task_rows], dtype=np.int32)
+            arr_lkl = np.array([r[2] for r in task_rows], dtype=np.int32)
+            arr_mij = np.array([r[3] for r in task_rows], dtype=np.int32)
+            arr_mkl = np.array([r[4] for r in task_rows], dtype=np.int32)
+            arr_pij = np.array([r[5] for r in task_rows], dtype=np.int32)
+            arr_pkl = np.array([r[6] for r in task_rows], dtype=np.int32)
+            arr_hij = np.array([r[7] for r in task_rows], dtype=np.int32)
+            arr_hkl = np.array([r[8] for r in task_rows], dtype=np.int32)
+            arr_tij = np.array([r[9] for r in task_rows], dtype=np.int32)
+            arr_tkl = np.array([r[10] for r in task_rows], dtype=np.int32)
+            arr_um = np.array([r[11] for r in task_rows], dtype=np.int32)
+            arr_sch = np.array([r[12] for r in task_rows], dtype=np.int32).ravel()
+            err = libvhf_md.MD_build_j_compact_batch(
                 ctypes.c_void_p(vj_xyz.data.ptr),
                 ctypes.c_void_p(dm_xyz.data.ptr),
                 ctypes.c_int(total_xyz),
-                ctypes.byref(rys_envs), (ctypes.c_int * 6)(*scheme),
-                ctypes.c_int(lij), ctypes.c_int(lkl),
-                ctypes.c_int(m_ij), ctypes.c_int(m_kl),
-                ctypes.c_void_p(out_pairs_ptr + p_ij * 4),
-                ctypes.c_void_p(out_pairs_ptr + p_kl * 4),
-                ctypes.c_void_p(out_loc_ptr + p_ij * 4),
-                ctypes.c_void_p(out_loc_ptr + p_kl * 4),
-                ctypes.c_void_p(out_qd_ptr + h_ij * 4),
-                ctypes.c_void_p(out_qd_ptr + h_kl * 4),
-                ctypes.c_void_p(out_q_ptr + h_ij * 4),
-                ctypes.c_void_p(out_q_ptr + h_kl * 4),
-                ctypes.c_void_p(out_pdata_ptr + p_ij * 40),
-                ctypes.c_void_p(out_pdata_ptr + p_kl * 40),
+                ctypes.byref(rys_envs),
+                ctypes.c_int(ntasks),
+                arr_lij.ctypes.data_as(ctypes.c_void_p),
+                arr_lkl.ctypes.data_as(ctypes.c_void_p),
+                arr_mij.ctypes.data_as(ctypes.c_void_p),
+                arr_mkl.ctypes.data_as(ctypes.c_void_p),
+                arr_pij.ctypes.data_as(ctypes.c_void_p),
+                arr_pkl.ctypes.data_as(ctypes.c_void_p),
+                arr_hij.ctypes.data_as(ctypes.c_void_p),
+                arr_hkl.ctypes.data_as(ctypes.c_void_p),
+                arr_tij.ctypes.data_as(ctypes.c_void_p),
+                arr_tkl.ctypes.data_as(ctypes.c_void_p),
+                arr_sch.ctypes.data_as(ctypes.c_void_p),
+                arr_um.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_void_p(ws['out_pairs'].data.ptr),
+                ctypes.c_void_p(ws['out_loc'].data.ptr),
+                ctypes.c_void_p(ws['out_qd_hier'].data.ptr),
+                ctypes.c_void_p(ws['out_q_hier'].data.ptr),
+                ctypes.c_void_p(ws['out_pdata'].data.ptr),
                 ctypes.c_float(self._log_cutoff),
                 boys, ctypes.c_void_p(stream.ptr),
-                ctypes.c_void_p(dm32_ptr),
-                ctypes.c_void_p(wi_ptr),
-                ctypes.c_void_p(wk_ptr))
+                ctypes.c_void_p(split_ptr),
+                ctypes.c_void_p(pb_ptr))
             if err:
-                raise RuntimeError(f'MD_build_j_compact failed for ({lij},{lkl})')
+                raise RuntimeError('MD_build_j_compact_batch failed')
 
         vj = cp.zeros_like(dms)
         _jengine_dot_Et(vj, vj_xyz, self.rys_envs, active_pairs, active_loc,
