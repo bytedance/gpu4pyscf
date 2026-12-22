@@ -426,41 +426,34 @@ class _VHFOpt(jk._VHFOpt):
             nf3kl = (lkl + 1) * (lkl + 2) * (lkl + 3) // 6
             work = (m_ij * m_kl) * (nf3ij * nf3kl + 4) * (0.5 if lij == lkl else 1.0)
             use_mixed = 1 if (mixed and lij <= 6 and lkl <= 4 and lij + lkl <= 9 and pb_ptr != 0) else 0
-            scheme = _md_j_engine_quartets_scheme((lij, 0, lkl, 0), n_dm=1)
-            task_rows.append((work, lij, lkl, m_ij, m_kl, p_ij, p_kl, h_ij, h_kl, t_ij, t_kl, use_mixed, scheme))
+            s0, s1, s2, s3, s4, s5 = (0, 0, 0, 0, 0, 0) if lij <= 6 else _md_j_engine_quartets_scheme((lij, 0, lkl, 0), n_dm=1)
+            task_rows.append((work, (lij, lkl, m_ij, m_kl, p_ij, p_kl, h_ij, h_kl, t_ij, t_kl, use_mixed, s0, s1, s2, s3, s4, s5)))
         if task_rows:
             task_rows.sort(key=lambda x: x[0], reverse=True)
             ntasks = len(task_rows)
-            arr_lij = np.array([r[1] for r in task_rows], dtype=np.int32)
-            arr_lkl = np.array([r[2] for r in task_rows], dtype=np.int32)
-            arr_mij = np.array([r[3] for r in task_rows], dtype=np.int32)
-            arr_mkl = np.array([r[4] for r in task_rows], dtype=np.int32)
-            arr_pij = np.array([r[5] for r in task_rows], dtype=np.int32)
-            arr_pkl = np.array([r[6] for r in task_rows], dtype=np.int32)
-            arr_hij = np.array([r[7] for r in task_rows], dtype=np.int32)
-            arr_hkl = np.array([r[8] for r in task_rows], dtype=np.int32)
-            arr_tij = np.array([r[9] for r in task_rows], dtype=np.int32)
-            arr_tkl = np.array([r[10] for r in task_rows], dtype=np.int32)
-            arr_um = np.array([r[11] for r in task_rows], dtype=np.int32)
-            arr_sch = np.array([r[12] for r in task_rows], dtype=np.int32).ravel()
+            packed = np.array([r[1] for r in task_rows], dtype=np.int32)
+            cols = np.ascontiguousarray(packed[:, :11].T)
+            arr_sch = np.ascontiguousarray(packed[:, 11:].ravel())
+            c_base = cols.ctypes.data
+            stride_b = ntasks * 4
             err = libvhf_md.MD_build_j_compact_batch(
                 ctypes.c_void_p(vj_xyz.data.ptr),
                 ctypes.c_void_p(dm_xyz.data.ptr),
                 ctypes.c_int(total_xyz),
                 ctypes.byref(rys_envs),
                 ctypes.c_int(ntasks),
-                arr_lij.ctypes.data_as(ctypes.c_void_p),
-                arr_lkl.ctypes.data_as(ctypes.c_void_p),
-                arr_mij.ctypes.data_as(ctypes.c_void_p),
-                arr_mkl.ctypes.data_as(ctypes.c_void_p),
-                arr_pij.ctypes.data_as(ctypes.c_void_p),
-                arr_pkl.ctypes.data_as(ctypes.c_void_p),
-                arr_hij.ctypes.data_as(ctypes.c_void_p),
-                arr_hkl.ctypes.data_as(ctypes.c_void_p),
-                arr_tij.ctypes.data_as(ctypes.c_void_p),
-                arr_tkl.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_void_p(c_base + 0 * stride_b),
+                ctypes.c_void_p(c_base + 1 * stride_b),
+                ctypes.c_void_p(c_base + 2 * stride_b),
+                ctypes.c_void_p(c_base + 3 * stride_b),
+                ctypes.c_void_p(c_base + 4 * stride_b),
+                ctypes.c_void_p(c_base + 5 * stride_b),
+                ctypes.c_void_p(c_base + 6 * stride_b),
+                ctypes.c_void_p(c_base + 7 * stride_b),
+                ctypes.c_void_p(c_base + 8 * stride_b),
+                ctypes.c_void_p(c_base + 9 * stride_b),
                 arr_sch.ctypes.data_as(ctypes.c_void_p),
-                arr_um.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_void_p(c_base + 10 * stride_b),
                 ctypes.c_void_p(ws['out_pairs'].data.ptr),
                 ctypes.c_void_p(ws['out_loc'].data.ptr),
                 ctypes.c_void_p(ws['out_qd_hier'].data.ptr),
@@ -486,12 +479,6 @@ class _VHFOpt(jk._VHFOpt):
         ao_loc = mol.ao_loc
         n_dm, nao = dms.shape[:2]
         assert dms.ndim == 3 and nao == ao_loc[-1]
-        dm_cond = cp.log(condense('absmax', dms, ao_loc) + 1e-300).astype(np.float32)
-
-        l_counts = np.bincount(mol._bas[:,ANG_OF])[:LMAX+1]
-        n_groups = len(l_counts)
-        l_ctr_bas_loc = np.cumsum(np.append(0, l_counts))
-        l_symb = lib.param.ANGULAR
         if mixed_precision is None:
             mixed_precision = __config__.mixed_precision
         if mixed_precision:
@@ -500,6 +487,12 @@ class _VHFOpt(jk._VHFOpt):
         mixed = mixed_precision and group_by_density
         if group_by_density and not self.h_shls and num_devices == 1:
             return self._get_j_1dm_compact(dms, log, mixed)
+
+        dm_cond = cp.log(condense('absmax', dms, ao_loc) + 1e-300).astype(np.float32)
+        l_counts = np.bincount(mol._bas[:,ANG_OF])[:LMAX+1]
+        n_groups = len(l_counts)
+        l_ctr_bas_loc = np.cumsum(np.append(0, l_counts))
+        l_symb = lib.param.ANGULAR
         if group_by_density:
             flat, q, tags = self._flat_pairs
             keys = _md_pair_keys(flat, q, tags, dm_cond)

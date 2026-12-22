@@ -2,8 +2,6 @@
 #include <type_traits>
 #include "gvhf-md/unrolled_md_j.cuh"
 
-#define MD_SEP_LAMBDA_INLINE
-
 namespace md_sep1d {
 
 // Pure register-indexed FP64 Boys evaluation for omega == 0 up to M = 12 (0 local memory!).
@@ -46,7 +44,45 @@ __device__ __forceinline__ static void boys_omega0_f64(
 #endif
     double theta = sqrt_theta * sqrt_theta;
     double t = theta * rr;
-    boys_taylor(tables[M], out, t, M, 1);
+    {
+        const BoysTaylor &table = tables[M];
+        int bi = (int)(32.0 * t);
+        double h = (bi * 0.03125f + 0.015625f) - t;
+        constexpr double coeff[7] = {
+            1.0, 1.0, 0.5, 1.0 / 6.0, 1.0 / 24.0, 1.0 / 120.0, 1.0 / 720.0
+        };
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+        float4 tail4 = __ldg(reinterpret_cast<const float4 *>(&table.tail[bi]));
+        float fh = tail4.y + (float)h * (tail4.z + (float)h * tail4.w);
+        float eh = (float)coeff[4] + (float)h * ((float)coeff[5] + (float)h * (float)coeff[6]);
+        double fv = fh;
+        double ev = eh;
+#pragma unroll
+        for (int n = 3; n >= 0; --n) {
+            fv = __ldg(&table.c[n][bi]) + h * fv;
+            ev = coeff[n] + h * ev;
+        }
+        ev *= __ldg(&table.exp_half[bi]);
+#else
+        auto tail = table.tail[bi];
+        float fh = tail.c[1] + (float)h * (tail.c[2] + (float)h * tail.c[3]);
+        float eh = (float)coeff[4] + (float)h * ((float)coeff[5] + (float)h * (float)coeff[6]);
+        double fv = fh;
+        double ev = eh;
+#pragma unroll
+        for (int n = 3; n >= 0; --n) {
+            fv = table.c[n][bi] + h * fv;
+            ev = coeff[n] + h * ev;
+        }
+        ev *= table.exp_half[bi];
+#endif
+        out[M] = fv;
+#pragma unroll
+        for (int n = M - 1; n >= 0; --n) {
+            fv = fma(t, fv, ev) * (1.0 / (n + 0.5));
+            out[n] = fv;
+        }
+    }
     fac *= sqrt_theta;
 #pragma unroll
     for (int n = 0; n <= M; ++n) {
@@ -83,38 +119,35 @@ __device__ __forceinline__ static void eval_1d_hermite_next(
     }
 }
 
-// Single-pass 1D-Hermite separable contraction for FP32_ONLY (LIJ >= 5, M <= 9):
-// 0 bytes stack frame, 0 bytes spill!
+// Single-pass 1D-Hermite separable contraction for FP32_ONLY (LIJ >= 5, LKL <= 2 -> STACK:0):
 template <int L, int K>
 __device__ __forceinline__ static void contract_sep1d_f32(
     float *vj_ij, float *vkl, const float *B,
     float xpq, float ypq, float zpq,
     const float *dij_sh_tx, int dij_stride,
-    const float *dkl_sh_j, int dkl_stride)
+    const float *dkl_sh_j, int dkl_stride,
+    bool do_vij = true, bool do_vkl = true)
 {
     constexpr int M = L + K;
     constexpr HermiteComponents<K> kl_comp;
+    if (B[0] == 0.f) { xpq = 0.f; ypq = 0.f; zpq = 0.f; }
+
     float dkl_signed[nf3(K)];
+    if (do_vij) {
 #pragma unroll
-    for (int k = 0; k < nf3(K); ++k) {
-        Component b = kl_comp.xyz[k];
-        float dk = dkl_sh_j[k * dkl_stride];
-        dkl_signed[k] = ((b.x + b.y + b.z) & 1) ? -dk : dk;
+        for (int k = 0; k < nf3(K); ++k) {
+            Component b = kl_comp.xyz[k];
+            float dk = dkl_sh_j[k * dkl_stride];
+            dkl_signed[k] = ((b.x + b.y + b.z) & 1) ? -dk : dk;
+        }
     }
 
-    // Guard padding/masked lanes where fac == 0 and |xpq| ~ 2e5:
-    // xpq^8 > FLT_MAX (3.4e38) would overflow to inf and produce inf * 0 = NaN!
-    if (B[0] == 0.f) {
-        xpq = 0.f;
-        ypq = 0.f;
-        zpq = 0.f;
-    }
     float cx_prev[M / 2 + 1] = {};
     float cx_curr[M / 2 + 1] = {};
     cx_prev[0] = 1.f;
     cx_curr[0] = xpq;
 
-    static_for<0, M + 1>([&](auto p_ic) MD_SEP_LAMBDA_INLINE {
+    static_for<0, M + 1>([&](auto p_ic) {
         constexpr int P = decltype(p_ic)::value;
         float cx_use[M / 2 + 1];
         if constexpr (P == 0) {
@@ -142,7 +175,7 @@ __device__ __forceinline__ static void contract_sep1d_f32(
         cy_prev[0] = 1.f;
         cy_curr[0] = ypq;
 
-        static_for<0, S_MAX_X + 1>([&](auto q_ic) MD_SEP_LAMBDA_INLINE {
+        static_for<0, S_MAX_X + 1>([&](auto q_ic) {
             constexpr int Q = decltype(q_ic)::value;
             float cy_use[M / 2 + 1];
             if constexpr (Q == 0) {
@@ -174,7 +207,7 @@ __device__ __forceinline__ static void contract_sep1d_f32(
                     float cz_curr[M / 2 + 1] = {};
                     cz_prev[0] = 1.f;
                     cz_curr[0] = zpq;
-                    static_for<0, R_MAX + 1>([&](auto r_ic) MD_SEP_LAMBDA_INLINE {
+                    static_for<0, R_MAX + 1>([&](auto r_ic) {
                         constexpr int R = decltype(r_ic)::value;
                         if constexpr (R == 0) {
                             R_r[0] = Bxy[0];
@@ -190,34 +223,36 @@ __device__ __forceinline__ static void contract_sep1d_f32(
                     });
                 }
 
-                static_for<E_LO, E_HI + 1>([&](auto e_ic) MD_SEP_LAMBDA_INLINE {
+                static_for<E_LO, E_HI + 1>([&](auto e_ic) {
                     constexpr int E = decltype(e_ic)::value;
                     constexpr int T = P - E;
                     constexpr int F_LO = (Q - (L - T) > 0) ? (Q - (L - T)) : 0;
                     constexpr int F_HI = (Q < K - E) ? Q : (K - E);
                     if constexpr (F_LO <= F_HI) {
-                        static_for<F_LO, F_HI + 1>([&](auto f_ic) MD_SEP_LAMBDA_INLINE {
+                        static_for<F_LO, F_HI + 1>([&](auto f_ic) {
                             constexpr int F = decltype(f_ic)::value;
                             constexpr int U = Q - F;
                             constexpr int V_MAX = L - T - U;
                             constexpr int G_MAX = K - E - F;
-                            static_for<0, V_MAX + 1>([&](auto v_ic) MD_SEP_LAMBDA_INLINE {
+                            static_for<0, V_MAX + 1>([&](auto v_ic) {
                                 constexpr int V = decltype(v_ic)::value;
                                 constexpr int I_IDX = addr<L>(T, U, V);
-                                float di = dij_sh_tx[I_IDX * dij_stride];
+                                float di = do_vkl ? dij_sh_tx[I_IDX * dij_stride] : 0.f;
                                 float acc_i = 0.f;
-                                static_for<0, G_MAX + 1>([&](auto g_ic) MD_SEP_LAMBDA_INLINE {
+                                static_for<0, G_MAX + 1>([&](auto g_ic) {
                                     constexpr int G = decltype(g_ic)::value;
                                     constexpr int K_IDX = addr<K>(E, F, G);
                                     float r_val = R_r[V + G];
-                                    if constexpr (((E + F + G) & 1) != 0) {
-                                        vkl[K_IDX] -= di * r_val;
-                                    } else {
-                                        vkl[K_IDX] += di * r_val;
+                                    if (do_vkl) {
+                                        if constexpr (((E + F + G) & 1) != 0) {
+                                            vkl[K_IDX] -= di * r_val;
+                                        } else {
+                                            vkl[K_IDX] += di * r_val;
+                                        }
                                     }
-                                    acc_i += dkl_signed[K_IDX] * r_val;
+                                    if (do_vij) acc_i += dkl_signed[K_IDX] * r_val;
                                 });
-                                vj_ij[I_IDX] += acc_i;
+                                if (do_vij) vj_ij[I_IDX] += acc_i;
                             });
                         });
                     }
@@ -227,7 +262,268 @@ __device__ __forceinline__ static void contract_sep1d_f32(
     });
 }
 
-// 16-lane butterfly reduce-scatter into conflict-free shared memory for arbitrary LEN in 1..16.
+// Two-pass zero-spill FP32 slices for (5,3), (5,4), (6,3):
+template <int L, int K, int E_MIN_SLICE, int E_MAX_SLICE, int K_START, int K_LEN>
+__device__ __forceinline__ static void pass1_slice_sep1d_f32(
+    float *vkl_slice,
+    const float *dij_sh_tx, int dij_stride,
+    const float *B, float xpq, float ypq, float zpq)
+{
+    constexpr int M = L + K;
+    constexpr int P_MIN = E_MIN_SLICE;
+    constexpr int P_MAX = L + E_MAX_SLICE;
+
+    float cx_prev[M / 2 + 1] = {};
+    float cx_curr[M / 2 + 1] = {};
+    cx_prev[0] = 1.f;
+    cx_curr[0] = xpq;
+
+    static_for<0, P_MAX + 1>([&](auto p_ic) {
+        constexpr int P = decltype(p_ic)::value;
+        float cx_use[M / 2 + 1];
+        if constexpr (P == 0) {
+            cx_use[0] = 1.f;
+        } else if constexpr (P == 1) {
+            cx_use[0] = xpq;
+        } else {
+            eval_1d_hermite_next<M>(cx_prev, cx_curr, xpq, P);
+#pragma unroll
+            for (int a = 0; a <= P / 2; ++a) cx_use[a] = cx_curr[a];
+        }
+
+        if constexpr (P >= P_MIN) {
+            constexpr int S_MAX_X = M - P;
+            float Bx[S_MAX_X + 1];
+#pragma unroll
+            for (int s = 0; s <= S_MAX_X; ++s) {
+                float acc = 0.f;
+#pragma unroll
+                for (int a = 0; a <= P / 2; ++a) acc += cx_use[a] * B[P - a + s];
+                Bx[s] = acc;
+            }
+
+            float cy_prev[M / 2 + 1] = {};
+            float cy_curr[M / 2 + 1] = {};
+            cy_prev[0] = 1.f;
+            cy_curr[0] = ypq;
+
+            static_for<0, S_MAX_X + 1>([&](auto q_ic) {
+                constexpr int Q = decltype(q_ic)::value;
+                float cy_use[M / 2 + 1];
+                if constexpr (Q == 0) {
+                    cy_use[0] = 1.f;
+                } else if constexpr (Q == 1) {
+                    cy_use[0] = ypq;
+                } else {
+                    eval_1d_hermite_next<M>(cy_prev, cy_curr, ypq, Q);
+#pragma unroll
+                    for (int b = 0; b <= Q / 2; ++b) cy_use[b] = cy_curr[b];
+                }
+
+                constexpr int E_LO = (P - L > E_MIN_SLICE) ? (P - L) : E_MIN_SLICE;
+                constexpr int E_HI = (P < E_MAX_SLICE) ? P : E_MAX_SLICE;
+                constexpr bool HAS_PAIR = (E_LO <= E_HI) && ((Q - L) <= K);
+                if constexpr (HAS_PAIR) {
+                    constexpr int R_MAX = M - P - Q;
+                    float R_r[R_MAX + 1];
+                    {
+                        float Bxy[R_MAX + 1];
+#pragma unroll
+                        for (int s = 0; s <= R_MAX; ++s) {
+                            float acc = 0.f;
+#pragma unroll
+                            for (int b = 0; b <= Q / 2; ++b) acc += cy_use[b] * Bx[Q - b + s];
+                            Bxy[s] = acc;
+                        }
+                        float cz_prev[M / 2 + 1] = {};
+                        float cz_curr[M / 2 + 1] = {};
+                        cz_prev[0] = 1.f;
+                        cz_curr[0] = zpq;
+                        static_for<0, R_MAX + 1>([&](auto r_ic) {
+                            constexpr int R = decltype(r_ic)::value;
+                            if constexpr (R == 0) {
+                                R_r[0] = Bxy[0];
+                            } else if constexpr (R == 1) {
+                                R_r[1] = zpq * Bxy[1];
+                            } else {
+                                eval_1d_hermite_next<M>(cz_prev, cz_curr, zpq, R);
+                                float acc = 0.f;
+#pragma unroll
+                                for (int c = 0; c <= R / 2; ++c) acc += cz_curr[c] * Bxy[R - c];
+                                R_r[R] = acc;
+                            }
+                        });
+                    }
+
+                    static_for<E_LO, E_HI + 1>([&](auto e_ic) {
+                        constexpr int E = decltype(e_ic)::value;
+                        constexpr int T = P - E;
+                        constexpr int F_LO = (Q - (L - T) > 0) ? (Q - (L - T)) : 0;
+                        constexpr int F_HI = (Q < K - E) ? Q : (K - E);
+                        if constexpr (F_LO <= F_HI) {
+                            static_for<F_LO, F_HI + 1>([&](auto f_ic) {
+                                constexpr int F = decltype(f_ic)::value;
+                                constexpr int U = Q - F;
+                                constexpr int V_MAX = L - T - U;
+                                constexpr int G_MAX = K - E - F;
+                                static_for<0, V_MAX + 1>([&](auto v_ic) {
+                                    constexpr int V = decltype(v_ic)::value;
+                                    constexpr int I_IDX = addr<L>(T, U, V);
+                                    float dv = dij_sh_tx[I_IDX * dij_stride];
+                                    static_for<0, G_MAX + 1>([&](auto g_ic) {
+                                        constexpr int G = decltype(g_ic)::value;
+                                        constexpr int K_IDX = addr<K>(E, F, G);
+                                        if constexpr (K_IDX >= K_START && K_IDX < K_START + K_LEN) {
+                                            if constexpr (((E + F + G) & 1) != 0) {
+                                                vkl_slice[K_IDX - K_START] -= dv * R_r[V + G];
+                                            } else {
+                                                vkl_slice[K_IDX - K_START] += dv * R_r[V + G];
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+        }
+    });
+}
+
+template <int L, int K, int T_MIN_SLICE, int T_MAX_SLICE, int I_START, int I_LEN>
+__device__ __forceinline__ static void pass2_slice_sep1d_f32(
+    float (&vij)[I_LEN],
+    const float *dkl_sh_j, int dkl_stride,
+    const float *B, float xpq, float ypq, float zpq)
+{
+    constexpr int M = L + K;
+    constexpr int P_MIN = T_MIN_SLICE;
+    constexpr int P_MAX = K + T_MAX_SLICE;
+    constexpr HermiteComponents<K> kl_comp;
+
+    float dkl_signed[nf3(K)];
+#pragma unroll
+    for (int k = 0; k < nf3(K); ++k) {
+        Component b = kl_comp.xyz[k];
+        float dk = dkl_sh_j[k * dkl_stride];
+        dkl_signed[k] = ((b.x + b.y + b.z) & 1) ? -dk : dk;
+    }
+
+    float cx_prev[M / 2 + 1] = {};
+    float cx_curr[M / 2 + 1] = {};
+    cx_prev[0] = 1.f;
+    cx_curr[0] = xpq;
+
+    static_for<0, P_MAX + 1>([&](auto p_ic) {
+        constexpr int P = decltype(p_ic)::value;
+        float cx_use[M / 2 + 1];
+        if constexpr (P == 0) {
+            cx_use[0] = 1.f;
+        } else if constexpr (P == 1) {
+            cx_use[0] = xpq;
+        } else {
+            eval_1d_hermite_next<M>(cx_prev, cx_curr, xpq, P);
+#pragma unroll
+            for (int a = 0; a <= P / 2; ++a) cx_use[a] = cx_curr[a];
+        }
+
+        if constexpr (P >= P_MIN) {
+            constexpr int S_MAX_X = M - P;
+            float Bx[S_MAX_X + 1];
+#pragma unroll
+            for (int s = 0; s <= S_MAX_X; ++s) {
+                float acc = 0.f;
+#pragma unroll
+                for (int a = 0; a <= P / 2; ++a) acc += cx_use[a] * B[P - a + s];
+                Bx[s] = acc;
+            }
+
+            float cy_prev[M / 2 + 1] = {};
+            float cy_curr[M / 2 + 1] = {};
+            cy_prev[0] = 1.f;
+            cy_curr[0] = ypq;
+
+            static_for<0, S_MAX_X + 1>([&](auto q_ic) {
+                constexpr int Q = decltype(q_ic)::value;
+                float cy_use[M / 2 + 1];
+                if constexpr (Q == 0) {
+                    cy_use[0] = 1.f;
+                } else if constexpr (Q == 1) {
+                    cy_use[0] = ypq;
+                } else {
+                    eval_1d_hermite_next<M>(cy_prev, cy_curr, ypq, Q);
+#pragma unroll
+                    for (int b = 0; b <= Q / 2; ++b) cy_use[b] = cy_curr[b];
+                }
+
+                constexpr int T_LO = (P - K > T_MIN_SLICE) ? (P - K) : T_MIN_SLICE;
+                constexpr int T_HI = (P < T_MAX_SLICE) ? P : T_MAX_SLICE;
+                constexpr bool HAS_PAIR = (T_LO <= T_HI) && ((Q - K) <= L);
+                if constexpr (HAS_PAIR) {
+                    constexpr int R_MAX = M - P - Q;
+                    float R_r[R_MAX + 1];
+                    {
+                        float Bxy[R_MAX + 1];
+#pragma unroll
+                        for (int s = 0; s <= R_MAX; ++s) {
+                            float acc = 0.f;
+#pragma unroll
+                            for (int b = 0; b <= Q / 2; ++b) acc += cy_use[b] * Bx[Q - b + s];
+                            Bxy[s] = acc;
+                        }
+                        float cz_prev[M / 2 + 1] = {};
+                        float cz_curr[M / 2 + 1] = {};
+                        cz_prev[0] = 1.f;
+                        cz_curr[0] = zpq;
+                        static_for<0, R_MAX + 1>([&](auto r_ic) {
+                            constexpr int R = decltype(r_ic)::value;
+                            if constexpr (R == 0) {
+                                R_r[0] = Bxy[0];
+                            } else if constexpr (R == 1) {
+                                R_r[1] = zpq * Bxy[1];
+                            } else {
+                                eval_1d_hermite_next<M>(cz_prev, cz_curr, zpq, R);
+                                float acc = 0.f;
+#pragma unroll
+                                for (int c = 0; c <= R / 2; ++c) acc += cz_curr[c] * Bxy[R - c];
+                                R_r[R] = acc;
+                            }
+                        });
+                    }
+
+                    static_for<T_LO, T_HI + 1>([&](auto t_ic) {
+                        constexpr int T = decltype(t_ic)::value;
+                        constexpr int E = P - T;
+                        constexpr int U_LO = (Q - (K - E) > 0) ? (Q - (K - E)) : 0;
+                        constexpr int U_HI = (Q < L - T) ? Q : (L - T);
+                        if constexpr (U_LO <= U_HI) {
+                            static_for<U_LO, U_HI + 1>([&](auto u_ic) {
+                                constexpr int U = decltype(u_ic)::value;
+                                constexpr int F = Q - U;
+                                constexpr int V_MAX = L - T - U;
+                                constexpr int G_MAX = K - E - F;
+                                static_for<0, G_MAX + 1>([&](auto g_ic) {
+                                    constexpr int G = decltype(g_ic)::value;
+                                    constexpr int K_IDX = addr<K>(E, F, G);
+                                    float dk = dkl_signed[K_IDX];
+                                    static_for<0, V_MAX + 1>([&](auto v_ic) {
+                                        constexpr int V = decltype(v_ic)::value;
+                                        constexpr int I_IDX = addr<L>(T, U, V);
+                                        if constexpr (I_IDX >= I_START && I_IDX < I_START + I_LEN) {
+                                            vij[I_IDX - I_START] += dk * R_r[V + G];
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+        }
+    });
+}
+
 template <int LEN>
 __device__ __forceinline__ static void sep_reduce_scatter_f64(
     double *vj_kl_base, int vj_stride, const double *vsrc, int tx)
@@ -300,7 +596,7 @@ __device__ __forceinline__ static void pass1_slice_sep1d_f64(
     cx_prev[0] = 1.;
     cx_curr[0] = xpq;
 
-    static_for<0, P_MAX + 1>([&](auto p_ic) MD_SEP_LAMBDA_INLINE {
+    static_for<0, P_MAX + 1>([&](auto p_ic) {
         constexpr int P = decltype(p_ic)::value;
         double cx_use[M / 2 + 1];
         if constexpr (P == 0) {
@@ -329,7 +625,7 @@ __device__ __forceinline__ static void pass1_slice_sep1d_f64(
             cy_prev[0] = 1.;
             cy_curr[0] = ypq;
 
-            static_for<0, S_MAX_X + 1>([&](auto q_ic) MD_SEP_LAMBDA_INLINE {
+            static_for<0, S_MAX_X + 1>([&](auto q_ic) {
                 constexpr int Q = decltype(q_ic)::value;
                 double cy_use[M / 2 + 1];
                 if constexpr (Q == 0) {
@@ -361,7 +657,7 @@ __device__ __forceinline__ static void pass1_slice_sep1d_f64(
                         double cz_curr[M / 2 + 1] = {};
                         cz_prev[0] = 1.;
                         cz_curr[0] = zpq;
-                        static_for<0, R_MAX + 1>([&](auto r_ic) MD_SEP_LAMBDA_INLINE {
+                        static_for<0, R_MAX + 1>([&](auto r_ic) {
                             constexpr int R = decltype(r_ic)::value;
                             if constexpr (R == 0) {
                                 R_r[0] = Bxy[0];
@@ -377,22 +673,22 @@ __device__ __forceinline__ static void pass1_slice_sep1d_f64(
                         });
                     }
 
-                    static_for<E_LO, E_HI + 1>([&](auto e_ic) MD_SEP_LAMBDA_INLINE {
+                    static_for<E_LO, E_HI + 1>([&](auto e_ic) {
                         constexpr int E = decltype(e_ic)::value;
                         constexpr int T = P - E;
                         constexpr int F_LO = (Q - (L - T) > 0) ? (Q - (L - T)) : 0;
                         constexpr int F_HI = (Q < K - E) ? Q : (K - E);
                         if constexpr (F_LO <= F_HI) {
-                            static_for<F_LO, F_HI + 1>([&](auto f_ic) MD_SEP_LAMBDA_INLINE {
+                            static_for<F_LO, F_HI + 1>([&](auto f_ic) {
                                 constexpr int F = decltype(f_ic)::value;
                                 constexpr int U = Q - F;
                                 constexpr int V_MAX = L - T - U;
                                 constexpr int G_MAX = K - E - F;
-                                static_for<0, V_MAX + 1>([&](auto v_ic) MD_SEP_LAMBDA_INLINE {
+                                static_for<0, V_MAX + 1>([&](auto v_ic) {
                                     constexpr int V = decltype(v_ic)::value;
                                     constexpr int I_IDX = addr<L>(T, U, V);
                                     double dv = dij_sh_tx[I_IDX * dij_stride];
-                                    static_for<0, G_MAX + 1>([&](auto g_ic) MD_SEP_LAMBDA_INLINE {
+                                    static_for<0, G_MAX + 1>([&](auto g_ic) {
                                         constexpr int G = decltype(g_ic)::value;
                                         constexpr int K_IDX = addr<K>(E, F, G);
                                         if constexpr (K_IDX >= K_START && K_IDX < K_START + K_LEN) {
@@ -435,7 +731,7 @@ __device__ __forceinline__ static void pass2_slice_sep1d_f64(
     cx_prev[0] = 1.;
     cx_curr[0] = xpq;
 
-    static_for<0, P_MAX + 1>([&](auto p_ic) MD_SEP_LAMBDA_INLINE {
+    static_for<0, P_MAX + 1>([&](auto p_ic) {
         constexpr int P = decltype(p_ic)::value;
         double cx_use[M / 2 + 1];
         if constexpr (P == 0) {
@@ -464,7 +760,7 @@ __device__ __forceinline__ static void pass2_slice_sep1d_f64(
             cy_prev[0] = 1.;
             cy_curr[0] = ypq;
 
-            static_for<0, S_MAX_X + 1>([&](auto q_ic) MD_SEP_LAMBDA_INLINE {
+            static_for<0, S_MAX_X + 1>([&](auto q_ic) {
                 constexpr int Q = decltype(q_ic)::value;
                 double cy_use[M / 2 + 1];
                 if constexpr (Q == 0) {
@@ -496,7 +792,7 @@ __device__ __forceinline__ static void pass2_slice_sep1d_f64(
                         double cz_curr[M / 2 + 1] = {};
                         cz_prev[0] = 1.;
                         cz_curr[0] = zpq;
-                        static_for<0, R_MAX + 1>([&](auto r_ic) MD_SEP_LAMBDA_INLINE {
+                        static_for<0, R_MAX + 1>([&](auto r_ic) {
                             constexpr int R = decltype(r_ic)::value;
                             if constexpr (R == 0) {
                                 R_r[0] = Bxy[0];
@@ -512,22 +808,22 @@ __device__ __forceinline__ static void pass2_slice_sep1d_f64(
                         });
                     }
 
-                    static_for<T_LO, T_HI + 1>([&](auto t_ic) MD_SEP_LAMBDA_INLINE {
+                    static_for<T_LO, T_HI + 1>([&](auto t_ic) {
                         constexpr int T = decltype(t_ic)::value;
                         constexpr int E = P - T;
                         constexpr int U_LO = (Q - (K - E) > 0) ? (Q - (K - E)) : 0;
                         constexpr int U_HI = (Q < L - T) ? Q : (L - T);
                         if constexpr (U_LO <= U_HI) {
-                            static_for<U_LO, U_HI + 1>([&](auto u_ic) MD_SEP_LAMBDA_INLINE {
+                            static_for<U_LO, U_HI + 1>([&](auto u_ic) {
                                 constexpr int U = decltype(u_ic)::value;
                                 constexpr int F = Q - U;
                                 constexpr int V_MAX = L - T - U;
                                 constexpr int G_MAX = K - E - F;
-                                static_for<0, G_MAX + 1>([&](auto g_ic) MD_SEP_LAMBDA_INLINE {
+                                static_for<0, G_MAX + 1>([&](auto g_ic) {
                                     constexpr int G = decltype(g_ic)::value;
                                     constexpr int K_IDX = addr<K>(E, F, G);
                                     double dk = dkl_signed_sh_j[K_IDX * dkl_stride];
-                                    static_for<0, V_MAX + 1>([&](auto v_ic) MD_SEP_LAMBDA_INLINE {
+                                    static_for<0, V_MAX + 1>([&](auto v_ic) {
                                         constexpr int V = decltype(v_ic)::value;
                                         constexpr int I_IDX = addr<L>(T, U, V);
                                         if constexpr (I_IDX >= I_START && I_IDX < I_START + I_LEN) {
@@ -547,12 +843,12 @@ __device__ __forceinline__ static void pass2_slice_sep1d_f64(
 template <int LEN>
 __device__ __forceinline__ static void flush_vij_slice_f64(
     const MDMatrix &jk, const MDBoundsInfo &bounds,
-    double *scratch, const double (&vij)[LEN], int ij0, int i_start, int tx, int ty)
+    double *scratch, const double (&vij)[LEN], int ij0, int i_start, int tx, int ty, bool active_vij = true)
 {
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int B = 4;
-    bool valid = ij0 + ty < bounds.npairs_ij;
-    int loc = bounds.pair_ij_loc[0] + (valid ? ij0 + ty : ij0);
+    bool valid = active_vij && (ij0 + ty < bounds.npairs_ij);
+    int loc = bounds.pair_ij_loc[0] + ((ij0 + ty < bounds.npairs_ij) ? ij0 + ty : ij0);
 #pragma unroll
     for (int i = 0; i < LEN; i += B) {
         __syncthreads();

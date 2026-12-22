@@ -17,13 +17,16 @@ __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, doub
 {
     // p2 and q2 are the inverse pair exponents.
     double inv_theta = p2 + q2;
-    // The range-separated argument b*T can still be small at large T.
-    // Preserve the original theta for both arguments in boys_fn.
+    // Unrolled 1-DM kernels only dispatch for omega == 0 (omega != 0 uses md_j_1dm_kernel / 4dm).
+#ifndef MD_UNROLLED_NO_RDC
     if (omega != 0) {
         double s = rsqrt(inv_theta);
         boys_fn(tables, out, s*s, rr, omega, fac*s, M, 0, 1);
         return;
     }
+#else
+    (void)omega;
+#endif
     // Warp-uniform asymptotic far-field fast-path: when all 32 lanes satisfy
     // t = rr / (p2 + q2) > T_ASYMP_F64[M], the upper gamma tail is < 1e-16 and
     // F_n(t) * (-2*theta)^n * sqrt(theta) * fac reduces to (sqrt(pi)/2) * fac / R
@@ -484,7 +487,8 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
         int ij_loc, int kl_loc, double p2, double q2, double x, double y, double z,
         double fac, const double *tr_i, const double *tr_k, const MDBoundsInfo &bounds,
         const double *dij_pre = nullptr, int dij_stride = 1,
-        const double *dkl_pre = nullptr, int dkl_stride = 1)
+        const double *dkl_pre = nullptr, int dkl_stride = 1,
+        bool do_vij = true, bool do_vkl = true)
 {
     constexpr int M = LIJ + LKL;
     constexpr int N = MD_J_TILE_THREADS;
@@ -522,33 +526,62 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
         }
         return;
     }
-    // Low/mid-L path: load dij/dkl from shared-memory cache (or global fallback).
-    double dij_buf[nf3(LIJ)], dkl[nf3(LKL)];
-    const double *dij = dij_buf;
-    if (dij_pre && dij_stride == 1) {
-        dij = dij_pre;
-    } else if (dij_pre) {
-#pragma unroll
-        for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = dij_pre[i * dij_stride];
-    } else {
-#pragma unroll
-        for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = jk.dm[ij_loc+i*bounds.npairs_ij];
-    }
-    if (dkl_pre) {
-#pragma unroll
-        for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dkl_pre[k * dkl_stride];
-    } else {
-#pragma unroll
-        for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
-    }
-    double f[2*(M+1)], r[nf3(M)];
+#ifdef MD_UNROLLED_NO_RDC
+    double f[M+1];
+    boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, 0.0, fac);
+    if constexpr (use_polynomial<LIJ, LKL>) {
+#else
+    double f[2*(M+1)];
     boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
     if (use_polynomial<LIJ, LKL> && jk.omega == 0) {
-        contract_polynomial<LKL, LIJ>(vj_ij, dkl, f, -x, -y, -z,
-                                      LKL == 3 ? tr_k : nullptr, KL);
-        contract_polynomial<LIJ, LKL>(vj_kl, dij, f, x, y, z,
-                                      LIJ == 3 ? tr_i : nullptr, N);
+#endif
+        if (do_vij) {
+            double dkl[nf3(LKL)];
+            if (dkl_pre) {
+#pragma unroll
+                for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dkl_pre[k * dkl_stride];
+            } else {
+#pragma unroll
+                for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
+            }
+            contract_polynomial<LKL, LIJ>(vj_ij, dkl, f, -x, -y, -z,
+                                          LKL == 3 ? tr_k : nullptr, KL);
+        }
+        if (do_vkl) {
+            double dij_buf[nf3(LIJ)];
+            const double *dij = dij_buf;
+            if (dij_pre && dij_stride == 1) {
+                dij = dij_pre;
+            } else if (dij_pre) {
+#pragma unroll
+                for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = dij_pre[i * dij_stride];
+            } else {
+#pragma unroll
+                for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = jk.dm[ij_loc+i*bounds.npairs_ij];
+            }
+            contract_polynomial<LIJ, LKL>(vj_kl, dij, f, x, y, z,
+                                          LIJ == 3 ? tr_i : nullptr, N);
+        }
     } else {
+        double dij_buf[nf3(LIJ)], dkl[nf3(LKL)];
+        const double *dij = dij_buf;
+        if (dij_pre && dij_stride == 1) {
+            dij = dij_pre;
+        } else if (dij_pre) {
+#pragma unroll
+            for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = dij_pre[i * dij_stride];
+        } else {
+#pragma unroll
+            for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = jk.dm[ij_loc+i*bounds.npairs_ij];
+        }
+        if (dkl_pre) {
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dkl_pre[k * dkl_stride];
+        } else {
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
+        }
+        double r[nf3(M)];
         hermite_R<M>(r, f, x, y, z);
         contract_hermite<LIJ, LKL>(vj_ij, vj_kl, r, dij, dkl);
     }

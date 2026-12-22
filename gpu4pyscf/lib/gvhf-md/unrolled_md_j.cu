@@ -1,11 +1,11 @@
 #include "gvhf-md/unrolled_md_j.cuh"
 
 // Multi-tile 1-DM FP64 MD kernel: stages Rq and dkl once per CTA in shared memory,
-// loops over rt_tilex (1..32) ij tiles skipping inactive rows via row_active_mask,
+// loops over rt_tilex (1..32) ij tiles with directional one-way tile gating (H31),
 // accumulates vj_kl in conflict-free shared memory, and flushes coalesced atomicAdds once.
 template<int LIJ, int LKL, int TILEY>
 #if CUDA_VERSION >= 12040
-__global__ __maxnreg__((LIJ <= 2 && LKL <= 1) ? 128 : 255) static
+__global__ __maxnreg__(((LIJ <= 2 && LKL <= 2) || (LIJ == 3 && LKL == 0)) ? 128 : 255) static
 #else
 __global__ static
 #endif
@@ -18,7 +18,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     setup_context();
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int KL = TILEY * N;
-    constexpr int VJ_STRIDE = KL + 1; // Odd stride -> zero 8B shared-memory bank conflicts
+    constexpr int VJ_STRIDE = KL + 1;
     constexpr bool traces = LIJ >= 3 && LIJ <= 4 && LKL >= 2;
     int tx = threadIdx_x;
     int ty = threadIdx_y;
@@ -35,27 +35,23 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     }
 
     DYNAMIC_SHARED_PTR(double, shm);
-    // Persistent CTA layout:
-    //   Rq2      : 6*KL doubles (3*KL double2s)
-    //   dkl_sh   : nf3(LKL)*KL doubles
-    //   vj_kl_sh : nf3(LKL)*VJ_STRIDE doubles
-    //   tr_k     : (traces && LKL == 3 ? 3*KL : 0) doubles
-    //   meta     : 96 doubles (sh_kl_mask[32], sh_row_mask, sh_union_kl, sh_hdr[4*32])
     double2 *Rq2 = reinterpret_cast<double2 *>(shm);
     double *dkl_sh = shm + 6 * KL;
     double *vj_kl_sh = dkl_sh + nf3(LKL) * KL;
     double *tr_k = vj_kl_sh + nf3(LKL) * VJ_STRIDE;
     double *meta_base = tr_k + (traces && LKL == 3 ? 3 * KL : 0);
     uint32_t *sh_kl_mask = reinterpret_cast<uint32_t *>(meta_base);       // 32 uint32s = 16 doubles
-    uint32_t *sh_ctrl = sh_kl_mask + 32;                                  // [0]=row_mask, [1]=union_kl (1 double)
-    float *sh_q_kl = reinterpret_cast<float *>(meta_base + 18);           // 32 floats
+    uint32_t *sh_vkl_mask = sh_kl_mask + 32;                              // 32 uint32s = 16 doubles
+    uint32_t *sh_vij_mask = sh_vkl_mask + 32;                             // 32 uint32s = 16 doubles
+    uint32_t *sh_ctrl = sh_vij_mask + 32;                                 // [0]=row_mask, [1]=union_kl, [2]=union_vkl
+    float *sh_q_kl = reinterpret_cast<float *>(meta_base + 50);           // 32 floats
     float *sh_qd_kl = sh_q_kl + 32;                                       // 32 floats
     float *sh_wk0 = sh_qd_kl + 32;                                        // 32 floats
-    float *sh_wk1 = sh_wk0 + 32;                                          // 32 floats (ends at meta_base + 82)
-    double *scratch = meta_base + 88;
+    float *sh_wk1 = sh_wk0 + 32;                                          // 32 floats (ends at meta_base + 114)
+    double *scratch = meta_base + 120;
 
-    if (tid < 32) sh_kl_mask[tid] = 0u;
-    if (tid < 2) sh_ctrl[tid] = 0u;
+    if (tid < 96) sh_kl_mask[tid] = 0u;
+    if (tid < 4) sh_ctrl[tid] = 0u;
     if (tid < TILEY) {
         int start = kl0 + tid * N;
         bool v = start < bounds.npairs_kl;
@@ -68,12 +64,13 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     }
     __syncthreads();
 
-    // 8 warps cooperatively screen all rt_tilex x TILEY tile pairs in registers.
+    float dir_cut = bounds.q_tile_ij_max ? (bounds.cutoff - 1.5f) : -1e30f;
     {
         int warp = tid / WARP_SIZE;
         int lane = tid % WARP_SIZE;
         uint32_t my_row_bits = 0u;
         uint32_t my_union_kl = 0u;
+        uint32_t my_union_vkl = 0u;
         for (int ti = warp; ti < rt_tilex; ti += (N * N) / WARP_SIZE) {
             int tile_ij = blockIdx_x * rt_tilex + ti;
             int ij_start = tile_ij * N;
@@ -84,6 +81,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             float wi1 = wi ? wi[tile_ij * 3 + 1] : 0.f;
             int kl_start = kl0 + lane * N;
             bool keep = (lane < TILEY) && (kl_start < bounds.npairs_kl) && !(same && ij_start < kl_start);
+            bool kv = false, iv = false;
             if (keep) {
                 float a = qdij + sh_q_kl[lane];
                 float b = sh_qd_kl[lane] + qij;
@@ -91,25 +89,36 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 if (keep && wi) {
                     if (wi0 * sh_wk1[lane] < 1.f && sh_wk0[lane] * wi1 < 1.f) keep = false;
                 }
+                if (keep) {
+                    kv = (a >= dir_cut);
+                    iv = (b >= dir_cut);
+                    if (!kv && !iv) { kv = true; iv = true; }
+                }
             }
             uint32_t kmask = (uint32_t)__ballot_sync(~lane_mask_t(0), keep);
+            uint32_t vkl_m = (uint32_t)__ballot_sync(~lane_mask_t(0), kv);
+            uint32_t vij_m = (uint32_t)__ballot_sync(~lane_mask_t(0), iv);
             if (lane == 0 && kmask != 0u) {
                 sh_kl_mask[ti] = kmask;
+                sh_vkl_mask[ti] = vkl_m;
+                sh_vij_mask[ti] = vij_m;
                 my_row_bits |= (1u << ti);
                 my_union_kl |= kmask;
+                my_union_vkl |= vkl_m;
             }
         }
         if (lane == 0 && my_row_bits != 0u) {
             atomicOr(&sh_ctrl[0], my_row_bits);
             atomicOr(&sh_ctrl[1], my_union_kl);
+            atomicOr(&sh_ctrl[2], my_union_vkl);
         }
     }
     __syncthreads();
     uint32_t row_mask = sh_ctrl[0];
     if (!row_mask) return;
     uint32_t union_kl = sh_ctrl[1];
+    uint32_t union_vkl = sh_ctrl[2];
 
-    // Stage Rq, dkl_sh, tr_k, and zero vj_kl_sh once per CTA for active kl batches.
     int kl_base = bounds.pair_kl_loc[0];
     for (int i = tid; i < KL; i += N * N) {
         if (union_kl & (1u << (i / N))) {
@@ -152,7 +161,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 
     int ij_base = bounds.pair_ij_loc[0];
     constexpr bool cache_dij_reg = (LIJ <= 1);
-    constexpr bool reg_rp = (LIJ <= 1);
+    constexpr bool reg_rp = (LIJ <= 2 && LKL <= 1);
 
     for (int ti = 0; ti < rt_tilex; ++ti) {
         if (!(row_mask & (1u << ti))) continue;
@@ -160,6 +169,8 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         int task_ij = ij0 + tx;
         bool valid_ij = task_ij < bounds.npairs_ij;
         int ij_loc = ij_base + (valid_ij ? task_ij : ij0);
+        uint32_t vkl_m_ti = sh_vkl_mask[ti];
+        uint32_t vij_m_ti = sh_vij_mask[ti];
 
         double *Rp = scratch;
         double *tr_i = Rp + 5 * N;
@@ -185,17 +196,21 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             Rp[tx + 4 * N] *= PI_FAC;
         }
         if constexpr (!cache_dij_reg) {
-            for (int idx = tid; idx < nf3(LIJ) * N; idx += N * N) {
-                int c = idx / N;
-                int p = idx % N;
-                int p_ij = ij0 + p;
-                dij_sh[idx] = (p_ij < bounds.npairs_ij) ? jk.dm[ij_base + p_ij + c * bounds.npairs_ij] : 0.;
+            if (vkl_m_ti != 0u || !(use_polynomial<LIJ, LKL> && jk.omega == 0)) {
+                for (int idx = tid; idx < nf3(LIJ) * N; idx += N * N) {
+                    int c = idx / N;
+                    int p = idx % N;
+                    int p_ij = ij0 + p;
+                    dij_sh[idx] = (p_ij < bounds.npairs_ij) ? jk.dm[ij_base + p_ij + c * bounds.npairs_ij] : 0.;
+                }
             }
         }
         __syncthreads();
         if constexpr (traces && LIJ == 3) {
-            if (ty == 0) cubic_trace(tr_i + tx, dij_sh + tx, N, N);
-            __syncthreads();
+            if (vkl_m_ti != 0u || !(use_polynomial<LIJ, LKL> && jk.omega == 0)) {
+                if (ty == 0) cubic_trace(tr_i + tx, dij_sh + tx, N, N);
+                __syncthreads();
+            }
         }
 
         double dij0[cache_dij_reg ? nf3(LIJ) : 1];
@@ -213,6 +228,8 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 #pragma unroll 1
         for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1) {
             if (!(active & 1u)) continue;
+            bool do_vkl = (vkl_m_ti >> batch) & 1u;
+            bool do_vij = (vij_m_ti >> batch) & 1u;
             int task_kl = kl0 + batch * N + ty;
             int j = batch * N + ty;
             double2 q01 = Rq2[3 * j + 0];
@@ -236,16 +253,20 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 jk, vj_ij, vj_kl, ij_loc, 0,
                 pp2, q23.y, x, y, z, fac, tr_i + tx, tr_k + j, bounds,
                 cache_dij_reg ? dij0 : (dij_sh + tx), cache_dij_reg ? 1 : N,
-                dkl_sh + j, KL);
-            reduce_kl_shm<LKL, double>(vj_kl_sh, j, VJ_STRIDE, vj_kl);
+                dkl_sh + j, KL, do_vij, do_vkl);
+            if (do_vkl || !(use_polynomial<LIJ, LKL> && jk.omega == 0)) {
+                reduce_kl_shm<LKL, double>(vj_kl_sh, j, VJ_STRIDE, vj_kl);
+            }
         }
-        reduce_ij<LIJ, 4>(jk, bounds, scratch, vj_ij, ij0, tx, ty);
+        if (vij_m_ti != 0u || !(use_polynomial<LIJ, LKL> && jk.omega == 0)) {
+            reduce_ij<LIJ, 4>(jk, bounds, scratch, vj_ij, ij0, tx, ty);
+        }
         __syncthreads();
     }
 
-    // Coalesced CTA epilogue flush of vj_kl_sh to global vj.
+    uint32_t flush_mask = (use_polynomial<LIJ, LKL> && jk.omega == 0) ? union_vkl : union_kl;
     for (int j = tid; j < KL; j += N * N) {
-        if ((union_kl & (1u << (j / N))) && (kl0 + j < bounds.npairs_kl)) {
+        if ((flush_mask & (1u << (j / N))) && (kl0 + j < bounds.npairs_kl)) {
             int kl_loc = kl_base + kl0 + j;
 #pragma unroll
             for (int c = 0; c < nf3(LKL); ++c) {
@@ -269,7 +290,7 @@ static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
     constexpr int vj_stride = kl + 1;
     constexpr bool traces = LIJ >= 3 && LIJ <= 4 && LKL >= 2;
     constexpr int persist = 6 * kl + nf3(LKL) * kl + nf3(LKL) * vj_stride
-                          + (traces && LKL == 3 ? 3 * kl : 0) + 88;
+                          + (traces && LKL == 3 ? 3 * kl : 0) + 120;
     constexpr int stage_ij = 5 * N + (traces && LIJ == 3 ? 3 * N : 0) + (LIJ <= 1 ? 0 : nf3(LIJ) * N);
     constexpr int red_ij = (ij_reduction_width[LIJ] <= 4 ? ij_reduction_width[LIJ] : 4) * N * N;
     constexpr int scratch = stage_ij > red_ij ? stage_ij : red_ij;
@@ -310,6 +331,7 @@ int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   const float *wi, const float *wk,
                   const double *gi, const double *gk)
 {
+    if (jk->omega != 0) return 0;
     if (md_j_unrolled_sep(envs, jk, bounds, q_cond_ij, q_cond_kl, stream, wi, wk, gi, gk)) {
         return 1;
     }
