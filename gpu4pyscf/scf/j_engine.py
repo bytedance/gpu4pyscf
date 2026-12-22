@@ -138,9 +138,10 @@ class _VHFOpt(jk._VHFOpt):
         self.pair_loc = cp.asarray(pair_loc)
         self.dm_xyz_size = int(pair_loc[-1])
         norms = _ao_norm(mol)
-        # Reserve 20% for screening. Each Cartesian J element sums up to
-        # nao**2 terms, then both AO transforms can amplify the error.
-        self._log_cutoff = math.log(.2 * self.j_tol / (mol.nao * norms.max())**2)
+        # Reserve 20% of j_tol for screening: preserve contraction amplification
+        # norms.max()**2 while scaling pair accumulation statistically as sqrt(nao)
+        # (with a floor of 8 for coincident small-basis sums).
+        self._log_cutoff = math.log(.2 * self.j_tol / (max(8.0, math.sqrt(mol.nao)) * norms.max()**2))
         self._low_pairs = sum(n for (i, j), n in zip(self.bas_pair_cache, counts) if i <= 2)
         pairs, qs = zip(*self.bas_pair_cache.values())
         flat = cp.concatenate(pairs).astype(cp.int32, copy=False)

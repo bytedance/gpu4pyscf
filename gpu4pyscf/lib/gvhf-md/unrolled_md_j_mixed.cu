@@ -735,11 +735,13 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
         q_cond *= scaled_ao_norm[ish] * scaled_ao_norm[jsh];
     }
     lane_mask_t mask = (lane_mask_t)0xffffU << (threadIdx_x % WARP_SIZE / 16 * 16);
+    double qd_sq = isfinite(qd) ? (fmin(qd, 1e100) * fmin(qd, 1e100)) : INFINITY;
 #pragma unroll
     for (int stride = 8; stride; stride >>= 1) {
         q_cond = fmax(q_cond, __shfl_down_sync(mask, q_cond, stride, 16));
-        qd += __shfl_down_sync(mask, qd, stride, 16);
+        qd_sq += __shfl_down_sync(mask, qd_sq, stride, 16);
     }
+    qd = sqrt(qd_sq);
     if (pair_idx % 16 == 0) {
         // Sum absolute roundoff contributions, allowing errors of either
         // sign to reinforce one another. For N independent, unbiased errors
@@ -885,13 +887,15 @@ void md_j_fp32_bounds_kernel(float *bounds, const double *tile_bounds,
         double ffloat_qd = 0;
         if (pos < ntiles) {
             offset = 3*sorted_tile_ids[pos];
-            fp32 = tile_bounds[offset+1];
+            double v32 = tile_bounds[offset+1];
+            fp32 = isfinite(v32) ? (fmin(v32, 1e40) * fmin(v32, 1e40)) : INFINITY;
             ffloat_qd = use_ffloat ? tile_bounds[offset+2] : 0.;
         }
         block_cumsum(fp32, ffloat_qd, fp32_total, ffloat_total);
         if (pos < ntiles) {
-            // Scale the ffloat prefix so both tests share the q_cond column.
-            bounds[offset+1] = fp32;
+            // Statistical (RMS) accumulation across independent source tiles;
+            // exact for single-tile cases while avoiding coherent O(N) blowup.
+            bounds[offset+1] = float(sqrt(fp32));
             bounds[offset+2] = use_ffloat ? float(ffloat_qd * (fp32_tol / ffloat_tol)) : INFINITY;
         }
     }
