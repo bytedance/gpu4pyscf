@@ -88,6 +88,10 @@ typedef struct {
     float *qd_kl_max;
     float *q_cond;
     float cutoff; // cutoff to screening schwarz estimation q_ij+q_kl
+    const float *q_tile_ij_max; // optional per-tile max of q_cond (2D binned order)
+    const float *q_tile_kl_max;
+    const double *pdata_ij;     // optional precomputed SoA [5, npairs_ij] geometry
+    const double *pdata_kl;     // optional precomputed SoA [5, npairs_kl] geometry
 } MDBoundsInfo;
 
 // CUDA limits grid.y to 65535. Spread longer lists across grid.z.

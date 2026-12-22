@@ -95,7 +95,7 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     int kl_block = blockIdx_y + gridDim_y * blockIdx_z;
     int task_kl0 = kl_block * bsizey;
     if (task_kl0 >= bounds.npairs_kl) return;
-    if (q_cond_ij[task_ij0] + q_cond_kl[task_kl0] < bounds.cutoff) {
+    if (!bounds.q_tile_ij_max && q_cond_ij[task_ij0] + q_cond_kl[task_kl0] < bounds.cutoff) {
         return;
     }
     if (pair_ij_mapping == pair_kl_mapping &&
@@ -158,7 +158,17 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     __syncthreads();
     for (int n = t_id; n < bsizey; n += threads) {
         int task_kl = kl_block * bsizey + n;
-        cache_pair_data(Rq_cache+n, bsizey, envs, pair_kl_mapping, task_kl, npairs_kl);
+        if (bounds.pdata_kl) {
+            if (task_kl < npairs_kl) {
+                for (int s = 0; s < 5; ++s) Rq_cache[n + s*bsizey] = bounds.pdata_kl[(size_t)s * npairs_kl + task_kl];
+            } else {
+                Rq_cache[n] = Rq_cache[n+bsizey] = Rq_cache[n+2*bsizey] = 2e5;
+                Rq_cache[n+3*bsizey] = 1.;
+                Rq_cache[n+4*bsizey] = 0.;
+            }
+        } else {
+            cache_pair_data(Rq_cache+n, bsizey, envs, pair_kl_mapping, task_kl, npairs_kl);
+        }
     }
 
     for (int batch_ij = 0; batch_ij < tilex; ++batch_ij) {
@@ -169,7 +179,17 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         __syncthreads();
         if (t_id < threadsx) {
             int task_ij = task_ij0 + t_id;
-            cache_pair_data(Rp_cache+t_id, threadsx, envs, pair_ij_mapping, task_ij, npairs_ij);
+            if (bounds.pdata_ij) {
+                if (task_ij < npairs_ij) {
+                    for (int s = 0; s < 5; ++s) Rp_cache[t_id + s*threadsx] = bounds.pdata_ij[(size_t)s * npairs_ij + task_ij];
+                } else {
+                    Rp_cache[t_id] = Rp_cache[t_id+threadsx] = Rp_cache[t_id+2*threadsx] = 2e5;
+                    Rp_cache[t_id+3*threadsx] = 1.;
+                    Rp_cache[t_id+4*threadsx] = 0.;
+                }
+            } else {
+                cache_pair_data(Rp_cache+t_id, threadsx, envs, pair_ij_mapping, task_ij, npairs_ij);
+            }
         }
         int task_ij = task_ij0 + tx;
         if (task_ij >= npairs_ij) {
@@ -192,8 +212,10 @@ void md_j_1dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             if (pair_ij_mapping == pair_kl_mapping && task_ij0+threadsx <= task_kl0) {
                 break;
             }
-            if (qd_ij_max[blockIdx_x*tilex+batch_ij] + q_cond_kl[task_kl0] < bounds.cutoff &&
-                qd_kl_max[kl_block*tiley+batch_kl] + q_cond_ij[task_ij0] < bounds.cutoff) {
+            float qij = bounds.q_tile_ij_max ? bounds.q_tile_ij_max[blockIdx_x*tilex+batch_ij] : q_cond_ij[task_ij0];
+            float qkl = bounds.q_tile_kl_max ? bounds.q_tile_kl_max[kl_block*tiley+batch_kl] : q_cond_kl[task_kl0];
+            if (qd_ij_max[blockIdx_x*tilex+batch_ij] + qkl < bounds.cutoff &&
+                qd_kl_max[kl_block*tiley+batch_kl] + qij < bounds.cutoff) {
                 continue;
             }
 
@@ -999,7 +1021,7 @@ int MD_build_j_mixed(double *vj, double *dm, int n_dm, int dm_size,
     MDBoundsInfo bounds = {li, lj, lk, ll, lij, lkl, order, nf3ij, nf3kl, nf3ijkl,
         npairs_ij, npairs_kl, pair_ij_mapping, pair_kl_mapping,
         pair_ij_loc, pair_kl_loc, tile16_qd_ij_max, tile16_qd_kl_max,
-        NULL, cutoff};
+        NULL, cutoff, NULL, NULL, NULL, NULL};
 
     double omega = env[PTR_RANGE_OMEGA];
     MDMatrix jk = {vj, dm, n_dm, omega, boys};
@@ -1093,6 +1115,77 @@ int MD_build_j(double *vj, double *dm, int n_dm, int dm_size,
                             pair_ij_loc, pair_kl_loc, qd_ij_max, qd_kl_max, q_cond_ij,
                             q_cond_kl, cutoff, atm, natm, bas, nbas, env, boys, stream,
                             NULL, NULL, NULL, NULL, NULL);
+}
+
+int MD_build_j_compact(double *vj, double *dm, int dm_size,
+                RysIntEnvVars *envs, int *scheme, int lij, int lkl,
+                int npairs_ij, int npairs_kl,
+                int *pair_ij_mapping, int *pair_kl_mapping,
+                int *pair_ij_loc, int *pair_kl_loc,
+                float *qd_ij_hier, float *qd_kl_hier,
+                float *q_ij_hier, float *q_kl_hier,
+                const double *pdata_ij, const double *pdata_kl,
+                float cutoff, const BoysTaylor *boys, cudaStream_t stream,
+                const float *dm32, const float *wi, const float *wk)
+{
+    int order = lij + lkl;
+    int nf3ij = (lij+1)*(lij+2)*(lij+3)/6;
+    int nf3kl = (lkl+1)*(lkl+2)*(lkl+3)/6;
+    int nf3ijkl = (order+1)*(order+2)*(order+3)/6;
+    int off16_ij = qd_offset_for_threads(npairs_ij, MD_J_TILE_THREADS);
+    int off16_kl = qd_offset_for_threads(npairs_kl, MD_J_TILE_THREADS);
+    MDBoundsInfo bounds = {lij, 0, lkl, 0, lij, lkl, order, nf3ij, nf3kl, nf3ijkl,
+        npairs_ij, npairs_kl, pair_ij_mapping, pair_kl_mapping,
+        pair_ij_loc, pair_kl_loc, qd_ij_hier + off16_ij, qd_kl_hier + off16_kl,
+        NULL, cutoff, q_ij_hier + off16_ij, q_kl_hier + off16_kl, pdata_ij, pdata_kl};
+
+    MDMatrix jk = {vj, dm, 1, 0.0, boys};
+    int launched;
+    if (wi) {
+        launched = md_j_mixed_unrolled(envs, &jk, &bounds, q_ij_hier, q_kl_hier,
+                                       stream, dm32, wi, wk, NULL, NULL);
+    } else {
+        launched = md_j_unrolled(envs, &jk, &bounds, q_ij_hier, q_kl_hier, stream);
+    }
+    if (!launched) {
+        int threads_ij = scheme[0];
+        int threads_kl = scheme[1];
+        int gout_stride = scheme[2];
+        int tilex = scheme[3];
+        int tiley = scheme[4];
+        int buflen = scheme[5];
+        int bsizex = threads_ij * tilex;
+        int bsizey = threads_kl * tiley;
+        int nsq_per_block = threads_ij * threads_kl;
+        int blocks_ij = (npairs_ij + bsizex - 1) / bsizex;
+        int blocks_kl = (npairs_kl + bsizey - 1) / bsizey;
+        auto threads = make_block(nsq_per_block, gout_stride);
+        auto blocks = md_j_grid(blocks_ij, blocks_kl);
+        const int rt2_off = offset_for_Rt2_idx(lij, lkl);
+        const int efg_off = offset_for_Rt2_idx(0, lkl);
+        cudaFuncSetAttribute(md_j_1dm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, buflen);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "Failed to set CUDA shm size %d: %s\n", buflen, cudaGetErrorString(err));
+            return 1;
+        }
+        int off_ij = qd_offset_for_threads(npairs_ij, threads_ij);
+        int off_kl = qd_offset_for_threads(npairs_kl, threads_kl);
+        bounds.qd_ij_max = qd_ij_hier + off_ij;
+        bounds.qd_kl_max = qd_kl_hier + off_kl;
+        bounds.q_tile_ij_max = q_ij_hier + off_ij;
+        bounds.q_tile_kl_max = q_kl_hier + off_kl;
+        LAUNCH_KERNEL(md_j_1dm_kernel, blocks, threads, buflen, stream,
+                      *envs, jk, bounds, q_ij_hier, q_kl_hier,
+                      threads_ij, threads_kl, tilex, tiley,
+                      rt2_off, efg_off);
+    }
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error in MD_build_j_compact: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
 }
 
 }

@@ -77,6 +77,30 @@ __device__ static inline void stage_single(double *r, int stride, const double *
     r[3*stride] = __hiloint2double(__float_as_int(p2), __float_as_int(p3));
 }
 
+__device__ static inline void stage_single_soa(double *r, int stride, const double *pdata,
+                                               int npairs, int i,
+                                               double ox, double oy, double oz, double scale)
+{
+    double o[3] = {ox, oy, oz};
+    if (i >= npairs) {
+#pragma unroll
+        for (int d = 0; d < 3; ++d) {
+            ffloat x = double_to_ffloat_fast(2e5 - o[d]);
+            r[d*stride] = __hiloint2double(__float_as_int(x.hi), __float_as_int(x.lo));
+        }
+        r[3*stride] = __hiloint2double(__float_as_int(1.f), __float_as_int(0.f));
+        return;
+    }
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+        ffloat x = double_to_ffloat_fast(pdata[(size_t)d * npairs + i] - o[d]);
+        r[d*stride] = __hiloint2double(__float_as_int(x.hi), __float_as_int(x.lo));
+    }
+    float p2 = double_to_ffloat_fast(pdata[(size_t)3 * npairs + i]).hi;
+    float p3 = double_to_ffloat_fast(pdata[(size_t)4 * npairs + i] * scale).hi;
+    r[3*stride] = __hiloint2double(__float_as_int(p2), __float_as_int(p3));
+}
+
 __device__ static inline float center_difference(double p, double q)
 {
     float hi = __int_as_float(__double2hiint(p)) - __int_as_float(__double2hiint(q));
@@ -91,6 +115,18 @@ __device__ static inline void stage_pair(double *out, int stride, int i, const d
     const double *src = data + i/16*80 + i%16;
 #pragma unroll
     for (int j = 0; j < 5; ++j) out[j*stride] = src[j*16];
+}
+
+__device__ static inline void stage_pair_soa(double *out, int stride, const double *pdata, int npairs, int i)
+{
+    if (i >= npairs) {
+        out[0] = out[stride] = out[2*stride] = 2e5;
+        out[3*stride] = 1.;
+        out[4*stride] = 0.;
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < 5; ++j) out[j*stride] = pdata[(size_t)j * npairs + i];
 }
 
 __device__ static inline void stage_powers(double *r, int stride)
@@ -174,7 +210,8 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     int kl0 = kl_block * KL;
     if (kl0 >= bounds.npairs_kl) return;
     bool same = LIJ == LKL && bounds.pair_ij_mapping == bounds.pair_kl_mapping;
-    if (q_cond_ij[ij0] + q_cond_kl[kl0] < bounds.cutoff || (same && ij0 < kl0)) {
+    if (same && ij0 < kl0) return;
+    if (!bounds.q_tile_ij_max && q_cond_ij[ij0] + q_cond_kl[kl0] < bounds.cutoff) {
         return;
     }
 
@@ -182,15 +219,6 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     // staging the centers so small density updates can skip entire blocks.
     constexpr bool enable_ffloat = !FP32_ONLY && supports_ffloat<LIJ, LKL>;
     using Mask = std::conditional_t<(TILEY <= WARP_SIZE), lane_mask_t, uint64_t>;
-    // Each bit represents one kl batch. The two launches partition the
-    // surviving batches so each is contracted once, in both directions.
-    //
-    // active   FP32_ONLY   ffloat_mask        Action for this batch
-    // ------   ---------   ----------------   ---------------------
-    // 0        either      any                Skip in this launch
-    // 1        true        any                Plain FP32
-    // 1        false       1                  ffloat
-    // 1        false       0                  FP64
     Mask active = 0, ffloat_mask = 0;
 #pragma unroll
     for (int off = 0; off < TILEY; off += WARP_SIZE) {
@@ -199,11 +227,11 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
         bool keep = batch < TILEY && start < bounds.npairs_kl && !(same && ij0 < start);
         bool use_fp32 = false, use_ffloat = false;
         if (keep) {
-            float a = bounds.qd_ij_max[blockIdx_x] + q_cond_kl[start];
-            float b = bounds.qd_kl_max[kl_block*TILEY+batch] + q_cond_ij[ij0];
+            float qij = bounds.q_tile_ij_max ? bounds.q_tile_ij_max[blockIdx_x] : q_cond_ij[ij0];
+            float qkl = bounds.q_tile_kl_max ? bounds.q_tile_kl_max[kl_block*TILEY+batch] : q_cond_kl[start];
+            float a = bounds.qd_ij_max[blockIdx_x] + qkl;
+            float b = bounds.qd_kl_max[kl_block*TILEY+batch] + qij;
             keep = !(a < bounds.cutoff && b < bounds.cutoff);
-            // Each product tests the cumulative roundoff in one J block
-            // relative to its tolerance. The same precision must suit both.
             const float *ij = wi + blockIdx_x*3;
             const float *kl = wk + (kl_block*TILEY+batch)*3;
             use_fp32 = ij[0]*kl[1] < 1.f && kl[0]*ij[1] < 1.f;
@@ -223,8 +251,6 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     DYNAMIC_SHARED_PTR(double, Rq);
     constexpr int slots = FP32_ONLY ? 4 : fp64_pair_slots<LIJ, LKL>;
     double *Rp = Rq + slots*KL;
-    // The FP64 cubic source needs its Laplacian on every reuse of the
-    // same pair. Only populate these slots when an FP64 batch survives.
     constexpr bool traces = !FP32_ONLY && use_polynomial<LIJ, LKL>;
     double *tr_i = Rp + slots*N;
     double *tr_k = tr_i;
@@ -232,12 +258,28 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     int task_ij = ij0 + tx;
     bool valid_ij = task_ij < bounds.npairs_ij;
     int ij_loc = bounds.pair_ij_loc[0] + (valid_ij ? task_ij : ij0);
+    double ox = 0., oy = 0., oz = 0.;
+    if constexpr (FP32_ONLY) {
+        if (bounds.pdata_ij) {
+            ox = bounds.pdata_ij[(size_t)0 * bounds.npairs_ij + ij0];
+            oy = bounds.pdata_ij[(size_t)1 * bounds.npairs_ij + ij0];
+            oz = bounds.pdata_ij[(size_t)2 * bounds.npairs_ij + ij0];
+        }
+    }
     for (int i = tid; i < KL; i += N*N) {
         if (active & (Mask(1) << (i/N))) {
             if constexpr (FP32_ONLY) {
-                stage_single(Rq+i, KL, gk, kl0+i, gi+ij0*5, 1.);
+                if (bounds.pdata_kl) {
+                    stage_single_soa(Rq+i, KL, bounds.pdata_kl, bounds.npairs_kl, kl0+i, ox, oy, oz, 1.);
+                } else {
+                    stage_single(Rq+i, KL, gk, kl0+i, gi+ij0*5, 1.);
+                }
             } else {
-                stage_pair(Rq+i, KL, kl0+i, gk);
+                if (bounds.pdata_kl) {
+                    stage_pair_soa(Rq+i, KL, bounds.pdata_kl, bounds.npairs_kl, kl0+i);
+                } else {
+                    stage_pair(Rq+i, KL, kl0+i, gk);
+                }
                 if (enable_ffloat) stage_powers(Rq+i, KL);
             }
             if constexpr (traces && LKL == 3) {
@@ -253,9 +295,17 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             if (active & ~ffloat_mask) cubic_trace(tr_i+tx, jk.dm+ij_loc, N, bounds.npairs_ij);
         }
         if constexpr (FP32_ONLY) {
-            stage_single(Rp+tx, N, gi, task_ij, gi+ij0*5, PI_FAC);
+            if (bounds.pdata_ij) {
+                stage_single_soa(Rp+tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij, ox, oy, oz, PI_FAC);
+            } else {
+                stage_single(Rp+tx, N, gi, task_ij, gi+ij0*5, PI_FAC);
+            }
         } else {
-            stage_pair(Rp+tx, N, task_ij, gi);
+            if (bounds.pdata_ij) {
+                stage_pair_soa(Rp+tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij);
+            } else {
+                stage_pair(Rp+tx, N, task_ij, gi);
+            }
             Rp[tx+4*N] *= PI_FAC;
             if (enable_ffloat) stage_powers(Rp+tx, N);
         }
@@ -544,21 +594,25 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
 {
     setup_context();
     const MDPairGroup &group = pair_groups[blockIdx_y];
-    int npairs = group.count, li = group.li, lj = group.lj;
+    int npairs = group.count;
+    int lij = group.li + group.lj;
     int pair_idx = global_x;
-    if (pair_idx >= ((npairs+15) & ~15) || li+lj > 6) return;
+    if (pair_idx >= ((npairs+15) & ~15) || lij > 6) return;
     pair_mapping += group.pair0;
     pair_loc += group.pair0;
     tile_bounds += group.tile0*3;
-    pair_data += group.tile0*80;
-    cache_pair_data(pair_data + pair_idx/16*80 + pair_idx%16, 16,
-                    envs, pair_mapping, pair_idx, npairs);
+    if (pair_data) {
+        pair_data += group.tile0*80;
+        cache_pair_data(pair_data + pair_idx/16*80 + pair_idx%16, 16,
+                        envs, pair_mapping, pair_idx, npairs);
+    }
     double q_cond = 0., qd = 0.;
     if (pair_idx < npairs) {
         int shell_pair = pair_mapping[pair_idx];
         int ish = shell_pair / envs.nbas, jsh = shell_pair % envs.nbas;
         const int *bas_i = envs.bas + ish*BAS_SLOTS;
         const int *bas_j = envs.bas + jsh*BAS_SLOTS;
+        int li = bas_i[ANG_OF], lj = bas_j[ANG_OF];
         const double *env = envs.env;
         double ai = env[bas_i[PTR_EXP]], aj = env[bas_j[PTR_EXP]], p = ai + aj;
         double max_dist = 0., dist2 = 0.;
@@ -657,9 +711,9 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
         // 719 + 55*(2*26+55) = 6604 including recurrence and product errors.
         constexpr double ffloat_coeff[] = {382.54, 604.97, 1078., 2068., 3896.225, 6604.};
         tile_bounds[pair_idx/16*3] = q_cond;
-        tile_bounds[pair_idx/16*3+1] = qd * (fp32_coeff[li+lj] * fp32_roundoff);
-        tile_bounds[pair_idx/16*3+2] = li+lj <= 5
-                ? qd * (ffloat_coeff[li+lj] * fp32_roundoff*fp32_roundoff) : 0.;
+        tile_bounds[pair_idx/16*3+1] = qd * (fp32_coeff[lij] * fp32_roundoff);
+        tile_bounds[pair_idx/16*3+2] = lij <= 5
+                ? qd * (ffloat_coeff[lij] * fp32_roundoff*fp32_roundoff) : 0.;
     }
 }
 

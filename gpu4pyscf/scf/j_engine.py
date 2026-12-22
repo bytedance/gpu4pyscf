@@ -167,8 +167,295 @@ class _VHFOpt(jk._VHFOpt):
         # factor of two accounts for target symmetry in md_j_pair_norm.
         scale = np.sqrt(2 / self.j_tol)
         self._fp32_norm = cp.asarray(norms * scale)
+        self._build_1dm_compact_cache(mol, lmax)
         log.timer('Initialize q_cond', *cput0)
         return self
+
+    def _build_1dm_compact_cache(self, mol, lmax):
+        # Merge (li, lj) groups with equal Hermite order lij = li + lj into at most
+        # 2*lmax+1 buckets (<= 7 for s,p,d,f), precompute 5-double pair geometry,
+        # and pre-sort each bucket by 3D PCA Morton + 2-bit exponent for warp coherence.
+        lij_groups = {}
+        for (li, lj), (p_ij, q_ij) in self.bas_pair_cache.items():
+            if p_ij.size > 0:
+                lij_groups.setdefault(li + lj, []).append((p_ij, q_ij))
+        active_lijs = sorted(lij_groups.keys())
+        self._1dm_lijs = active_lijs
+        self._1dm_tasks = [
+            (lij, lkl)
+            for ia, lij in enumerate(active_lijs)
+            for lkl in active_lijs[:ia + 1]
+        ]
+        # Compute 3x3 principal-axis rotation of atom coordinates once on CPU.
+        coords = np.asarray(mol.atom_coords(), dtype=np.float64)
+        if len(coords) >= 3:
+            centered = coords - coords.mean(axis=0)
+            cov = centered.T @ centered
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            pca_rot = eigvecs[:, ::-1].T.copy()
+        else:
+            pca_rot = np.eye(3, dtype=np.float64)
+        rot_coords = coords @ pca_rot.T
+        c_min = rot_coords.min(axis=0) - 1e-3
+        c_span = np.maximum(rot_coords.max(axis=0) - c_min + 1e-3, 1e-3)
+        c_inv = 1.0 / c_span
+        pca_rot_gpu = cp.asarray(pca_rot.ravel(), dtype=cp.float64)
+
+        stream = cp.cuda.get_current_stream()
+        p_list, q_list, binfo_list = [], [], []
+        bucket_meta = []
+        off = 0
+        for b_idx, lij in enumerate(active_lijs):
+            parts = lij_groups[lij]
+            p_b = cp.concatenate([x[0] for x in parts]).astype(cp.int32, copy=False)
+            q_b = cp.concatenate([x[1] for x in parts]).astype(cp.float32, copy=False)
+            n_b = int(p_b.size)
+            # Adaptive per-bucket 2D (q, qd) resolution (H15 + H23): 32x32 / 64x64 / 128x128.
+            bshift = 5 if n_b < 2048 else (6 if n_b < 8192 else 7)
+            binfo_list.append(cp.full(n_b, (bshift << 4) | b_idx, dtype=cp.uint8))
+            nf3 = (lij + 1) * (lij + 2) * (lij + 3) // 6
+            bucket_meta.append((nf3, lij))
+            p_list.append(p_b)
+            q_list.append(q_b)
+            off += n_b
+
+        self._1dm_n_tot = off
+        self._1dm_n_buckets = len(active_lijs)
+        if off > 0:
+            self._1dm_all_pairs = cp.concatenate(p_list)
+            self._1dm_all_q = cp.concatenate(q_list)
+            self._1dm_all_binfo = cp.concatenate(binfo_list)
+            self._1dm_all_pdata = cp.empty((off, 5), dtype=cp.float64)
+            self._1dm_all_morton = cp.empty(off, dtype=cp.uint32)
+            err = libvhf_md.MD_init_pair_pdata(
+                ctypes.c_void_p(self._1dm_all_pdata.data.ptr),
+                ctypes.c_void_p(self._1dm_all_pairs.data.ptr),
+                ctypes.byref(self.rys_envs), ctypes.c_int(off), ctypes.c_void_p(stream.ptr))
+            if err:
+                raise RuntimeError('MD_init_pair_pdata failed')
+            err = libvhf_md.MD_morton_keys(
+                ctypes.c_void_p(self._1dm_all_morton.data.ptr),
+                ctypes.c_void_p(self._1dm_all_pdata.data.ptr),
+                ctypes.c_void_p(pca_rot_gpu.data.ptr),
+                ctypes.c_double(float(c_min[0])), ctypes.c_double(float(c_min[1])), ctypes.c_double(float(c_min[2])),
+                ctypes.c_double(float(c_inv[0])), ctypes.c_double(float(c_inv[1])), ctypes.c_double(float(c_inv[2])),
+                ctypes.c_int(off), ctypes.c_void_p(stream.ptr))
+            if err:
+                raise RuntimeError('MD_morton_keys failed')
+            self._1dm_global_q_max = float(self._1dm_all_q.max())
+            self._1dm_bucket_meta = cp.asarray(np.asarray(bucket_meta, dtype=np.int32).ravel())
+            self._1dm_max_blk32 = sum((int(x.size) + 31) // 32 for x in p_list)
+            self._1dm_max_tiles = sum(((int(x.size) + 15) // 16) if lij <= 6 else 0
+                                      for x, lij in zip(p_list, active_lijs))
+        else:
+            self._1dm_all_pairs = cp.zeros(0, dtype=cp.int32)
+            self._1dm_all_q = cp.zeros(0, dtype=cp.float32)
+            self._1dm_all_binfo = cp.zeros(0, dtype=cp.uint8)
+            self._1dm_all_pdata = cp.zeros((0, 5), dtype=cp.float64)
+            self._1dm_all_morton = cp.zeros(0, dtype=cp.uint32)
+            self._1dm_global_q_max = -700.0
+            self._1dm_bucket_meta = cp.zeros(0, dtype=cp.int32)
+            self._1dm_max_blk32 = 0
+            self._1dm_max_tiles = 0
+        self._1dm_ws = None
+
+    def _ensure_1dm_ws(self):
+        if self._1dm_ws is not None:
+            return self._1dm_ws
+        n_tot = self._1dm_n_tot
+        nb = self._1dm_n_buckets
+        n_max_blks = max(1, (n_tot + 255) // 256)
+        max_hier = max(1, self._1dm_max_blk32 * 63)
+        max_tiles = max(1, self._1dm_max_tiles)
+        nbas = self.sorted_mol.nbas
+        ws = {
+            'dm_cond': cp.empty(nbas * nbas, dtype=cp.float32),
+            'ao_loc': cp.asarray(self.sorted_mol.ao_loc, dtype=cp.int32),
+            'work_qd': cp.empty(max(1, n_tot), dtype=cp.float32),
+            'work_keys': cp.empty(max(1, n_tot), dtype=cp.uint64),
+            'work_blk_max': cp.empty(n_max_blks + 1, dtype=cp.float32),
+            'd_bucket_counts': cp.empty(16, dtype=cp.int32),
+            'd_meta': cp.empty(8 + 4 * max(1, nb), dtype=cp.int32),
+            'h_meta': np.empty(8 + 4 * max(1, nb), dtype=cp.int32),
+            'd_bucket_rt': cp.empty(6 * max(1, nb), dtype=cp.int32),
+            'out_pairs': cp.empty(max(1, n_tot), dtype=cp.int32),
+            'out_loc': cp.empty(n_tot + 1, dtype=cp.int32),
+            'out_group_offsets': cp.empty(nb + 1, dtype=cp.int32),
+            'out_pair_groups': cp.empty((max(1, nb), 6), dtype=cp.int32),
+            'out_pdata': cp.empty(max(1, n_tot * 5), dtype=cp.float64),
+            'out_q_hier': cp.empty(max_hier, dtype=cp.float32),
+            'out_qd_hier': cp.empty(max_hier, dtype=cp.float32),
+            'dm_xyz': cp.empty(max(1, self.dm_xyz_size), dtype=cp.float64),
+            'vj_xyz': cp.empty(max(1, self.dm_xyz_size), dtype=cp.float64),
+            'tile_bounds': cp.empty((max_tiles, 3), dtype=cp.float64),
+            'precision_bounds': cp.empty((max_tiles, 3), dtype=cp.float32),
+            'split': cp.empty((max(1, self.dm_xyz_size), 2), dtype=cp.float32),
+            'n_max_blks': n_max_blks,
+        }
+        self._1dm_ws = ws
+        return ws
+
+    def _get_j_1dm_compact(self, dms, log, mixed):
+        mol = self.sorted_mol
+        nao = mol.ao_loc[-1]
+        if self._1dm_n_tot == 0:
+            return cp.zeros_like(dms)
+        ws = self._ensure_1dm_ws()
+        stream = cp.cuda.get_current_stream()
+        err = libvhf_md.MD_condense_log_absmax_f32(
+            ctypes.c_void_p(ws['dm_cond'].data.ptr),
+            ctypes.c_void_p(dms.data.ptr),
+            ctypes.c_void_p(ws['ao_loc'].data.ptr),
+            ctypes.c_int(mol.nbas), ctypes.c_int(nao),
+            ctypes.c_void_p(stream.ptr))
+        if err:
+            raise RuntimeError('MD_condense_log_absmax_f32 failed')
+
+        nb = self._1dm_n_buckets
+        h_meta = ws['h_meta']
+        keys = ws['work_keys'][:self._1dm_n_tot]
+        err = libvhf_md.MD_prepare_1dm_keys(
+            ctypes.c_void_p(keys.data.ptr),
+            ctypes.c_void_p(ws['d_bucket_counts'].data.ptr),
+            ctypes.c_void_p(ws['work_qd'].data.ptr),
+            ctypes.c_void_p(ws['work_blk_max'].data.ptr),
+            ctypes.c_void_p(self._1dm_all_pairs.data.ptr),
+            ctypes.c_void_p(self._1dm_all_q.data.ptr),
+            ctypes.c_void_p(self._1dm_all_morton.data.ptr),
+            ctypes.c_void_p(self._1dm_all_binfo.data.ptr),
+            ctypes.c_void_p(ws['dm_cond'].data.ptr),
+            ctypes.c_int(self._1dm_n_tot),
+            ctypes.c_int(ws['n_max_blks']),
+            ctypes.c_float(self._log_cutoff),
+            ctypes.c_float(self._1dm_global_q_max),
+            ctypes.c_void_p(stream.ptr))
+        if err:
+            raise RuntimeError('MD_prepare_1dm_keys failed')
+        sorted_idx = cp.argsort(keys)
+        err = libvhf_md.MD_finalize_1dm_pairs(
+            h_meta.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_void_p(ws['d_meta'].data.ptr),
+            ctypes.c_void_p(ws['d_bucket_rt'].data.ptr),
+            ctypes.c_void_p(ws['out_pairs'].data.ptr),
+            ctypes.c_void_p(ws['out_loc'].data.ptr),
+            ctypes.c_void_p(ws['out_group_offsets'].data.ptr),
+            ctypes.c_void_p(ws['out_pair_groups'].data.ptr),
+            ctypes.c_void_p(ws['out_pdata'].data.ptr),
+            ctypes.c_void_p(ws['out_q_hier'].data.ptr),
+            ctypes.c_void_p(ws['out_qd_hier'].data.ptr),
+            ctypes.c_void_p(sorted_idx.data.ptr),
+            ctypes.c_void_p(self._1dm_all_pairs.data.ptr),
+            ctypes.c_void_p(self._1dm_all_pdata.data.ptr),
+            ctypes.c_void_p(self._1dm_all_q.data.ptr),
+            ctypes.c_void_p(ws['work_qd'].data.ptr),
+            ctypes.c_void_p(self._1dm_all_binfo.data.ptr),
+            ctypes.c_void_p(ws['d_bucket_counts'].data.ptr),
+            ctypes.c_void_p(self._1dm_bucket_meta.data.ptr),
+            ctypes.c_int(self._1dm_n_tot),
+            ctypes.c_int(nb),
+            ctypes.c_int(self._1dm_max_blk32),
+            ctypes.c_void_p(stream.ptr))
+        if err:
+            raise RuntimeError('MD_finalize_1dm_pairs failed')
+
+        has_work = int(h_meta[0])
+        total_p = int(h_meta[1])
+        total_xyz = int(h_meta[2])
+        ntile = int(h_meta[4])
+        max_pairs = int(h_meta[5])
+        low_pairs = int(h_meta[6])
+        if not has_work or total_p == 0 or total_xyz == 0:
+            return cp.zeros_like(dms)
+
+        active_pairs = ws['out_pairs'][:total_p]
+        active_loc = ws['out_loc'][:total_p + 1]
+        dm_xyz = ws['dm_xyz'][:total_xyz].reshape(1, total_xyz)
+        vj_xyz = ws['vj_xyz'][:total_xyz].reshape(1, total_xyz)
+        vj_xyz.fill(0.)
+
+        _Et_dot_dm(dm_xyz, dms, self.rys_envs, active_pairs, active_loc,
+                   low_pairs, ws['out_group_offsets'])
+
+        bmeta = {}
+        for b_idx, lij in enumerate(self._1dm_lijs):
+            m_b = int(h_meta[8 + 4 * b_idx + 0])
+            p_off = int(h_meta[8 + 4 * b_idx + 1])
+            h_off = int(h_meta[8 + 4 * b_idx + 2])
+            t_off = int(h_meta[8 + 4 * b_idx + 3])
+            if m_b > 0:
+                bmeta[lij] = (m_b, p_off, h_off, t_off)
+
+        boys = _get_boys_table()
+        rys_envs = self.rys_envs
+        split = None
+        precision_bounds = None
+        if mixed and ntile > 0:
+            tile_bounds = ws['tile_bounds'][:ntile]
+            precision_bounds = ws['precision_bounds'][:ntile]
+            split = ws['split'][:total_xyz]
+            err = libvhf_md.MD_j_pair_norm(
+                ctypes.c_void_p(tile_bounds.data.ptr), ctypes.byref(rys_envs),
+                ctypes.c_void_p(active_pairs.data.ptr), ctypes.c_void_p(active_loc.data.ptr),
+                ctypes.c_void_p(dm_xyz.data.ptr), ctypes.c_void_p(self._fp32_norm.data.ptr),
+                ctypes.c_void_p(ws['out_pair_groups'].data.ptr), nb, max_pairs,
+                ctypes.c_void_p(stream.ptr), ctypes.c_void_p(split.data.ptr),
+                ctypes.c_void_p(0))
+            if err:
+                raise RuntimeError('MD_j_pair_norm failed')
+            sorted_tile_ids = cp.argsort(tile_bounds[:, 1])
+            err = libvhf_md.MD_j_precision_bounds(
+                ctypes.c_void_p(precision_bounds.data.ptr), ctypes.c_void_p(tile_bounds.data.ptr),
+                ctypes.c_void_p(sorted_tile_ids.data.ptr), ntile, ctypes.c_void_p(stream.ptr))
+            if err:
+                raise RuntimeError('MD_j_precision_bounds failed')
+
+        out_pairs_ptr = ws['out_pairs'].data.ptr
+        out_loc_ptr = ws['out_loc'].data.ptr
+        out_pdata_ptr = ws['out_pdata'].data.ptr
+        out_q_ptr = ws['out_q_hier'].data.ptr
+        out_qd_ptr = ws['out_qd_hier'].data.ptr
+        pb_ptr = precision_bounds.data.ptr if precision_bounds is not None else 0
+        split_ptr = split.data.ptr if split is not None else 0
+
+        for lij, lkl in self._1dm_tasks:
+            if lij not in bmeta or lkl not in bmeta:
+                continue
+            m_ij, p_ij, h_ij, t_ij = bmeta[lij]
+            m_kl, p_kl, h_kl, t_kl = bmeta[lkl]
+            scheme = _md_j_engine_quartets_scheme((lij, 0, lkl, 0), n_dm=1)
+            use_mixed = mixed and (lij <= 6 and lkl <= 4 and lij + lkl <= 9 and pb_ptr != 0)
+            wi_ptr = pb_ptr + t_ij * 12 if use_mixed else 0
+            wk_ptr = pb_ptr + t_kl * 12 if use_mixed else 0
+            dm32_ptr = split_ptr if use_mixed else 0
+            err = libvhf_md.MD_build_j_compact(
+                ctypes.c_void_p(vj_xyz.data.ptr),
+                ctypes.c_void_p(dm_xyz.data.ptr),
+                ctypes.c_int(total_xyz),
+                ctypes.byref(rys_envs), (ctypes.c_int * 6)(*scheme),
+                ctypes.c_int(lij), ctypes.c_int(lkl),
+                ctypes.c_int(m_ij), ctypes.c_int(m_kl),
+                ctypes.c_void_p(out_pairs_ptr + p_ij * 4),
+                ctypes.c_void_p(out_pairs_ptr + p_kl * 4),
+                ctypes.c_void_p(out_loc_ptr + p_ij * 4),
+                ctypes.c_void_p(out_loc_ptr + p_kl * 4),
+                ctypes.c_void_p(out_qd_ptr + h_ij * 4),
+                ctypes.c_void_p(out_qd_ptr + h_kl * 4),
+                ctypes.c_void_p(out_q_ptr + h_ij * 4),
+                ctypes.c_void_p(out_q_ptr + h_kl * 4),
+                ctypes.c_void_p(out_pdata_ptr + p_ij * 40),
+                ctypes.c_void_p(out_pdata_ptr + p_kl * 40),
+                ctypes.c_float(self._log_cutoff),
+                boys, ctypes.c_void_p(stream.ptr),
+                ctypes.c_void_p(dm32_ptr),
+                ctypes.c_void_p(wi_ptr),
+                ctypes.c_void_p(wk_ptr))
+            if err:
+                raise RuntimeError(f'MD_build_j_compact failed for ({lij},{lkl})')
+
+        vj = cp.zeros_like(dms)
+        _jengine_dot_Et(vj, vj_xyz, self.rys_envs, active_pairs, active_loc,
+                        low_pairs, ws['out_group_offsets'])
+        return vj
 
     def get_j(self, dms, verbose, *, mixed_precision=None):
         log = logger.new_logger(self.mol, verbose)
@@ -190,6 +477,8 @@ class _VHFOpt(jk._VHFOpt):
             assert self.mol.omega == 0, 'Mixed-precision J requires omega == 0'
         group_by_density = n_dm == 1 and self.mol.omega == 0
         mixed = mixed_precision and group_by_density
+        if group_by_density and not self.h_shls and num_devices == 1:
+            return self._get_j_1dm_compact(dms, log, mixed)
         if group_by_density:
             flat, q, tags = self._flat_pairs
             keys = _md_pair_keys(flat, q, tags, dm_cond)
