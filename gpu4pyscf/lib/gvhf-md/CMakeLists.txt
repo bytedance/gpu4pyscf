@@ -12,6 +12,7 @@ set(UNROLLED_SRCS
   unrolled_md_j.cu
   unrolled_md_j_sep.cu
   unrolled_md_j_mixed.cu
+  unrolled_int3c2e_md.cu
 )
 
 if(USE_SYCL OR USE_HIP)
@@ -28,7 +29,6 @@ if(NOT USE_SYCL AND NOT USE_HIP)
   set_target_properties(gvhf_md_unrolled PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CUDA_SEPARABLE_COMPILATION OFF)
-  target_compile_definitions(gvhf_md_unrolled PRIVATE MD_UNROLLED_NO_RDC=1)
   add_library(gvhf_md SHARED ${GPU_SRCS} $<TARGET_OBJECTS:gvhf_md_unrolled>)
 else()
   add_library(gvhf_md SHARED ${GPU_SRCS})
