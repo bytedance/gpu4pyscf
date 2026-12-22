@@ -28,7 +28,8 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
                          int64_t *bas_ij_idx, float2 *grid_frac_ranges,
                          double da_squared, double db_squared, double dc_squared,
                          int mesh_a, int mesh_b, int mesh_c, int npairs,
-                         double negligible, PBCIntEnvVars envs)
+                         double negligible, PBCIntEnvVars envs,
+                         PlaneClipGeom clip_geom)
 {
     setup_context();
     constexpr int tile = 16;
@@ -125,8 +126,14 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
         c_stop = floor(zfrac_upper * mesh_c);
         exp_da_squared = exp(-2 * aij * da_squared);
         e_cutoff = (float)(log(fabs(cc)) - log(negligible));
+        tighten_pair_abc_bounds(a_start, a_stop, b_start, b_stop, c_start, c_stop,
+                                xij, yij, zij, aij, theta_rr, e_cutoff,
+                                mesh_a, mesh_b, mesh_c);
     }
     __syncthreads();
+    if (a_start > a_stop || b_start > b_stop || c_start > c_stop) {
+        return;
+    }
 
     constexpr int nfi = (LI + 1) * (LI + 2) / 2;
     constexpr int nfj = (LJ + 1) * (LJ + 2) / 2;
@@ -149,51 +156,58 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
             vj_cache[n] = 0;
         }
 
-        for (int b_index = b_start+ty; b_index <= b_stop; b_index += tile) {
-        for (int c_index = c_start+tx; c_index <= c_stop; c_index += tile) {
+        for (int b_base = b_start; b_base <= b_stop; b_base += tile) {
+            int b_index = b_base + ty;
+            int c_b_start, c_b_stop;
+            clip_plane_mid_range(
+                c_b_start, c_b_stop, b_index <= b_stop,
+                (float)(b_index * c_dxyz_dabc[3] - xij),
+                (float)(b_index * c_dxyz_dabc[4] - yij),
+                (float)(b_index * c_dxyz_dabc[5] - zij),
+                aij_f, theta_rr_f, e_cutoff, c_start, c_stop, clip_geom);
+            int c_warp_start = warp_min_int(c_b_start);
+            int c_warp_stop  = warp_max_int(c_b_stop);
+            if (c_warp_start > c_warp_stop) continue;
+            int c_tile_start = c_start + ((c_warp_start - c_start) / tile) * tile;
+        for (int c_base = c_tile_start; c_base <= c_warp_stop; c_base += tile) {
+            int c_index = c_base + tx;
             double x = a_start * c_dxyz_dabc[0] + b_index * c_dxyz_dabc[3] + c_index * c_dxyz_dabc[6];
             double y = a_start * c_dxyz_dabc[1] + b_index * c_dxyz_dabc[4] + c_index * c_dxyz_dabc[7];
             double z = a_start * c_dxyz_dabc[2] + b_index * c_dxyz_dabc[5] + c_index * c_dxyz_dabc[8];
-            float x_xij = (float)(x - xij);
-            float y_yij = (float)(y - yij);
-            float z_zij = (float)(z - zij);
-            float cross_term_a = da_x * x_xij + da_y * y_yij + da_z * z_zij;
-
-            // da_peak: how many steps to move from a_start to reach the
-            // closest point to the Gaussian center.
-            // a_start + da_peak may lie outside [a_start, a_stop].
-            float da_peak = -cross_term_a / da_squared_f;
-            // (dx,dy,dz) is the displacement from the Gaussian center to that
-            // closest point.
-            float dx = x_xij + da_peak * da_x;
-            float dy = y_yij + da_peak * da_y;
-            float dz = z_zij + da_peak * da_z;
-            // Minimum exponent on the line, including the shell-pair prefactor.
-            float e_min = theta_rr_f + aij_f * distance_squared(dx, dy, dz);
-            if (e_min > e_cutoff) continue;
-            // Absolute continuous a-grid index of the peak, and the half-width
-            // in grid steps over which |cc| * exp(-e) >= negligible.
-            float a_peak = a_start + da_peak;
-            float a_radius = sqrtf((e_cutoff - e_min) / (aij_f * da_squared_f));
-            // Intersect with the original bounds and retain integer grid points.
-            // a_active_start and a_active_stop are the inclusive first and last indices.
-            int lower = ceilf(a_peak - a_radius);
-            int upper = floorf(a_peak + a_radius);
-            int a_active_start = max(a_start, lower);
-            int a_active_stop = min(a_stop, upper);
+            int a_active_start = a_stop + 1;
+            int a_active_stop  = a_start - 1;
+            if (c_index >= c_b_start && c_index <= c_b_stop) {
+                float x_xij = (float)(x - xij);
+                float y_yij = (float)(y - yij);
+                float z_zij = (float)(z - zij);
+                float cross_term_a = da_x * x_xij + da_y * y_yij + da_z * z_zij;
+                float da_peak = -cross_term_a / da_squared_f;
+                float dx = x_xij + da_peak * da_x;
+                float dy = y_yij + da_peak * da_y;
+                float dz = z_zij + da_peak * da_z;
+                float e_min = theta_rr_f + aij_f * distance_squared(dx, dy, dz);
+                if (e_min <= e_cutoff) {
+                    float a_peak = a_start + da_peak;
+                    float a_radius = sqrtf((e_cutoff - e_min) / (aij_f * da_squared_f));
+                    int lower = max(a_start, (int)ceilf(a_peak - a_radius));
+                    int upper = min(a_stop, (int)floorf(a_peak + a_radius));
+                    if (lower <= upper) {
+                        a_active_start = lower;
+                        a_active_stop  = upper;
+                    }
+                }
+            }
+            int a_warp_start = warp_min_int(a_active_start);
             if (a_active_start > a_active_stop) continue;
 
             int mesh_bc = mesh_b * mesh_c;
             int mesh_abc = mesh_a * mesh_bc;
-            // mod(negative_number, N) leads to a negative value. Adding a large
-            // multiplier to a_index, b_index, c_index to avoid the negative modulo.
-            // Images spreads in supmol are typically < 10. A shift of 100* images
-            // should be enough.
-            int64_t abc_idx = (a_start + 100 * mesh_a) % mesh_a * (int64_t)mesh_bc +
+            // Shift by 100 * mesh to keep modulo non-negative for periodic images.
+            int64_t abc_idx = (a_warp_start + 100 * mesh_a) % mesh_a * (int64_t)mesh_bc +
                 (b_index + 100 * mesh_b) % mesh_b * mesh_c +
                 (c_index + 100 * mesh_c) % mesh_c;
             // Initialize at the active start to avoid underflow, but traverse
-            // from a_start to keep neighboring threads' grid accesses aligned.
+            // from a_warp_start to keep neighboring threads' grid accesses aligned.
             double da_active = a_active_start - a_start;
             double dx_active = x - xij + da_active * c_dxyz_dabc[0];
             double dy_active = y - yij + da_active * c_dxyz_dabc[1];
@@ -202,7 +216,11 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
             double cross_term_a_start = c_dxyz_dabc[0] * dx_active + c_dxyz_dabc[1] * dy_active + c_dxyz_dabc[2] * dz_active;
             double gaussian_xyz = exp(-e) * cc;
             double recursion_factor_a = exp(-aij * (2 * cross_term_a_start + da_squared));
-            for (int a_index = a_start; a_index <= a_active_stop; ++a_index) {
+            double da_warp = a_warp_start - a_start;
+            x += da_warp * c_dxyz_dabc[0];
+            y += da_warp * c_dxyz_dabc[1];
+            z += da_warp * c_dxyz_dabc[2];
+            for (int a_index = a_warp_start; a_index <= a_active_stop; ++a_index) {
                 if (a_index >= a_active_start) {
                     double rho_fac = vrho_weights[abc_idx] * gaussian_xyz;
                     double tau_fac = vtau_weights[abc_idx] * gaussian_xyz / 2;
@@ -281,7 +299,7 @@ extern "C" {
         LAUNCH_KERNEL((eval_mgga_mat_kernel_v2<li,lj,slice_i,slice_j>), grids, threads, 0, stream, \
             out, vxc, tau, bas_ij_idx, grid_frac_ranges, \
             da_squared, db_squared, dc_squared, mesh_a, mesh_b, mesh_c, npairs, \
-            negligible, *envs); \
+            negligible, *envs, clip_geom); \
     } \
     break
 
@@ -296,6 +314,7 @@ int evaluate_mgga_mat_v2(double *out, double *vxc, double *tau, PBCIntEnvVars *e
     double da_squared = distance_squared(dxyz_dabc[0], dxyz_dabc[1], dxyz_dabc[2]);
     double db_squared = distance_squared(dxyz_dabc[3], dxyz_dabc[4], dxyz_dabc[5]);
     double dc_squared = distance_squared(dxyz_dabc[6], dxyz_dabc[7], dxyz_dabc[8]);
+    PlaneClipGeom clip_geom = make_plane_clip_geom(dxyz_dabc, dxyz_dabc + 6, da_squared);
     auto threads = make_block(16, 16);
     auto grids = make_grid(npairs, 1);
     switch (li * LMAX1 + lj) {

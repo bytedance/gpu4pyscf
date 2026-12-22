@@ -30,7 +30,8 @@ void eval_tau_kernel(double *rho_c, double *tau_c, double *dm, PBCIntEnvVars env
                      double factor, int *shl_pair_offsets, int64_t *bas_ij_idx,
                      float2 *atom_frac_ranges, int atom_mesh_a_max, int nseg, int c_stride,
                      double da_squared, double db_squared, double dc_squared,
-                     int mesh_a, int mesh_b, int mesh_c, double negligible)
+                     int mesh_a, int mesh_b, int mesh_c, double negligible,
+                     PlaneClipGeom clip_geom)
 {
     constexpr int nsp_per_block = MGRID_SUBGROUP_SIZE;
     constexpr int threads = THREADS;
@@ -141,6 +142,26 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
         float aij_f = (float)aij;
         float theta_rr_f = (float)theta_rr;
         float e_cutoff = logf(fabsf((float)cc)) - logf((float)negligible);
+        int c_pair_start, c_pair_stop;
+        clip_plane_mid_range(
+            c_pair_start, c_pair_stop,
+            pair_id < shl_pair1,
+            (float)(a_index * c_dxyz_dabc[0] - xij),
+            (float)(a_index * c_dxyz_dabc[1] - yij),
+            (float)(a_index * c_dxyz_dabc[2] - zij),
+            aij_f, theta_rr_f, e_cutoff, c_index0, c_index1 - 1, clip_geom);
+        int c_warp_start = warp_min_int(c_pair_start);
+        int c_warp_stop  = warp_max_int(c_pair_stop);
+        if (c_warp_start > c_warp_stop) {
+            continue;
+        }
+        int c_first = c_index0 + ty;
+        if (c_warp_start > c_first) {
+            c_first += ((c_warp_start - c_first + tile - 1) / tile) * tile;
+        }
+        if (c_first > c_warp_stop) {
+            continue;
+        }
 #pragma unroll
         for (int dm_i0 = 0; dm_i0 < nfi; dm_i0 += SLICE_SIZE_I) {
 #pragma unroll
@@ -150,7 +171,7 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
             int j0 = envs.ao_loc[jsh_cell0];
             size_t ij_offset = bvk_cell_id * nao * nao + (dm_i0+i0) * nao + dm_j0+j0;
             double dm_cache[SLICE_SIZE_I * SLICE_SIZE_J];
-            if (pair_id < shl_pair1) {
+            if (c_pair_start <= c_pair_stop) {
 #pragma unroll
                 for (int i = 0; i < SLICE_SIZE_I; ++i) {
                     if (SLICE_SIZE_I < nfi && dm_i0 + i >= nfi) break;
@@ -160,7 +181,7 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
                     dm_cache[i*SLICE_SIZE_J+j] = dm[ij_offset + i*nao+j];
                 } }
             }
-            for (int c_index = c_index0+ty; c_index < c_index1; c_index += tile) {
+            for (int c_index = c_first; c_index <= c_warp_stop; c_index += tile) {
                 double x = a_index * c_dxyz_dabc[0] + b_start * c_dxyz_dabc[3] + c_index * c_dxyz_dabc[6];
                 double y = a_index * c_dxyz_dabc[1] + b_start * c_dxyz_dabc[4] + c_index * c_dxyz_dabc[7];
                 double z = a_index * c_dxyz_dabc[2] + b_start * c_dxyz_dabc[5] + c_index * c_dxyz_dabc[8];
@@ -178,24 +199,27 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
                 float dy = y_yij + db_peak * db_y;
                 float dz = z_zij + db_peak * db_z;
                 float e_min = theta_rr_f + aij_f * distance_squared(dx, dy, dz);
-                // An empty interval keeps inactive lanes in the warp reductions.
                 int b_active_start = b_stop;
-                int b_active_stop = b_stop - 1;
-                if (pair_id < shl_pair1 && e_min <= e_cutoff) {
+                int b_active_stop = b_start - 1;
+                if (c_index >= c_pair_start && c_index <= c_pair_stop && e_min <= e_cutoff) {
                     float b_peak = b_start + db_peak;
                     float b_radius = sqrtf((e_cutoff - e_min) / (aij_f * db_squared_f));
-                    // Active bounds are inclusive; the traversal stops at b_stop-1.
-                    int lower = ceilf(b_peak - b_radius);
-                    int upper = floorf(b_peak + b_radius);
-                    b_active_start = max(b_start, lower);
-                    b_active_stop = upper;
+                    int lower = max(b_start, (int)ceilf(b_peak - b_radius));
+                    int upper = min(b_stop - 1, (int)floorf(b_peak + b_radius));
+                    if (lower <= upper) {
+                        b_active_start = lower;
+                        b_active_stop = upper;
+                    }
+                }
+                int b_warp_start = warp_min_int(b_active_start);
+                int b_warp_stop  = warp_max_int(b_active_stop);
+                if (b_warp_start > b_warp_stop) {
+                    continue;
                 }
 
                 double gaussian_xyz = 0;
                 double recursion_factor_b = 0;
-                // Initialize at the active start to avoid underflow, while all
-                // lanes retain the common b_start traversal for warp reductions.
-                if (b_active_start <= b_active_stop && b_active_start < b_stop) {
+                if (b_active_start <= b_active_stop) {
                     double db_active = b_active_start - b_start;
                     double dx_active = x - xij + db_active * c_dxyz_dabc[3];
                     double dy_active = y - yij + db_active * c_dxyz_dabc[4];
@@ -205,7 +229,11 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
                     gaussian_xyz = exp(-e) * cc;
                     recursion_factor_b = exp(-aij * (2 * cross_term_b_start + db_squared));
                 }
-                for (int b_index = b_start; b_index < b_stop; ++b_index) {
+                double db_warp = b_warp_start - b_start;
+                x += db_warp * c_dxyz_dabc[3];
+                y += db_warp * c_dxyz_dabc[4];
+                z += db_warp * c_dxyz_dabc[5];
+                for (int b_index = b_warp_start; b_index <= b_warp_stop; ++b_index) {
                     double rho = 0;
                     double tau = 0;
                     if (b_index >= b_active_start && b_index <= b_active_stop) {
@@ -293,7 +321,7 @@ extern "C" {
         LAUNCH_KERNEL( (eval_tau_kernel<li,lj,slice_i,slice_j>), _grids, _threads, shmsize, stream, \
             rho_c, tau_c, dm, *envs, factor, shl_pair_offsets, bas_ij_idx, \
                         atom_frac_ranges, atom_mesh[0], nseg, c_stride, \
-                        da_squared, db_squared, dc_squared, mesh_a, mesh_b, mesh_c, negligible); \
+                        da_squared, db_squared, dc_squared, mesh_a, mesh_b, mesh_c, negligible, clip_geom); \
     } \
     break
 
@@ -319,6 +347,7 @@ int evaluate_tau_v2(double *rho_c, double *tau_c, double *dm,
     double da_squared = distance_squared(dxyz_dabc[0], dxyz_dabc[1], dxyz_dabc[2]);
     double db_squared = distance_squared(dxyz_dabc[3], dxyz_dabc[4], dxyz_dabc[5]);
     double dc_squared = distance_squared(dxyz_dabc[6], dxyz_dabc[7], dxyz_dabc[8]);
+    PlaneClipGeom clip_geom = make_plane_clip_geom(dxyz_dabc + 3, dxyz_dabc + 6, db_squared);
     switch (i_angular * LMAX1 + j_angular) {
         eval_tau_kernel_case(0,0, 1, 1);
         eval_tau_kernel_case(1,0, 3, 1);
