@@ -10,6 +10,7 @@ set(GPU_SRCS
 
 set(UNROLLED_SRCS
   unrolled_md_j.cu
+  unrolled_md_j_sep.cu
   unrolled_md_j_mixed.cu
 )
 

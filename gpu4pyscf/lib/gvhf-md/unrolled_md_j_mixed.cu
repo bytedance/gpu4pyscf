@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "gvhf-md/boys_mixed.cuh"
+#include "gvhf-md/md_j_1dm_sep.cuh"
 
 // Plain FP32 needs scaling only for orders 7-9. Leave two more bits
 // of exponent range at order 9 to avoid overflow.
@@ -204,13 +205,297 @@ __host__ __device__ static constexpr int register_limit(int lij, int lkl, bool f
     return 255;
 }
 
-template<int LIJ, int LKL, int TILEY, bool FP32_ONLY>
+// Dedicated multi-tile FP32_ONLY kernel with CTA-persistent Rq2/dkl_sh/vj_kl_sh,
+// 8-warp row_active_mask skipping, SHM dij_sh staging, and coalesced epilogue flush.
+template<int LIJ, int LKL, int TILEY>
 #if CUDA_VERSION >= 12040
-__global__ __maxnreg__(register_limit(LIJ, LKL, FP32_ONLY)) static
+__global__ __maxnreg__(register_limit(LIJ, LKL, true)) static
 #else
 __global__ static
 #endif
-void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
+void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
+                            float *q_cond_ij, float *q_cond_kl,
+                            const float *dm32, const float *wi, const float *wk,
+                            const double *gi, const double *gk, int rt_tilex)
+{
+    static_assert(TILEY <= 32, "TILEY must fit in 32-bit ballot mask");
+    setup_context();
+    constexpr int M = LIJ + LKL;
+    constexpr int N = MD_J_TILE_THREADS;
+    constexpr int KL = TILEY * N;
+    constexpr int VJ_STRIDE = (KL & ~31) + 34; // % 32 == 2 -> zero 4B bank conflicts across full 32-lane warp
+    constexpr int shift_f32 = fp32_boys_shift(M);
+    constexpr HermiteComponents<LIJ> ij;
+    constexpr HermiteComponents<LKL> kl;
+
+    int tx = threadIdx_x;
+    int ty = threadIdx_y;
+    int tid = tx + N * ty;
+    int ij_cta0 = blockIdx_x * rt_tilex * N;
+    int kl_block = blockIdx_y + gridDim_y * blockIdx_z;
+    int kl0 = kl_block * KL;
+    if (kl0 >= bounds.npairs_kl || ij_cta0 >= bounds.npairs_ij) return;
+    bool same = LIJ == LKL && bounds.pair_ij_mapping == bounds.pair_kl_mapping;
+    int ij_cta_last = (blockIdx_x * rt_tilex + rt_tilex - 1) * N;
+    if (same && ij_cta_last < kl0) return;
+    if (!bounds.q_tile_ij_max && rt_tilex == 1 && q_cond_ij[ij_cta0] + q_cond_kl[kl0] < bounds.cutoff) {
+        return;
+    }
+
+    DYNAMIC_SHARED_PTR(double, shm_d);
+    // Persistent CTA layout:
+    //   Rq2      : 4*KL doubles (2*KL double2s)
+    //   meta     : 88 doubles (sh_kl_mask[32], sh_ctrl[2], sh_origin[3], sh_q_kl/sh_qd_kl/sh_wk0/sh_wk1)
+    //   dkl_sh   : nf3(LKL)*KL floats
+    //   vj_kl_sh : nf3(LKL)*VJ_STRIDE floats
+    double2 *Rq2 = reinterpret_cast<double2 *>(shm_d);
+    double *meta_base = shm_d + 4 * KL;
+    uint32_t *sh_kl_mask = reinterpret_cast<uint32_t *>(meta_base);       // 32 uint32s = 16 doubles
+    uint32_t *sh_ctrl = sh_kl_mask + 32;                                  // [0]=row_mask, [1]=union_kl
+    double *sh_origin = meta_base + 18;                                   // 3 doubles
+    float *sh_q_kl = reinterpret_cast<float *>(meta_base + 22);           // 32 floats
+    float *sh_qd_kl = sh_q_kl + 32;                                       // 32 floats
+    float *sh_wk0 = sh_qd_kl + 32;                                        // 32 floats
+    float *sh_wk1 = sh_wk0 + 32;                                          // 32 floats (ends at meta_base + 86)
+    float *f_persist = reinterpret_cast<float *>(meta_base + 88);
+    float *dkl_sh = f_persist;
+    float *vj_kl_sh = dkl_sh + nf3(LKL) * KL;
+    constexpr int f_persist_doubles = (nf3(LKL) * (KL + VJ_STRIDE) + 1) / 2;
+    double *scratch_d = meta_base + 88 + f_persist_doubles;
+
+    if (tid < 32) sh_kl_mask[tid] = 0u;
+    if (tid < 2) sh_ctrl[tid] = 0u;
+    if (tid < TILEY) {
+        int start = kl0 + tid * N;
+        bool v = start < bounds.npairs_kl;
+        sh_q_kl[tid] = v ? (bounds.q_tile_kl_max ? bounds.q_tile_kl_max[kl_block * TILEY + tid] : q_cond_kl[start]) : -700.f;
+        sh_qd_kl[tid] = v ? bounds.qd_kl_max[kl_block * TILEY + tid] : -700.f;
+        sh_wk0[tid] = v ? wk[(kl_block * TILEY + tid) * 3 + 0] : 0.f;
+        sh_wk1[tid] = v ? wk[(kl_block * TILEY + tid) * 3 + 1] : 0.f;
+    }
+    if (tid == 0 && bounds.pdata_kl) {
+        int ref0 = kl0 < bounds.npairs_kl ? kl0 : 0;
+        sh_origin[0] = bounds.pdata_kl[(size_t)0 * bounds.npairs_kl + ref0];
+        sh_origin[1] = bounds.pdata_kl[(size_t)1 * bounds.npairs_kl + ref0];
+        sh_origin[2] = bounds.pdata_kl[(size_t)2 * bounds.npairs_kl + ref0];
+    }
+    __syncthreads();
+
+    {
+        int warp = tid / WARP_SIZE;
+        int lane = tid % WARP_SIZE;
+        uint32_t my_row_bits = 0u;
+        uint32_t my_union_kl = 0u;
+        for (int ti = warp; ti < rt_tilex; ti += (N * N) / WARP_SIZE) {
+            int tile_ij = blockIdx_x * rt_tilex + ti;
+            int ij_start = tile_ij * N;
+            if (ij_start >= bounds.npairs_ij) break;
+            float qij = bounds.q_tile_ij_max ? bounds.q_tile_ij_max[tile_ij] : q_cond_ij[ij_start];
+            float qdij = bounds.qd_ij_max[tile_ij];
+            float wi0 = wi[tile_ij * 3 + 0];
+            float wi1 = wi[tile_ij * 3 + 1];
+            int kl_start = kl0 + lane * N;
+            bool keep = (lane < TILEY) && (kl_start < bounds.npairs_kl) && !(same && ij_start < kl_start);
+            if (keep) {
+                float a = qdij + sh_q_kl[lane];
+                float b = sh_qd_kl[lane] + qij;
+                keep = !(a < bounds.cutoff && b < bounds.cutoff)
+                       && (wi0 * sh_wk1[lane] < 1.f && sh_wk0[lane] * wi1 < 1.f);
+            }
+            uint32_t kmask = (uint32_t)__ballot_sync(~lane_mask_t(0), keep);
+            if (lane == 0 && kmask != 0u) {
+                sh_kl_mask[ti] = kmask;
+                my_row_bits |= (1u << ti);
+                my_union_kl |= kmask;
+            }
+        }
+        if (lane == 0 && my_row_bits != 0u) {
+            atomicOr(&sh_ctrl[0], my_row_bits);
+            atomicOr(&sh_ctrl[1], my_union_kl);
+        }
+    }
+    __syncthreads();
+    uint32_t row_mask = sh_ctrl[0];
+    if (!row_mask) return;
+    uint32_t union_kl = sh_ctrl[1];
+
+    double ox = bounds.pdata_kl ? sh_origin[0] : 0.;
+    double oy = bounds.pdata_kl ? sh_origin[1] : 0.;
+    double oz = bounds.pdata_kl ? sh_origin[2] : 0.;
+    const double *legacy_origin = (!bounds.pdata_kl && gi) ? (gi + (ij_cta0 / 16) * 80 + (ij_cta0 % 16)) : nullptr;
+    const ffloat *dens = reinterpret_cast<const ffloat *>(dm32);
+    int kl_base = bounds.pair_kl_loc[0];
+
+    for (int i = tid; i < KL; i += N * N) {
+        if (union_kl & (1u << (i / N))) {
+            int idx_kl = kl0 + i;
+            bool valid_kl = idx_kl < bounds.npairs_kl;
+            double tmp[4];
+            if (bounds.pdata_kl) {
+                stage_single_soa(tmp, 1, bounds.pdata_kl, bounds.npairs_kl, idx_kl, ox, oy, oz, 1.);
+            } else {
+                stage_single(tmp, 1, gk, idx_kl, legacy_origin, 1.);
+            }
+            Rq2[2 * i + 0] = make_double2(tmp[0], tmp[1]);
+            Rq2[2 * i + 1] = make_double2(tmp[2], tmp[3]);
+            int kl_loc = kl_base + (valid_kl ? idx_kl : kl0);
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) {
+                dkl_sh[k * KL + i] = valid_kl ? dens[kl_loc + k * bounds.npairs_kl].hi : 0.f;
+                vj_kl_sh[k * VJ_STRIDE + i] = 0.f;
+            }
+        }
+    }
+    __syncthreads();
+
+    int ij_base = bounds.pair_ij_loc[0];
+    constexpr bool reuse = (LIJ <= 2);
+    constexpr bool polynomial = use_polynomial<LIJ, LKL>;
+    constexpr bool fp32_poly = (polynomial && LIJ >= 2 && LKL >= 1) || (LIJ == 3 && LKL == 1);
+
+    for (int ti = 0; ti < rt_tilex; ++ti) {
+        if (!(row_mask & (1u << ti))) continue;
+        int ij0 = ij_cta0 + ti * N;
+        int task_ij = ij0 + tx;
+        bool valid_ij = task_ij < bounds.npairs_ij;
+        int ij_loc = ij_base + (valid_ij ? task_ij : ij0);
+
+        double *Rp = scratch_d;
+        float *dij_sh = reinterpret_cast<float *>(Rp + 4 * N);
+        if (ty == 0) {
+            if (bounds.pdata_ij) {
+                stage_single_soa(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij, ox, oy, oz, PI_FAC);
+            } else {
+                stage_single(Rp + tx, N, gi, task_ij, legacy_origin, PI_FAC);
+            }
+        }
+        if constexpr (!reuse) {
+            for (int idx = tid; idx < nf3(LIJ) * N; idx += N * N) {
+                int c = idx / N;
+                int p = idx % N;
+                int p_ij = ij0 + p;
+                dij_sh[idx] = (p_ij < bounds.npairs_ij) ? dens[ij_base + p_ij + c * bounds.npairs_ij].hi : 0.f;
+            }
+        }
+        __syncthreads();
+
+        float dij0[reuse ? nf3(LIJ) : 1];
+        if constexpr (reuse) {
+#pragma unroll
+            for (int i = 0; i < nf3(LIJ); ++i)
+                dij0[i] = valid_ij ? dens[ij_loc + i * bounds.npairs_ij].hi : 0.f;
+        }
+        double rp_x = Rp[tx];
+        double rp_y = Rp[tx + N];
+        double rp_z = Rp[tx + 2 * N];
+        double rp3 = Rp[tx + 3 * N];
+        float rp_p2 = __int_as_float(__double2hiint(rp3));
+        float rp_p3 = __int_as_float(__double2loint(rp3));
+
+        float vj_ij_f[nf3(LIJ)] = {};
+        uint32_t active = sh_kl_mask[ti];
+#pragma unroll 1
+        for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1) {
+            if (!(active & 1u)) continue;
+            int task_kl = kl0 + batch * N + ty;
+            int j = batch * N + ty;
+            double2 q01 = Rq2[2 * j + 0];
+            double2 q23 = Rq2[2 * j + 1];
+            float fp32_fac = rp_p3 * __int_as_float(__double2loint(q23.y));
+            if (same && task_ij <= task_kl) fp32_fac *= task_ij < task_kl ? 0.f : .5f;
+            float xx = center_difference(rp_x, q01.x);
+            float yy = center_difference(rp_y, q01.y);
+            float zz = center_difference(rp_z, q23.x);
+            float ff[M + 1];
+            float q2 = __int_as_float(__double2hiint(q23.y));
+            boys_fp32<M>(jk.boys[M], ff, rp_p2, q2, xx * xx + yy * yy + zz * zz, fp32_fac);
+            float vkl[(nf3(LKL) + 3) / 4 * 4] = {};
+            if constexpr (fp32_poly) {
+                float dkl_reg[nf3(LKL)];
+#pragma unroll
+                for (int k = 0; k < nf3(LKL); ++k) dkl_reg[k] = dkl_sh[k * KL + j];
+                contract_polynomial<LKL, LIJ>(vj_ij_f, dkl_reg, ff, -xx, -yy, -zz);
+                if constexpr (reuse) {
+                    contract_polynomial<LIJ, LKL>(vkl, dij0, ff, xx, yy, zz);
+                } else {
+                    float dij_reg[nf3(LIJ)];
+#pragma unroll
+                    for (int i = 0; i < nf3(LIJ); ++i) dij_reg[i] = dij_sh[i * N + tx];
+                    contract_polynomial<LIJ, LKL>(vkl, dij_reg, ff, xx, yy, zz);
+                }
+            } else if constexpr (LIJ >= 5) {
+                md_sep1d::contract_sep1d_f32<LIJ, LKL>(
+                    vj_ij_f, vkl, ff, xx, yy, zz, dij_sh + tx, N, dkl_sh + j, KL);
+            } else {
+                float rf[nf3(M)];
+                hermite_R<M>(rf, ff, xx, yy, zz);
+                float dkl_reg[nf3(LKL)];
+#pragma unroll
+                for (int k = 0; k < nf3(LKL); ++k) dkl_reg[k] = dkl_sh[k * KL + j];
+#pragma unroll
+                for (int i = 0; i < nf3(LIJ); ++i) {
+                    Component a = ij.xyz[i];
+                    float di = reuse ? dij0[i] : dij_sh[i * N + tx];
+                    float acc_i = 0.f;
+#pragma unroll
+                    for (int k = 0; k < nf3(LKL); ++k) {
+                        Component b = kl.xyz[k];
+                        float s = rf[addr<M>(a.x + b.x, a.y + b.y, a.z + b.z)];
+                        if ((b.x + b.y + b.z) & 1) s = -s;
+                        vkl[k] += s * di;
+                        acc_i += s * dkl_reg[k];
+                    }
+                    vj_ij_f[i] += acc_i;
+                }
+            }
+            reduce_kl_shm<LKL, float>(vj_kl_sh, j, VJ_STRIDE, vkl);
+        }
+
+        constexpr int B = ij_reduction_width[LIJ] <= 8 ? ij_reduction_width[LIJ] : 8;
+        bool valid_out = ij0 + ty < bounds.npairs_ij;
+        int loc = ij_base + (valid_out ? ij0 + ty : ij0);
+        float *sbuf = reinterpret_cast<float *>(scratch_d);
+#pragma unroll
+        for (int i = 0; i < nf3(LIJ); i += B) {
+            __syncthreads();
+#pragma unroll
+            for (int rj = 0; rj < B && i + rj < nf3(LIJ); ++rj) {
+                sbuf[ty * N + (tx ^ ty) + rj * N * N] = vj_ij_f[i + rj];
+            }
+            __syncthreads();
+            float v[B] = {};
+#pragma unroll
+            for (int rj = 0; rj < B && i + rj < nf3(LIJ); ++rj) {
+                v[rj] = sbuf[tx * N + (tx ^ ty) + rj * N * N];
+            }
+            reduce_row_f32<B, shift_f32>(jk.vj + loc + i * bounds.npairs_ij, v, nf3(LIJ) - i, valid_out, bounds.npairs_ij);
+        }
+        __syncthreads();
+    }
+
+    constexpr double unscale = 1.0 / double(1U << shift_f32);
+    for (int j = tid; j < KL; j += N * N) {
+        if ((union_kl & (1u << (j / N))) && (kl0 + j < bounds.npairs_kl)) {
+            int kl_loc = kl_base + kl0 + j;
+#pragma unroll
+            for (int c = 0; c < nf3(LKL); ++c) {
+                float val = vj_kl_sh[c * VJ_STRIDE + j];
+                if (val != 0.f) {
+                    atomicAdd(jk.vj + kl_loc + c * bounds.npairs_kl, (double)val * unscale);
+                }
+            }
+        }
+    }
+}
+
+// Non-FP32 ffloat fallback kernel (used only on 1:32/1:64 consumer GPUs).
+template<int LIJ, int LKL, int TILEY>
+#if CUDA_VERSION >= 12040
+__global__ __maxnreg__(register_limit(LIJ, LKL, false)) static
+#else
+__global__ static
+#endif
+void md_j_ffloat_fallback_kernel(MDMatrix jk, MDBoundsInfo bounds,
                           float *q_cond_ij, float *q_cond_kl,
                           const float *dm32, const float *wi, const float *wk,
                           const double *gi, const double *gk)
@@ -218,12 +503,10 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     setup_context();
     constexpr int M = LIJ + LKL;
     constexpr int N = MD_J_TILE_THREADS;
-    constexpr int KL = TILEY*N;
-    constexpr HermiteComponents<LIJ> ij;
-    constexpr HermiteComponents<LKL> kl;
+    constexpr int KL = TILEY * N;
     int tx = threadIdx_x;
     int ty = threadIdx_y;
-    int tid = tx + N*ty;
+    int tid = tx + N * ty;
     int ij0 = blockIdx_x * N;
     int kl_block = blockIdx_y + gridDim_y * blockIdx_z;
     int kl0 = kl_block * KL;
@@ -233,329 +516,170 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
     if (!bounds.q_tile_ij_max && q_cond_ij[ij0] + q_cond_kl[kl0] < bounds.cutoff) {
         return;
     }
-
-    // Each warp evaluates the same list of kl batches. Screen before
-    // staging the centers so small density updates can skip entire blocks.
-    constexpr bool enable_ffloat = !FP32_ONLY && supports_ffloat<LIJ, LKL>;
+    constexpr bool enable_ffloat = supports_ffloat<LIJ, LKL>;
     using Mask = std::conditional_t<(TILEY <= WARP_SIZE), lane_mask_t, uint64_t>;
     Mask active = 0, ffloat_mask = 0;
 #pragma unroll
     for (int off = 0; off < TILEY; off += WARP_SIZE) {
         int batch = off + tid % WARP_SIZE;
-        int start = kl0 + batch*N;
+        int start = kl0 + batch * N;
         bool keep = batch < TILEY && start < bounds.npairs_kl && !(same && ij0 < start);
-        bool use_fp32 = false, use_ffloat = false;
+        bool use_fp32 = false, use_ff = false;
         if (keep) {
             float qij = bounds.q_tile_ij_max ? bounds.q_tile_ij_max[blockIdx_x] : q_cond_ij[ij0];
-            float qkl = bounds.q_tile_kl_max ? bounds.q_tile_kl_max[kl_block*TILEY+batch] : q_cond_kl[start];
+            float qkl = bounds.q_tile_kl_max ? bounds.q_tile_kl_max[kl_block * TILEY + batch] : q_cond_kl[start];
             float a = bounds.qd_ij_max[blockIdx_x] + qkl;
-            float b = bounds.qd_kl_max[kl_block*TILEY+batch] + qij;
+            float b = bounds.qd_kl_max[kl_block * TILEY + batch] + qij;
             keep = !(a < bounds.cutoff && b < bounds.cutoff);
-            const float *ij = wi + blockIdx_x*3;
-            const float *kl = wk + (kl_block*TILEY+batch)*3;
-            use_fp32 = ij[0]*kl[1] < 1.f && kl[0]*ij[1] < 1.f;
+            const float *ijp = wi + blockIdx_x * 3;
+            const float *klp = wk + (kl_block * TILEY + batch) * 3;
+            use_fp32 = ijp[0] * klp[1] < 1.f && klp[0] * ijp[1] < 1.f;
             if constexpr (enable_ffloat) {
-                use_ffloat = ij[0]*kl[2] < 1.f && kl[0]*ij[2] < 1.f;
+                use_ff = ijp[0] * klp[2] < 1.f && klp[0] * ijp[2] < 1.f;
             }
         }
         if (enable_ffloat)
-            ffloat_mask |= (Mask)__ballot_sync(~lane_mask_t(0), use_ffloat) << off;
-        keep &= (FP32_ONLY == use_fp32);
+            ffloat_mask |= (Mask)__ballot_sync(~lane_mask_t(0), use_ff) << off;
+        keep &= !use_fp32;
         lane_mask_t mask = __ballot_sync(~lane_mask_t(0), keep);
         active |= (Mask)mask << off;
     }
     if (!active) return;
 
-    // The per-pair strides must match the shared memory in launch_md_j.
     DYNAMIC_SHARED_PTR(double, Rq);
-    constexpr int slots = FP32_ONLY ? 4 : fp64_pair_slots<LIJ, LKL>;
-    double *Rp = Rq + slots*KL;
-    constexpr bool traces = !FP32_ONLY && use_polynomial<LIJ, LKL>;
-    double *tr_i = Rp + slots*N;
-    double *tr_k = tr_i;
-    if constexpr (traces && LIJ == 3) tr_k += 3*N;
+    constexpr int slots = fp64_pair_slots<LIJ, LKL>;
+    double *Rp = Rq + slots * KL;
+    constexpr bool traces = use_polynomial<LIJ, LKL>;
+    double *tr_i = Rp + slots * N;
+    double *tr_k = tr_i + (traces && LIJ == 3 ? 3 * N : 0);
     int task_ij = ij0 + tx;
     bool valid_ij = task_ij < bounds.npairs_ij;
     int ij_loc = bounds.pair_ij_loc[0] + (valid_ij ? task_ij : ij0);
-    double ox = 0., oy = 0., oz = 0.;
-    if constexpr (FP32_ONLY) {
-        if (bounds.pdata_ij) {
-            ox = bounds.pdata_ij[(size_t)0 * bounds.npairs_ij + ij0];
-            oy = bounds.pdata_ij[(size_t)1 * bounds.npairs_ij + ij0];
-            oz = bounds.pdata_ij[(size_t)2 * bounds.npairs_ij + ij0];
-        }
-    }
-    double2 *Rq2 = reinterpret_cast<double2 *>(Rq);
-    for (int i = tid; i < KL; i += N*N) {
-        if (active & (Mask(1) << (i/N))) {
-            if constexpr (FP32_ONLY) {
-                // H28: Pack the 4 doubles of each kl pair into 2 contiguous double2s for LDS.128.
-                double tmp[4];
-                if (bounds.pdata_kl) {
-                    stage_single_soa(tmp, 1, bounds.pdata_kl, bounds.npairs_kl, kl0+i, ox, oy, oz, 1.);
-                } else {
-                    stage_single(tmp, 1, gk, kl0+i, gi+ij0*5, 1.);
-                }
-                Rq2[2*i + 0] = make_double2(tmp[0], tmp[1]);
-                Rq2[2*i + 1] = make_double2(tmp[2], tmp[3]);
+    for (int i = tid; i < KL; i += N * N) {
+        if (active & (Mask(1) << (i / N))) {
+            if (bounds.pdata_kl) {
+                stage_pair_soa(Rq + i, KL, bounds.pdata_kl, bounds.npairs_kl, kl0 + i);
             } else {
-                if (bounds.pdata_kl) {
-                    stage_pair_soa(Rq+i, KL, bounds.pdata_kl, bounds.npairs_kl, kl0+i);
-                } else {
-                    stage_pair(Rq+i, KL, kl0+i, gk);
-                }
-                if (enable_ffloat) stage_powers(Rq+i, KL);
+                stage_pair(Rq + i, KL, kl0 + i, gk);
             }
+            if (enable_ffloat) stage_powers(Rq + i, KL);
             if constexpr (traces && LKL == 3) {
-                if (!(ffloat_mask & (Mask(1) << (i/N)))) {
-                    int loc = bounds.pair_kl_loc[0] + (kl0+i < bounds.npairs_kl ? kl0+i : kl0);
-                    cubic_trace(tr_k+i, jk.dm+loc, KL, bounds.npairs_kl);
+                if (!(ffloat_mask & (Mask(1) << (i / N)))) {
+                    int loc = bounds.pair_kl_loc[0] + (kl0 + i < bounds.npairs_kl ? kl0 + i : kl0);
+                    cubic_trace(tr_k + i, jk.dm + loc, KL, bounds.npairs_kl);
                 }
             }
         }
     }
     if (ty == 0) {
         if constexpr (traces && LIJ == 3) {
-            if (active & ~ffloat_mask) cubic_trace(tr_i+tx, jk.dm+ij_loc, N, bounds.npairs_ij);
+            if (active & ~ffloat_mask) cubic_trace(tr_i + tx, jk.dm + ij_loc, N, bounds.npairs_ij);
         }
-        if constexpr (FP32_ONLY) {
-            if (bounds.pdata_ij) {
-                stage_single_soa(Rp+tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij, ox, oy, oz, PI_FAC);
-            } else {
-                stage_single(Rp+tx, N, gi, task_ij, gi+ij0*5, PI_FAC);
-            }
+        if (bounds.pdata_ij) {
+            stage_pair_soa(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij);
         } else {
-            if (bounds.pdata_ij) {
-                stage_pair_soa(Rp+tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij);
-            } else {
-                stage_pair(Rp+tx, N, task_ij, gi);
-            }
-            Rp[tx+4*N] *= PI_FAC;
-            if (enable_ffloat) stage_powers(Rp+tx, N);
+            stage_pair(Rp + tx, N, task_ij, gi);
         }
+        Rp[tx + 4 * N] *= PI_FAC;
+        if (enable_ffloat) stage_powers(Rp + tx, N);
     }
     const ffloat *dens = reinterpret_cast<const ffloat *>(dm32);
-    // Keep the ij density across kl batches for up to 10 FP32 coefficients
-    // (order 2). Larger arrays increase register pressure.
-    constexpr bool reuse = FP32_ONLY && LIJ <= 2;
-    float dij0[reuse ? nf3(LIJ) : 1];
-    if constexpr (reuse) {
-#pragma unroll
-        for (int i = 0; i < nf3(LIJ); ++i)
-            dij0[i] = dens[ij_loc+i*bounds.npairs_ij].hi;
-    }
-    // In FP32_ONLY, accumulate directly in 32-bit float across batches (halving
-    // accumulator register pressure and avoiding inner-loop FP64 DADD/widen).
-    constexpr int shift_f32 = fp32_boys_shift(M);
-    float vj_ij_f[FP32_ONLY ? nf3(LIJ) : 1] = {};
-    double vj_ij[FP32_ONLY ? 1 : nf3(LIJ)] = {};
+    double vj_ij[nf3(LIJ)] = {};
     constexpr int row_width = LKL == 1 ? 8 : 4;
-    float rows_f[FP32_ONLY ? row_width : 1] = {};
-    double rows[FP32_ONLY ? 1 : row_width] = {};
+    double rows[row_width] = {};
     int row = 0, dst = -1;
     __syncthreads();
-    // H28: Keep Rp in registers across all kl batches in FP32_ONLY.
-    double rp_x = 0., rp_y = 0., rp_z = 0.;
-    float rp_p2 = 0.f, rp_p3 = 0.f;
-    if constexpr (FP32_ONLY) {
-        rp_x = Rp[tx];
-        rp_y = Rp[tx+N];
-        rp_z = Rp[tx+2*N];
-        double rp3 = Rp[tx+3*N];
-        rp_p2 = __int_as_float(__double2hiint(rp3));
-        rp_p3 = __int_as_float(__double2loint(rp3));
-    }
 #pragma unroll 1
     for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1, ffloat_mask >>= 1) {
         if (!(active & 1)) continue;
-        int start = kl0 + batch*N;
+        int start = kl0 + batch * N;
         int task_kl = start + ty;
         bool valid_kl = task_kl < bounds.npairs_kl;
         int kl_loc = bounds.pair_kl_loc[0] + (valid_kl ? task_kl : kl0);
-        int j = batch*N + ty;
+        int j = batch * N + ty;
         constexpr bool polynomial = use_polynomial<LIJ, LKL>;
-        if constexpr (FP32_ONLY) {
-            double2 q01 = Rq2[2*j + 0];
-            double2 q23 = Rq2[2*j + 1];
-            float fp32_fac = rp_p3 * __int_as_float(__double2loint(q23.y));
-            if (same && task_ij <= task_kl) fp32_fac *= task_ij < task_kl ? 0.f : .5f;
-            float xx = center_difference(rp_x, q01.x);
-            float yy = center_difference(rp_y, q01.y);
-            float zz = center_difference(rp_z, q23.x);
-            float ff[M+1];
-            float q2 = __int_as_float(__double2hiint(q23.y));
-            boys_fp32<M>(jk.boys[M], ff, rp_p2, q2, xx*xx+yy*yy+zz*zz, fp32_fac);
-            float vkl[(nf3(LKL)+3)/4*4] = {};
-            constexpr bool fp32_poly = (polynomial && LIJ >= 2 && LKL >= 1) || (LIJ == 3 && LKL == 1);
-            if constexpr (fp32_poly) {
-                float dkl[nf3(LKL)];
+        double fac = 0.;
+        if (!enable_ffloat || !(ffloat_mask & 1)) {
+            fac = Rp[tx + 4 * N] * Rq[j + 4 * KL];
+            if (same) {
+                if (task_ij == task_kl) fac *= .5;
+                else if (task_ij < task_kl) fac = 0.;
+            }
+        }
+        double x = Rp[tx] - Rq[j];
+        double y = Rp[tx + N] - Rq[j + KL];
+        double z = Rp[tx + 2 * N] - Rq[j + 2 * KL];
+        double vj_kl[(nf3(LKL) + 3) / 4 * 4] = {};
+        if (enable_ffloat && (ffloat_mask & 1)) {
+            ffloat fs[M + 1];
+            ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
+            ffloat a, b, p, q;
+            get_powers(Rp + tx, N, a, p);
+            get_powers(Rq + j, KL, b, q);
+            ffloat scale = ffloat_mul_normalized(p, q);
+            float weight = ffloat_boys_scale<M>;
+            if (same && task_ij <= task_kl) weight *= task_ij < task_kl ? 0.f : .5f;
+            scale = {scale.hi * weight, scale.lo * weight};
+            boys_ffloat<M>(jk.boys[M], fs, ffloat_add(a, b), ffloat_norm2(xx, yy, zz), scale);
+            ffloat vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
+            ffloat dij[nf3(LIJ)], dkl[nf3(LKL)];
 #pragma unroll
-                for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc+k*bounds.npairs_kl].hi;
-                contract_polynomial<LKL, LIJ>(vj_ij_f, dkl, ff, -xx, -yy, -zz);
-                if constexpr (reuse) {
-                    contract_polynomial<LIJ, LKL>(vkl, dij0, ff, xx, yy, zz);
-                } else {
-                    float dij[nf3(LIJ)];
+            for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc + i * bounds.npairs_ij];
 #pragma unroll
-                    for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i*bounds.npairs_ij].hi;
-                    contract_polynomial<LIJ, LKL>(vkl, dij, ff, xx, yy, zz);
-                }
+            for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc + k * bounds.npairs_kl];
+            if constexpr (polynomial && LKL >= 2) {
+                contract_polynomial<LKL, LIJ>(vij, dkl, fs, -xx, -yy, -zz);
+                contract_polynomial<LIJ, LKL>(vkl, dij, fs, xx, yy, zz);
             } else {
-                float rf[nf3(M)];
-                hermite_R<M>(rf, ff, xx, yy, zz);
+                ffloat rs[nf3(M)];
+                hermite_R<M>(rs, fs, xx, yy, zz);
+                contract_hermite<LIJ, LKL>(vij, vkl, rs, dij, dkl);
+            }
 #pragma unroll
-                for (int i = 0; i < nf3(LIJ); ++i) {
-                    Component a = ij.xyz[i];
+            for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_contraction<LIJ, LKL>(vij[i]);
 #pragma unroll
-                    for (int k = 0; k < nf3(LKL); ++k) {
-                        Component b = kl.xyz[k];
-                        float s = rf[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
-                        if ((b.x + b.y + b.z) & 1) s = -s;
-                        vkl[k] += s * (reuse ? dij0[i] : dens[ij_loc+i*bounds.npairs_ij].hi);
-                        vj_ij_f[i] += s * dens[kl_loc+k*bounds.npairs_kl].hi;
-                    }
+            for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_contraction<LIJ, LKL>(vkl[k]);
+        } else {
+            contract_fp64<LIJ, LKL, KL>(jk, vj_ij, vj_kl, ij_loc, kl_loc,
+                    Rp[tx + 3 * N], Rq[j + 3 * KL], x, y, z, fac, tr_i + tx, tr_k + j, bounds);
+        }
+        if (LKL == 0 || (LKL == 1 && LIJ <= 2)) {
+            constexpr int components = LKL == 1 ? 4 : 1;
+            constexpr int vectors = row_width / components;
+#pragma unroll
+            for (int k = 0; k < vectors; ++k) {
+                if (row == k) {
+#pragma unroll
+                    for (int v = 0; v < components; ++v)
+                        rows[k * components + v] = vj_kl[v];
                 }
             }
-            if constexpr (LKL == 0 || LKL == 1) {
-                constexpr int components = LKL == 1 ? 4 : 1;
-                constexpr int vectors = row_width / components;
-#pragma unroll
-                for (int k = 0; k < vectors; ++k) {
-                    if (row == k) {
-#pragma unroll
-                        for (int v = 0; v < components; ++v)
-                            rows_f[k*components+v] = vkl[v];
-                    }
-                }
-                if (tx / (N/vectors) == row) {
-                    int k = tx / (N/row_width) % components;
-                    dst = valid_kl ? kl_loc + k*bounds.npairs_kl : -1;
-                }
-                if (++row == vectors || active == 1) {
-                    reduce_row_f32<row_width, shift_f32>(jk.vj+(dst >= 0 ? dst : 0), rows_f, row_width, dst >= 0, 0);
-                    row = 0;
-                    dst = -1;
-                }
-            } else {
-                reduce_kl_f32<LKL, shift_f32>(jk.vj+kl_loc, vkl, valid_kl, bounds.npairs_kl);
+            if (tx / (N / vectors) == row) {
+                int k = tx / (N / row_width) % components;
+                dst = valid_kl ? kl_loc + k * bounds.npairs_kl : -1;
+            }
+            if (++row == vectors || active == 1) {
+                reduce_row<row_width>(jk.vj + (dst >= 0 ? dst : 0), rows, row_width, dst >= 0, 0);
+                row = 0;
+                dst = -1;
             }
         } else {
-            double fac = 0.;
-            if (!enable_ffloat || !(ffloat_mask & 1)) {
-                fac = Rp[tx+4*N] * Rq[j+4*KL];
-                if (same) {
-                    if (task_ij == task_kl) fac *= .5;
-                    else if (task_ij < task_kl) fac = 0.;
-                }
-            }
-            double x = Rp[tx] - Rq[j];
-            double y = Rp[tx+N] - Rq[j+KL];
-            double z = Rp[tx+2*N] - Rq[j+2*KL];
-            double vj_kl[(nf3(LKL)+3)/4*4] = {};
-            if (enable_ffloat && (ffloat_mask & 1)) {
-                ffloat fs[M+1];
-                ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
-                ffloat a, b, p, q;
-                get_powers(Rp+tx, N, a, p);
-                get_powers(Rq+j, KL, b, q);
-                ffloat scale = ffloat_mul_normalized(p, q);
-                float weight = ffloat_boys_scale<M>;
-                if (same && task_ij <= task_kl) weight *= task_ij < task_kl ? 0.f : .5f;
-                scale = {scale.hi*weight, scale.lo*weight};
-                boys_ffloat<M>(jk.boys[M], fs, ffloat_add(a, b), ffloat_norm2(xx,yy,zz), scale);
-                ffloat vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
-                ffloat dij[nf3(LIJ)], dkl[nf3(LKL)];
-#pragma unroll
-                for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i*bounds.npairs_ij];
-#pragma unroll
-                for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc+k*bounds.npairs_kl];
-                if constexpr (polynomial && LKL >= 2) {
-                    contract_polynomial<LKL, LIJ>(vij, dkl, fs, -xx, -yy, -zz);
-                    contract_polynomial<LIJ, LKL>(vkl, dij, fs, xx, yy, zz);
-                } else {
-                    ffloat rs[nf3(M)];
-                    hermite_R<M>(rs, fs, xx, yy, zz);
-                    contract_hermite<LIJ, LKL>(vij, vkl, rs, dij, dkl);
-                }
-#pragma unroll
-                for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_contraction<LIJ, LKL>(vij[i]);
-#pragma unroll
-                for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_contraction<LIJ, LKL>(vkl[k]);
-            } else {
-                contract_fp64<LIJ, LKL, KL>(jk, vj_ij, vj_kl, ij_loc, kl_loc,
-                        Rp[tx+3*N], Rq[j+3*KL], x, y, z, fac, tr_i+tx, tr_k+j, bounds);
-            }
-            if (LKL == 0 || (LKL == 1 && LIJ <= 2)) {
-                constexpr int components = LKL == 1 ? 4 : 1;
-                constexpr int vectors = row_width / components;
-#pragma unroll
-                for (int k = 0; k < vectors; ++k) {
-                    if (row == k) {
-#pragma unroll
-                        for (int v = 0; v < components; ++v)
-                            rows[k*components+v] = vj_kl[v];
-                    }
-                }
-                if (tx / (N/vectors) == row) {
-                    int k = tx / (N/row_width) % components;
-                    dst = valid_kl ? kl_loc + k*bounds.npairs_kl : -1;
-                }
-                if (++row == vectors || active == 1) {
-                    reduce_row<row_width>(jk.vj+(dst >= 0 ? dst : 0), rows, row_width, dst >= 0, 0);
-                    row = 0;
-                    dst = -1;
-                }
-            } else {
-                reduce_kl<LKL>(jk.vj+kl_loc, vj_kl, valid_kl, bounds.npairs_kl);
-            }
+            reduce_kl<LKL>(jk.vj + kl_loc, vj_kl, valid_kl, bounds.npairs_kl);
         }
     }
-    if constexpr (FP32_ONLY) {
-        // Transpose float accumulators through shared memory and reduce in float, widening once at atomicAdd.
-        constexpr int B = ij_reduction_width[LIJ];
-        bool valid = ij0+ty < bounds.npairs_ij;
-        int loc = bounds.pair_ij_loc[0] + (valid ? ij0+ty : ij0);
-        float *sbuf = reinterpret_cast<float *>(Rq);
-#pragma unroll
-        for (int i = 0; i < nf3(LIJ); i += B) {
-            __syncthreads();
-#pragma unroll
-            for (int j = 0; j < B && i+j < nf3(LIJ); ++j) {
-                sbuf[ty*N+(tx^ty)+j*N*N] = vj_ij_f[i+j];
-            }
-            __syncthreads();
-            float v[B] = {};
-#pragma unroll
-            for (int j = 0; j < B && i+j < nf3(LIJ); ++j) {
-                v[j] = sbuf[tx*N+(tx^ty)+j*N*N];
-            }
-            reduce_row_f32<B, shift_f32>(jk.vj+loc+i*bounds.npairs_ij, v, nf3(LIJ)-i, valid, bounds.npairs_ij);
-        }
-    } else {
-        reduce_ij<LIJ>(jk, bounds, Rq, vj_ij, ij0, tx, ty);
-    }
+    reduce_ij<LIJ>(jk, bounds, Rq, vj_ij, ij0, tx, ty);
 }
 
-// Reuse ij data across many cheap low-order batches and distribute
-// expensive high-order batches over more blocks. Each batch has 16 kl pairs.
-//
-// LIJ+LKL   Batches per block   Max kl pairs per block
-// -------   -----------------   ----------------------
-// 0-3              32                    512
-// 4-5              16                    256
-// 6-7               8                    128
-// 8-9               4                     64
-static constexpr int fp32_kl_batches(int order)
+static constexpr int fp32_kl_batches(int lij, int lkl)
 {
-    if (order <= 3) return 32;
+    int order = lij + lkl;
+    if (lkl == 4) return 4;
+    if (order <= 3) return lkl == 1 ? 24 : 32;
     if (order <= 5) return 16;
     if (order <= 7) return 8;
     return 4;
 }
 
-// Both launches screen the same N x N batches of shell pairs. Each surviving
-// batch belongs to exactly one launch. Separating plain FP32 lets it use
-// fewer registers and a different number of kl batches per block.
 int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
                   const float *wi = nullptr, const float *wk = nullptr,
@@ -563,59 +687,82 @@ int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
 
 template<int LIJ, int LKL, int TILEY>
 static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                       float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
+                       float *q_cond_ij, float *q_cond_kl,
+                       cudaStream_t stream_f64, cudaStream_t stream_f32,
                        const float *dm32, const float *wi, const float *wk,
                        const double *gi, const double *gk, bool use_ffloat)
 {
     constexpr int N = MD_J_TILE_THREADS;
-    constexpr int kl = TILEY*N;
-    constexpr int reduction = ij_reduction_width[LIJ]*N*N;
+    constexpr int kl = TILEY * N;
+    constexpr int reduction = ij_reduction_width[LIJ] * N * N;
     auto threads = make_block(N, N);
     if (use_ffloat) {
-        constexpr int cache = fp64_pair_slots<LIJ, LKL>*(kl+N);
-        constexpr int ij_trace = use_polynomial<LIJ, LKL> && LIJ == 3 ? 3*N : 0;
-        constexpr int kl_trace = use_polynomial<LIJ, LKL> && LKL == 3 ? 3*kl : 0;
+        constexpr int cache = fp64_pair_slots<LIJ, LKL> * (kl + N);
+        constexpr int ij_trace = use_polynomial<LIJ, LKL> && LIJ == 3 ? 3 * N : 0;
+        constexpr int kl_trace = use_polynomial<LIJ, LKL> && LKL == 3 ? 3 * kl : 0;
         constexpr int bytes = std::max(cache + ij_trace + kl_trace, reduction) * sizeof(double);
-        auto blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + kl-1)/kl);
-        LAUNCH_KERNEL((md_j_mixed_unrolled_kernel<LIJ, LKL, TILEY, false>), blocks, threads, bytes, stream,
+        auto blocks = md_j_grid((bounds->npairs_ij + N - 1) / N, (bounds->npairs_kl + kl - 1) / kl);
+        LAUNCH_KERNEL((md_j_ffloat_fallback_kernel<LIJ, LKL, TILEY>), blocks, threads, bytes, stream_f64,
                       *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, gi, gk);
     } else {
-        // On 1:2 FP64:FP32 datacenter GPUs (A100/H100), route non-FP32 tiles directly
-        // to the lean pure-FP64 kernel without ffloat shared-memory/register overhead.
-        md_j_unrolled(envs, jk, bounds, q_cond_ij, q_cond_kl, stream, wi, wk, gi, gk);
+        md_j_unrolled(envs, jk, bounds, q_cond_ij, q_cond_kl, stream_f64, wi, wk, gi, gk);
     }
 
-    // Second launch (FP32_ONLY=true) uses its own tuned kl batch count.
-    constexpr int tile = fp32_kl_batches(LIJ + LKL);
-    constexpr int width = tile*N;
-    auto blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + width-1)/width);
-    constexpr int packed = 4*(width+N);
-    constexpr int short_bytes = std::max(packed, reduction) * sizeof(double);
-    LAUNCH_KERNEL((md_j_mixed_unrolled_kernel<LIJ, LKL, tile, true>), blocks, threads, short_bytes, stream,
-                  *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, gi, gk);
+    constexpr int tile = fp32_kl_batches(LIJ, LKL);
+    constexpr int width = tile * N;
+    constexpr int vj_stride = (width & ~31) + 34;
+    constexpr int f_persist_doubles = (nf3(LKL) * (width + vj_stride) + 1) / 2;
+    constexpr int persist_doubles = 4 * width + 88 + f_persist_doubles;
+    constexpr int stage_ij_doubles = 4 * N + (LIJ <= 2 ? 0 : (nf3(LIJ) * N + 1) / 2);
+    constexpr int red_ij_doubles = ((ij_reduction_width[LIJ] <= 8 ? ij_reduction_width[LIJ] : 8) * N * N) / 2;
+    constexpr int scratch_doubles = stage_ij_doubles > red_ij_doubles ? stage_ij_doubles : red_ij_doubles;
+    constexpr int short_bytes = (persist_doubles + scratch_doubles) * sizeof(double);
+    static_assert(short_bytes <= 48 * 1024, "FP32 multi-tile kernel exceeds 48KB default shared memory");
+
+    auto pick_tx = [&](int max_t) {
+        if (!bounds->q_tile_ij_max || max_t <= 1) return 1;
+        int ntiles_ij = (bounds->npairs_ij + 15) >> 4;
+        int ny = (bounds->npairs_kl + width - 1) / width;
+        int tx = max_t > ntiles_ij ? (ntiles_ij > 0 ? ntiles_ij : 1) : max_t;
+        bool s = (LIJ == LKL) && (bounds->pair_ij_mapping == bounds->pair_kl_mapping);
+        while (tx > 1) {
+            long long ctas = (long long)((ntiles_ij + tx - 1) / tx) * ny;
+            if (s) ctas = (ctas + 1) >> 1;
+            if (ctas >= 864) break;
+            tx >>= 1;
+        }
+        return tx < 1 ? 1 : tx;
+    };
+    constexpr int max_tx = (tile <= 4 || LIJ >= 5) ? 8 : 32;
+    int rt_tilex = pick_tx(max_tx);
+    int bsize_ij = rt_tilex * N;
+    auto blocks = md_j_grid((bounds->npairs_ij + bsize_ij - 1) / bsize_ij, (bounds->npairs_kl + width - 1) / width);
+    LAUNCH_KERNEL((md_j_fp32_multi_kernel<LIJ, LKL, tile>), blocks, threads, short_bytes, stream_f32,
+                  *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, gi, gk, rt_tilex);
     return 1;
 }
 
-int md_j_mixed_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
+int md_j_mixed_unrolled_ex(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
+                  float *q_cond_ij, float *q_cond_kl,
+                  cudaStream_t stream_f64, cudaStream_t stream_f32,
                   const float *dm32, const float *wi, const float *wk,
                   const double *gi, const double *gk)
 {
     bool use_ffloat = md_use_ffloat() != 0;
-#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(envs, jk, bounds, q_cond_ij, q_cond_kl, stream, dm32, wi, wk, gi, gk, use_ffloat)
+#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(envs, jk, bounds, q_cond_ij, q_cond_kl, stream_f64, stream_f32, dm32, wi, wk, gi, gk, use_ffloat)
     switch (bounds->lij*11 + bounds->lkl) {
     LAUNCH(0, 0, 30);
     LAUNCH(1, 0, 23);
     LAUNCH(1, 1, 10);
     LAUNCH(2, 0, 16);
-    LAUNCH(2, 1, 30);
-    LAUNCH(2, 2, 14);
-    LAUNCH(3, 0, 46);
-    LAUNCH(3, 1, 24);
+    LAUNCH(2, 1, 20);
+    LAUNCH(2, 2, 11);
+    LAUNCH(3, 0, 30);
+    LAUNCH(3, 1, 20);
     LAUNCH(3, 2, 11);
     LAUNCH(3, 3, 4);
     LAUNCH(3, 4, 1);
-    LAUNCH(4, 0, 36);
+    LAUNCH(4, 0, 30);
     LAUNCH(4, 1, 18);
     LAUNCH(4, 2, 4);
     LAUNCH(4, 3, 4);
@@ -632,6 +779,15 @@ int md_j_mixed_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
     default: return 0;
     }
 #undef LAUNCH
+}
+
+int md_j_mixed_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
+                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
+                  const float *dm32, const float *wi, const float *wk,
+                  const double *gi, const double *gk)
+{
+    return md_j_mixed_unrolled_ex(envs, jk, bounds, q_cond_ij, q_cond_kl,
+                                  stream, stream, dm32, wi, wk, gi, gk);
 }
 
 // tile_bounds stores q_cond, FP32 qd and ffloat qd for each tile.

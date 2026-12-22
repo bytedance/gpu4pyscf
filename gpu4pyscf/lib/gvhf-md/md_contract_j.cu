@@ -925,6 +925,11 @@ int md_j_mixed_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
                   const float *dm32, const float *wi, const float *wk,
                   const double *gi, const double *gk);
+int md_j_mixed_unrolled_ex(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
+                  float *q_cond_ij, float *q_cond_kl,
+                  cudaStream_t stream_f64, cudaStream_t stream_f32,
+                  const float *dm32, const float *wi, const float *wk,
+                  const double *gi, const double *gk);
 int md_j_4dm_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, double omega, int dm_size, cudaStream_t stream);
 
@@ -1117,7 +1122,7 @@ int MD_build_j(double *vj, double *dm, int n_dm, int dm_size,
                             NULL, NULL, NULL, NULL, NULL);
 }
 
-int MD_build_j_compact(double *vj, double *dm, int dm_size,
+static int md_build_j_compact_impl(double *vj, double *dm, int dm_size,
                 RysIntEnvVars *envs, int *scheme, int lij, int lkl,
                 int npairs_ij, int npairs_kl,
                 int *pair_ij_mapping, int *pair_kl_mapping,
@@ -1125,7 +1130,8 @@ int MD_build_j_compact(double *vj, double *dm, int dm_size,
                 float *qd_ij_hier, float *qd_kl_hier,
                 float *q_ij_hier, float *q_kl_hier,
                 const double *pdata_ij, const double *pdata_kl,
-                float cutoff, const BoysTaylor *boys, cudaStream_t stream,
+                float cutoff, const BoysTaylor *boys,
+                cudaStream_t stream_f64, cudaStream_t stream_f32,
                 const float *dm32, const float *wi, const float *wk)
 {
     int order = lij + lkl;
@@ -1139,13 +1145,14 @@ int MD_build_j_compact(double *vj, double *dm, int dm_size,
         pair_ij_loc, pair_kl_loc, qd_ij_hier + off16_ij, qd_kl_hier + off16_kl,
         NULL, cutoff, q_ij_hier + off16_ij, q_kl_hier + off16_kl, pdata_ij, pdata_kl};
 
+    cudaStream_t stream = stream_f64;
     MDMatrix jk = {vj, dm, 1, 0.0, boys};
     int launched;
     if (wi) {
-        launched = md_j_mixed_unrolled(envs, &jk, &bounds, q_ij_hier, q_kl_hier,
-                                       stream, dm32, wi, wk, NULL, NULL);
+        launched = md_j_mixed_unrolled_ex(envs, &jk, &bounds, q_ij_hier, q_kl_hier,
+                                          stream_f64, stream_f32, dm32, wi, wk, NULL, NULL);
     } else {
-        launched = md_j_unrolled(envs, &jk, &bounds, q_ij_hier, q_kl_hier, stream);
+        launched = md_j_unrolled(envs, &jk, &bounds, q_ij_hier, q_kl_hier, stream_f64);
     }
     if (!launched) {
         int threads_ij = scheme[0];
@@ -1186,6 +1193,23 @@ int MD_build_j_compact(double *vj, double *dm, int dm_size,
         return 1;
     }
     return 0;
+}
+
+int MD_build_j_compact(double *vj, double *dm, int dm_size,
+                RysIntEnvVars *envs, int *scheme, int lij, int lkl,
+                int npairs_ij, int npairs_kl,
+                int *pair_ij_mapping, int *pair_kl_mapping,
+                int *pair_ij_loc, int *pair_kl_loc,
+                float *qd_ij_hier, float *qd_kl_hier,
+                float *q_ij_hier, float *q_kl_hier,
+                const double *pdata_ij, const double *pdata_kl,
+                float cutoff, const BoysTaylor *boys, cudaStream_t stream,
+                const float *dm32, const float *wi, const float *wk)
+{
+    return md_build_j_compact_impl(vj, dm, dm_size, envs, scheme, lij, lkl,
+        npairs_ij, npairs_kl, pair_ij_mapping, pair_kl_mapping,
+        pair_ij_loc, pair_kl_loc, qd_ij_hier, qd_kl_hier, q_ij_hier, q_kl_hier,
+        pdata_ij, pdata_kl, cutoff, boys, stream, stream, dm32, wi, wk);
 }
 
 namespace {
@@ -1258,8 +1282,14 @@ int MD_build_j_compact_batch(
     }
 
     int err = 0;
+    int rr = 0;
+    if (pool) active_streams = MD1DMStreamPool::NSTREAMS;
+    if (pool) {
+        for (int s = 0; s < active_streams; ++s) {
+            cudaStreamWaitEvent(pool->streams[s], pool->start_ev, 0);
+        }
+    }
     for (int t = 0; t < ntasks; ++t) {
-        cudaStream_t st = pool ? pool->streams[t % active_streams] : stream;
         int lij = task_lij[t];
         int lkl = task_lkl[t];
         int m_ij = task_m_ij[t];
@@ -1269,19 +1299,21 @@ int MD_build_j_compact_batch(
         int h_ij = task_h_ij[t];
         int h_kl = task_h_kl[t];
         int use_m = task_use_mixed[t];
+        cudaStream_t st64 = pool ? pool->streams[(rr++) % active_streams] : stream;
+        cudaStream_t st32 = (pool && use_m) ? pool->streams[(rr++) % active_streams] : st64;
         const float *wi = (use_m && precision_bounds) ? (precision_bounds + (size_t)task_t_ij[t] * 3) : NULL;
         const float *wk = (use_m && precision_bounds) ? (precision_bounds + (size_t)task_t_kl[t] * 3) : NULL;
         const float *d32 = (use_m && dm32) ? dm32 : NULL;
         int scheme[6];
         for (int k = 0; k < 6; ++k) scheme[k] = task_schemes[t * 6 + k];
-        err = MD_build_j_compact(
+        err = md_build_j_compact_impl(
             vj, dm, dm_size, envs, scheme, lij, lkl, m_ij, m_kl,
             out_pairs + p_ij, out_pairs + p_kl,
             out_loc + p_ij, out_loc + p_kl,
             out_qd_hier + h_ij, out_qd_hier + h_kl,
             out_q_hier + h_ij, out_q_hier + h_kl,
             out_pdata + (size_t)p_ij * 5, out_pdata + (size_t)p_kl * 5,
-            cutoff, boys, st, d32, wi, wk);
+            cutoff, boys, st64, st32, d32, wi, wk);
         if (err) break;
     }
 
@@ -1291,6 +1323,7 @@ int MD_build_j_compact_batch(
             cudaStreamWaitEvent(stream, pool->done_ev[s], 0);
         }
     }
+    if (!err && cudaGetLastError() != cudaSuccess) err = 1;
     return err;
 }
 

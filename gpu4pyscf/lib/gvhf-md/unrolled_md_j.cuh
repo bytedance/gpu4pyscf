@@ -28,8 +28,8 @@ __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, doub
     // t = rr / (p2 + q2) > T_ASYMP_F64[M], the upper gamma tail is < 1e-16 and
     // F_n(t) * (-2*theta)^n * sqrt(theta) * fac reduces to (sqrt(pi)/2) * fac / R
     // scaled by -(2n-1)/R^2 with zero Boys table lookups or Horner evaluations.
-    constexpr double T_ASYMP_F64[10] = {
-        36.0, 40.0, 43.0, 46.0, 49.0, 51.0, 54.0, 56.0, 58.0, 60.0
+    constexpr double T_ASYMP_F64[13] = {
+        36.0, 40.0, 43.0, 46.0, 49.0, 51.0, 54.0, 56.0, 58.0, 60.0, 62.0, 64.0, 66.0
     };
     if (__all_sync(~lane_mask_t(0), rr > T_ASYMP_F64[M] * inv_theta)) {
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
@@ -50,7 +50,8 @@ __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, doub
         }
         return;
     }
-    double arg_inv = fmax(inv_theta, rr * (1./MD_J_BOYS_T_CAP));
+    constexpr double t_cap = (M <= 9 ? 60.0 : double(44 + 2 * M)) - 1.0 / 64.0;
+    double arg_inv = fmax(inv_theta, rr * (1.0 / t_cap));
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
     double sqrt_theta;
     asm("rsqrt.approx.ftz.f64 %0, %1;" : "=d"(sqrt_theta) : "d"(arg_inv));
@@ -460,31 +461,54 @@ __device__ static inline void contract_hermite(T *vj_ij, T *vj_kl, const T *r,
     }
 }
 
+static inline int choose_rt_tilex(int npairs_ij, int npairs_kl, int kl_width, int max_tilex, bool same)
+{
+    if (max_tilex <= 1) return 1;
+    int ntiles_ij = (npairs_ij + 15) >> 4;
+    int ny = (npairs_kl + kl_width - 1) / kl_width;
+    int tx = max_tilex;
+    if (tx > ntiles_ij) tx = ntiles_ij > 0 ? ntiles_ij : 1;
+    while (tx > 1) {
+        int nx = (ntiles_ij + tx - 1) / tx;
+        long long est_ctas = (long long)nx * (long long)ny;
+        if (same) est_ctas = (est_ctas + 1) >> 1;
+        if (est_ctas >= 2160) break;
+        tx >>= 1;
+    }
+    return tx < 1 ? 1 : tx;
+}
+
 // Also used for batches that exceed the mixed-precision error budget.
 template<int LIJ, int LKL, int KL>
 __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, double *vj_kl,
         int ij_loc, int kl_loc, double p2, double q2, double x, double y, double z,
         double fac, const double *tr_i, const double *tr_k, const MDBoundsInfo &bounds,
-        const double *dij_pre = nullptr)
+        const double *dij_pre = nullptr, int dij_stride = 1,
+        const double *dkl_pre = nullptr, int dkl_stride = 1)
 {
     constexpr int M = LIJ + LKL;
     constexpr int N = MD_J_TILE_THREADS;
     if constexpr (LIJ >= 4 && !use_polynomial<LIJ, LKL>) {
         // High-L Hermite path (4,0), (4,1), (5,0..4), (6,0..3): compute Boys and
-        // Hermite R before loading density components, and stream dij one scalar
-        // at a time to cut live register pressure and stack spills.
+        // Hermite R before loading density components, and stream dij/dkl from
+        // shared memory when available to avoid holding 70-168 density registers.
         double f[2*(M+1)], r[nf3(M)];
         boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
         hermite_R<M>(r, f, x, y, z);
         constexpr HermiteComponents<LIJ> ij;
         constexpr HermiteComponents<LKL> kl;
-        double dkl[nf3(LKL)];
+        double dkl_buf[nf3(LKL)];
+        if (dkl_pre) {
 #pragma unroll
-        for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
+            for (int k = 0; k < nf3(LKL); ++k) dkl_buf[k] = dkl_pre[k * dkl_stride];
+        } else {
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) dkl_buf[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
+        }
 #pragma unroll
         for (int i = 0; i < nf3(LIJ); ++i) {
             Component a = ij.xyz[i];
-            double di = jk.dm[ij_loc+i*bounds.npairs_ij];
+            double di = dij_pre ? dij_pre[i * dij_stride] : jk.dm[ij_loc+i*bounds.npairs_ij];
             double acc_i = 0.;
 #pragma unroll
             for (int k = 0; k < nf3(LKL); ++k) {
@@ -492,22 +516,31 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
                 double s = r[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
                 if ((b.x + b.y + b.z) & 1) s = -s;
                 vj_kl[k] += s * di;
-                acc_i += s * dkl[k];
+                acc_i += s * dkl_buf[k];
             }
             vj_ij[i] += acc_i;
         }
         return;
     }
-    // Low/mid-L path: preload dij/dkl before boys_unrolled to overlap global load latency.
+    // Low/mid-L path: load dij/dkl from shared-memory cache (or global fallback).
     double dij_buf[nf3(LIJ)], dkl[nf3(LKL)];
-    const double *dij = dij_pre;
-    if (!dij_pre) {
+    const double *dij = dij_buf;
+    if (dij_pre && dij_stride == 1) {
+        dij = dij_pre;
+    } else if (dij_pre) {
+#pragma unroll
+        for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = dij_pre[i * dij_stride];
+    } else {
 #pragma unroll
         for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = jk.dm[ij_loc+i*bounds.npairs_ij];
-        dij = dij_buf;
     }
+    if (dkl_pre) {
 #pragma unroll
-    for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
+        for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dkl_pre[k * dkl_stride];
+    } else {
+#pragma unroll
+        for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
+    }
     double f[2*(M+1)], r[nf3(M)];
     boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
     if (use_polynomial<LIJ, LKL> && jk.omega == 0) {
@@ -595,14 +628,63 @@ __device__ static inline void reduce_kl_f32(double *out, float *vj_kl, bool vali
     }
 }
 
-template<int LIJ>
+// Shared-memory butterfly reduce-scatter for vj_kl across multi-tile rt_tilex:
+// accumulates into conflict-free shared memory without inner-loop global atomicAdds.
+template<int C, typename T>
+__device__ static inline void reduce_row_shm(T *shm_base, int j, int vj_stride, T *values, int count)
+{
+    setup_context();
+    constexpr int N = MD_J_TILE_THREADS;
+    constexpr int W = N / C;
+    int tx = threadIdx_x;
+#pragma unroll
+    for (int split = C / 2; split > 0; split /= 2) {
+        int offset = W * split;
+        bool high = tx & offset;
+#pragma unroll
+        for (int i = 0; i < split; ++i) {
+            T a = values[i];
+            T b = values[i + split];
+            T send = high ? a : b;
+#ifdef USE_SYCL
+            T other = sycl::permute_group_by_xor(item.get_sub_group(), send, offset);
+#else
+            T other = __shfl_xor_sync(~lane_mask_t(0), send, offset, N);
+#endif
+            values[i] = (high ? b : a) + other;
+        }
+    }
+    T v = values[0];
+#pragma unroll
+    for (int offset = W / 2; offset > 0; offset /= 2) {
+        v += __shfl_down_sync(~lane_mask_t(0), v, offset, W);
+    }
+    if (tx % W == 0 && tx / W < count) {
+        shm_base[(tx / W) * vj_stride + j] += v;
+    }
+}
+
+template<int LKL, typename T>
+__device__ static inline void reduce_kl_shm(T *vj_kl_sh, int j, int vj_stride, T *vj_kl)
+{
+    constexpr int C = LKL >= 3 ? 16 : LKL == 2 ? 8 : LKL ? 4 : 1;
+#pragma unroll
+    for (int k = 0; k + C <= nf3(LKL); k += C) {
+        reduce_row_shm<C, T>(vj_kl_sh + k * vj_stride, j, vj_stride, vj_kl + k, C);
+    }
+    constexpr int rem = nf3(LKL) % C;
+    if constexpr (rem) {
+        constexpr int k = nf3(LKL) - rem;
+        reduce_row_shm<(rem == 2 ? 2 : 4), T>(vj_kl_sh + k * vj_stride, j, vj_stride, vj_kl + k, rem);
+    }
+}
+
+template<int LIJ, int MAX_B = 16>
 __device__ static inline void reduce_ij(const MDMatrix &jk, const MDBoundsInfo &bounds,
                                       double *Rq, double *vj_ij, int ij0, int tx, int ty)
 {
     constexpr int N = MD_J_TILE_THREADS;
-    // Transpose the ij sums through the shared cache so the same row
-    // reduction can be used. XOR the coordinates to avoid bank conflicts.
-    constexpr int B = ij_reduction_width[LIJ];
+    constexpr int B = ij_reduction_width[LIJ] <= MAX_B ? ij_reduction_width[LIJ] : MAX_B;
     bool valid = ij0+ty < bounds.npairs_ij;
     int loc = bounds.pair_ij_loc[0] + (valid ? ij0+ty : ij0);
 #pragma unroll
