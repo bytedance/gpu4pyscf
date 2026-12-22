@@ -11,7 +11,9 @@ __global__ __maxnreg__(LIJ + LKL <= 2 ? 128 : 255) static
 __global__ static
 #endif
 void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
-                          float *q_cond_ij, float *q_cond_kl)
+                          float *q_cond_ij, float *q_cond_kl,
+                          const float *wi, const float *wk,
+                          const double *gi, const double *gk)
 {
     setup_context();
     constexpr int N = MD_J_TILE_THREADS;
@@ -41,6 +43,11 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             float a = bounds.qd_ij_max[blockIdx_x] + q_cond_kl[start];
             float b = bounds.qd_kl_max[kl_block*TILEY+batch] + q_cond_ij[ij0];
             keep = !(a < bounds.cutoff && b < bounds.cutoff);
+            if (keep && wi) {
+                const float *ij = wi + blockIdx_x*3;
+                const float *kl = wk + (kl_block*TILEY+batch)*3;
+                if (ij[0]*kl[1] < 1.f && kl[0]*ij[1] < 1.f) keep = false;
+            }
         }
         lane_mask_t mask = __ballot_sync(~lane_mask_t(0), keep);
         active |= (Mask)mask << off;
@@ -57,7 +64,13 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     int ij_loc = bounds.pair_ij_loc[0] + (valid_ij ? task_ij : ij0);
     for (int i = tid; i < KL; i += N*N) {
         if (active & (Mask(1) << (i/N))) {
-            cache_pair_data(Rq+i, KL, envs, bounds.pair_kl_mapping, kl0+i, bounds.npairs_kl);
+            if (gk) {
+                const double *src = gk + (kl0+i)/16*80 + (kl0+i)%16;
+#pragma unroll
+                for (int s = 0; s < 5; ++s) Rq[i + s*KL] = src[s*16];
+            } else {
+                cache_pair_data(Rq+i, KL, envs, bounds.pair_kl_mapping, kl0+i, bounds.npairs_kl);
+            }
             if constexpr (traces && LKL == 3) {
                 int loc = bounds.pair_kl_loc[0] + (kl0+i < bounds.npairs_kl ? kl0+i : kl0);
                 cubic_trace(tr_k+i, jk.dm+loc, KL, bounds.npairs_kl);
@@ -66,7 +79,13 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     }
     if (ty == 0) {
         if constexpr (traces && LIJ == 3) cubic_trace(tr_i+tx, jk.dm+ij_loc, N, bounds.npairs_ij);
-        cache_pair_data(Rp+tx, N, envs, bounds.pair_ij_mapping, task_ij, bounds.npairs_ij);
+        if (gi) {
+            const double *src = gi + task_ij/16*80 + task_ij%16;
+#pragma unroll
+            for (int s = 0; s < 5; ++s) Rp[tx + s*N] = src[s*16];
+        } else {
+            cache_pair_data(Rp+tx, N, envs, bounds.pair_ij_mapping, task_ij, bounds.npairs_ij);
+        }
         Rp[tx+4*N] *= PI_FAC;
     }
     double vj_ij[nf3(LIJ)] = {};
@@ -99,7 +118,9 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 
 template<int LIJ, int LKL, int TILEY>
 static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                       float *q_cond_ij, float *q_cond_kl, cudaStream_t stream)
+                       float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
+                       const float *wi, const float *wk,
+                       const double *gi, const double *gk)
 {
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int kl = TILEY*N;
@@ -123,14 +144,16 @@ static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
     auto blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + kl-1)/kl);
     auto threads = make_block(N, N);
     LAUNCH_KERNEL((md_j_unrolled_kernel<LIJ, LKL, TILEY>), blocks, threads, bytes, stream,
-                  *envs, *jk, *bounds, q_cond_ij, q_cond_kl);
+                  *envs, *jk, *bounds, q_cond_ij, q_cond_kl, wi, wk, gi, gk);
     return 1;
 }
 
 int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream)
+                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
+                  const float *wi, const float *wk,
+                  const double *gi, const double *gk)
 {
-#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(envs, jk, bounds, q_cond_ij, q_cond_kl, stream)
+#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(envs, jk, bounds, q_cond_ij, q_cond_kl, stream, wi, wk, gi, gk)
     switch (bounds->lij*11 + bounds->lkl) {
     // LAUNCH(I,K,T) processes one tile of 16 ij pairs of order I against
     // T successive tiles of 16 kl pairs of order K. T is tuned per case.

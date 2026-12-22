@@ -136,10 +136,11 @@ __device__ static inline void cache_pair_data(double *cache, int stride, RysIntE
 
 int offset_for_Rt2_idx(int lij, int lkl);
 int qd_offset_for_threads(int npairs, int threads);
+int md_use_ffloat();
 
 #ifdef USE_SYCL
 #include "md_indices.cu"
-#else
+#elif !defined(MD_UNROLLED_NO_RDC)
 extern DEVICE_CONST int Rt2_idx_offsets[];
 extern DEVICE_CONST uint16_t Rt2_ij_kl[];
 extern DEVICE_CONST uint16_t Rt2_kl_ij[];

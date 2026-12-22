@@ -53,3 +53,35 @@ int qd_offset_for_threads(int npairs, int threads)
     }
     return address;
 }
+
+// Paired-FP32 (ffloat) is ~2.8x slower than native FP64 on 1:2 datacenter GPUs
+// (V100/A100/H100), but much faster than FP64 on 1:32/1:64 GPUs (RTX/L40).
+// Gate ffloat on hardware FP32:FP64 throughput ratio (overridable via env).
+int md_use_ffloat()
+{
+    static int env_override = -2;
+    if (env_override == -2) {
+        const char *env = getenv("GPU4PYSCF_MD_FFLOAT");
+        if (env && env[0] == '0') env_override = 0;
+        else if (env && env[0] == '1') env_override = 1;
+        else env_override = -1;
+    }
+    if (env_override >= 0) return env_override;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+    int dev = 0;
+    cudaGetDevice(&dev);
+    static int cached[64] = {};
+    if (dev >= 0 && dev < 64 && cached[dev] != 0) {
+        return cached[dev] > 0;
+    }
+    int ratio = 0;
+    if (cudaDeviceGetAttribute(&ratio, cudaDevAttrSingleToDoublePrecisionPerfRatio, dev) != cudaSuccess) {
+        ratio = 32;
+    }
+    int use = (ratio >= 16) ? 1 : -1;
+    if (dev >= 0 && dev < 64) cached[dev] = use;
+    return use > 0;
+#else
+    return 1;
+#endif
+}

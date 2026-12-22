@@ -896,8 +896,10 @@ void md_j_4dm_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 }
 
 int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream);
-int md_j_mixed_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
+                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
+                  const float *wi = nullptr, const float *wk = nullptr,
+                  const double *gi = nullptr, const double *gk = nullptr);
+int md_j_mixed_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
                   const float *dm32, const float *wi, const float *wk,
                   const double *gi, const double *gk);
@@ -1027,7 +1029,7 @@ int MD_build_j_mixed(double *vj, double *dm, int n_dm, int dm_size,
     if (n_dm == 1) {
         int launched;
         if (wi && omega == 0) {
-            launched = md_j_mixed_unrolled(&jk, &bounds, q_cond_ij, q_cond_kl,
+            launched = md_j_mixed_unrolled(envs, &jk, &bounds, q_cond_ij, q_cond_kl,
                                            stream, dm32, wi, wk, gi, gk);
         } else {
             launched = md_j_unrolled(envs, &jk, &bounds, q_cond_ij, q_cond_kl, stream);

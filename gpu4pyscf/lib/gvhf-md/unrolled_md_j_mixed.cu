@@ -455,63 +455,39 @@ static constexpr int fp32_kl_batches(int order)
 // Both launches screen the same N x N batches of shell pairs. Each surviving
 // batch belongs to exactly one launch. Separating plain FP32 lets it use
 // fewer registers and a different number of kl batches per block.
+int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
+                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
+                  const float *wi = nullptr, const float *wk = nullptr,
+                  const double *gi = nullptr, const double *gk = nullptr);
+
 template<int LIJ, int LKL, int TILEY>
-static int launch_md_j(MDMatrix *jk, MDBoundsInfo *bounds,
+static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                        float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
                        const float *dm32, const float *wi, const float *wk,
-                       const double *gi, const double *gk)
+                       const double *gi, const double *gk, bool use_ffloat)
 {
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int kl = TILEY*N;
-    // First launch (FP32_ONLY=false). Each pair has five FP64 slots.
-    // ffloat reuses the center and caches the split inverse powers.
-    // P is the Gaussian product center, p the sum of the two exponents.
-    // In both launches, scale is PI_FAC for ij and 1 for kl.
-    //
-    // Slot   Contents per pair                       Required by
-    // ----   -------------------------------------   -----------
-    // 0-2    P.x, P.y, P.z                           Both paths
-    // 3      1/p                                     FP64
-    // 4      scale * p^(-3/2)                        FP64
-    // 5      High FP32 words of slots 3 and 4        ffloat
-    // 6      Low FP32 words of slots 3 and 4         ffloat
-    constexpr int cache = fp64_pair_slots<LIJ, LKL>*(kl+N);
-    // FP64 polynomial contraction reuses the three components of sum_j D_ijj
-    // across quartets. Reserve three extra doubles per cubic pair.
-    // LIJ + LKL     ij side     kl side
-    // ---------     -------     -------
-    // 3+2, 3+4      3*N         0
-    // 3+3           3*N         3*kl
-    // 4+3           0           3*kl
-    // Other         0           0
-    constexpr int ij_trace = use_polynomial<LIJ, LKL> && LIJ == 3 ? 3*N : 0;
-    constexpr int kl_trace = use_polynomial<LIJ, LKL> && LKL == 3 ? 3*kl : 0;
-
-    // bytes is the dynamic shared memory per block. During contraction the
-    // pair cache and both traces coexist. Once all threads finish using them,
-    // reduce_ij reuses the same memory to transpose one N x N array per
-    // component. Allocate the larger workspace, converting doubles to bytes.
     constexpr int reduction = ij_reduction_width[LIJ]*N*N;
-    constexpr int bytes = std::max(cache + ij_trace + kl_trace, reduction) * sizeof(double);
-    auto blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + kl-1)/kl);
     auto threads = make_block(N, N);
-    LAUNCH_KERNEL((md_j_mixed_unrolled_kernel<LIJ, LKL, TILEY, false>), blocks, threads, bytes, stream,
-                  *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, gi, gk);
+    if (use_ffloat) {
+        constexpr int cache = fp64_pair_slots<LIJ, LKL>*(kl+N);
+        constexpr int ij_trace = use_polynomial<LIJ, LKL> && LIJ == 3 ? 3*N : 0;
+        constexpr int kl_trace = use_polynomial<LIJ, LKL> && LKL == 3 ? 3*kl : 0;
+        constexpr int bytes = std::max(cache + ij_trace + kl_trace, reduction) * sizeof(double);
+        auto blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + kl-1)/kl);
+        LAUNCH_KERNEL((md_j_mixed_unrolled_kernel<LIJ, LKL, TILEY, false>), blocks, threads, bytes, stream,
+                      *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, gi, gk);
+    } else {
+        // On 1:2 FP64:FP32 datacenter GPUs (A100/H100), route non-FP32 tiles directly
+        // to the lean pure-FP64 kernel without ffloat shared-memory/register overhead.
+        md_j_unrolled(envs, jk, bounds, q_cond_ij, q_cond_kl, stream, wi, wk, gi, gk);
+    }
 
     // Second launch (FP32_ONLY=true) uses its own tuned kl batch count.
     constexpr int tile = fp32_kl_batches(LIJ + LKL);
     constexpr int width = tile*N;
-    blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + width-1)/width);
-    // stage_single stores coordinates relative to the first ij center.
-    // Keeping both words preserves small differences between centers.
-    //
-    // Slot   Upper FP32 word        Lower FP32 word
-    // ----   --------------------   --------------------
-    // 0      Relative P.x, high     Relative P.x, low
-    // 1      Relative P.y, high     Relative P.y, low
-    // 2      Relative P.z, high     Relative P.z, low
-    // 3      1/p                    scale * p^(-3/2)
-    // The FP32 launch reuses the packed cache for the same reduction.
+    auto blocks = md_j_grid((bounds->npairs_ij + N-1)/N, (bounds->npairs_kl + width-1)/width);
     constexpr int packed = 4*(width+N);
     constexpr int short_bytes = std::max(packed, reduction) * sizeof(double);
     LAUNCH_KERNEL((md_j_mixed_unrolled_kernel<LIJ, LKL, tile, true>), blocks, threads, short_bytes, stream,
@@ -519,15 +495,13 @@ static int launch_md_j(MDMatrix *jk, MDBoundsInfo *bounds,
     return 1;
 }
 
-int md_j_mixed_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
+int md_j_mixed_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
                   const float *dm32, const float *wi, const float *wk,
                   const double *gi, const double *gk)
 {
-    // A stride of 11 gives each supported (LIJ,LKL) a unique switch key.
-    // T is the tuned kl batch count for the ffloat/FP64 launch only.
-    // Unlisted orders fall back to the general kernel in MD_build_j_mixed.
-#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(jk, bounds, q_cond_ij, q_cond_kl, stream, dm32, wi, wk, gi, gk)
+    bool use_ffloat = md_use_ffloat() != 0;
+#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(envs, jk, bounds, q_cond_ij, q_cond_kl, stream, dm32, wi, wk, gi, gk, use_ffloat)
     switch (bounds->lij*11 + bounds->lkl) {
     LAUNCH(0, 0, 30);
     LAUNCH(1, 0, 23);
@@ -788,7 +762,7 @@ void block_cumsum(double &fp32, double &ffloat_qd, double &fp32_total, double &f
 // The reverse direction kl <- ij must pass the same test.
 __global__ static
 void md_j_fp32_bounds_kernel(float *bounds, const double *tile_bounds,
-                             const int64_t *sorted_tile_ids, int ntiles)
+                             const int64_t *sorted_tile_ids, int ntiles, int use_ffloat)
 {
     setup_context();
     // Target q_cond already includes 1/j_tol. Express tolerances as
@@ -807,22 +781,25 @@ void md_j_fp32_bounds_kernel(float *bounds, const double *tile_bounds,
         if (pos < ntiles) {
             offset = 3*sorted_tile_ids[pos];
             fp32 = tile_bounds[offset+1];
-            ffloat_qd = tile_bounds[offset+2];
+            ffloat_qd = use_ffloat ? tile_bounds[offset+2] : 0.;
         }
         block_cumsum(fp32, ffloat_qd, fp32_total, ffloat_total);
         if (pos < ntiles) {
             // Scale the ffloat prefix so both tests share the q_cond column.
             bounds[offset+1] = fp32;
-            bounds[offset+2] = ffloat_qd * (fp32_tol / ffloat_tol);
+            bounds[offset+2] = use_ffloat ? float(ffloat_qd * (fp32_tol / ffloat_tol)) : INFINITY;
         }
     }
 
-    // If even the full ffloat sum fits, add its unused tolerance to FP32.
-    // In that case relaxing the shared target cannot exceed ffloat_tol.
+    // If ffloat is disabled (1:2 FP64:FP32 datacenter GPUs), assign the full
+    // roundoff budget (0.80 * j_tol) to plain FP32 and fall back directly to FP64.
     for (int tile = threadIdx_x; tile < ntiles; tile += PRECISION_SCAN_THREADS) {
         double target_q_cond = tile_bounds[3*tile];
-        double ffloat_error = target_q_cond * ffloat_total;
-        double adjusted_fp32_tol = roundoff_tol - fmin(ffloat_tol, ffloat_error);
+        double adjusted_fp32_tol = roundoff_tol;
+        if (use_ffloat) {
+            double ffloat_error = target_q_cond * ffloat_total;
+            adjusted_fp32_tol = roundoff_tol - fmin(ffloat_tol, ffloat_error);
+        }
         bounds[3*tile] = target_q_cond / adjusted_fp32_tol;
     }
 }
@@ -833,6 +810,6 @@ extern "C" int MD_j_precision_bounds(float *out, const double *tile_bounds,
     auto blocks = make_grid(1);
     auto threads = make_block(PRECISION_SCAN_THREADS);
     LAUNCH_KERNEL(md_j_fp32_bounds_kernel, blocks, threads, 0, stream,
-                  out, tile_bounds, sorted_tile_ids, count);
+                  out, tile_bounds, sorted_tile_ids, count, md_use_ffloat());
     return cudaGetLastError() != cudaSuccess;
 }

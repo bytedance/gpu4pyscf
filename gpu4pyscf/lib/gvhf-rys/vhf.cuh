@@ -163,6 +163,7 @@ __device__ __forceinline__ unsigned get_smid()
     cudaFuncGetAttributes(&attr, kernel); \
     if (attr.numRegs <= 128) threads *= 2; }
 
+#ifndef MD_UNROLLED_NO_RDC
 extern __constant__ Fold2Index c_i_in_fold2idx[];
 extern __constant__ Fold3Index c_i_in_fold3idx[];
 
@@ -171,6 +172,7 @@ extern __constant__ GXYZOffset c_gxyz_offset[];
 
 extern __constant__ int c_nf[];
 extern __constant__ float c_div_nf[];
+#endif
 
 #elif defined(USE_SYCL)
 

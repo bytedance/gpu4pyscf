@@ -24,7 +24,15 @@ __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, doub
         boys_fn(tables, out, s*s, rr, omega, fac*s, M, 0, 1);
         return;
     }
-    double sqrt_theta = rsqrt(fmax(inv_theta, rr * (1./MD_J_BOYS_T_CAP)));
+    double arg_inv = fmax(inv_theta, rr * (1./MD_J_BOYS_T_CAP));
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+    double sqrt_theta;
+    asm("rsqrt.approx.ftz.f64 %0, %1;" : "=d"(sqrt_theta) : "d"(arg_inv));
+    double err_r = fma(-arg_inv, sqrt_theta * sqrt_theta, 1.0);
+    sqrt_theta = fma(sqrt_theta, err_r * fma(0.375, err_r, 0.5), sqrt_theta);
+#else
+    double sqrt_theta = rsqrt(arg_inv);
+#endif
     double theta = sqrt_theta * sqrt_theta;
     double t = theta * rr;
     fac *= sqrt_theta;
