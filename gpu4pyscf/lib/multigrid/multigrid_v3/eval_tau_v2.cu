@@ -115,7 +115,7 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
         double aj = env[bas[jsh_cell0*BAS_SLOTS+PTR_EXP]];
         double ci = env[bas[ish_cell0*BAS_SLOTS+PTR_COEFF]];
         double cj = env[bas[jsh_cell0*BAS_SLOTS+PTR_COEFF]];
-        double cc = ci * cj * factor;
+        double cc = ci * cj;
         if (ish_cell0 == jsh_cell0) {
             cc *= .5;
         }
@@ -141,9 +141,10 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
         double exp_db_squared = exp(-2 * aij * db_squared);
         float aij_f = (float)aij;
         float theta_rr_f = (float)theta_rr;
-        float e_cutoff = logf(fabsf((float)cc)) - logf((float)negligible);
+        float e_cutoff = (float)(log(fabs(cc)) - log(negligible));
+        cc *= factor;
         int c_pair_start, c_pair_stop;
-        clip_plane_mid_range(
+        clip_mid_axis_range(
             c_pair_start, c_pair_stop,
             pair_id < shl_pair1,
             (float)(a_index * c_dxyz_dabc[0] - xij),

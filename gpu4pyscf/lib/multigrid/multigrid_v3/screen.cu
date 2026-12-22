@@ -55,7 +55,7 @@ void grid_ranges_kernel(float2 *grid_frac_ranges, float *pair_ke,
                         PBCIntEnvVars envs,
                         int64_t *bas_ij_idx, int li_inc, int lj_inc,
                         int npairs, float log_threshold,
-                              float undressed_threshold)
+                        float log_negligible, float undressed_threshold)
 {
     setup_context();
     int pair_id = global_x;
@@ -125,6 +125,18 @@ void grid_ranges_kernel(float2 *grid_frac_ranges, float *pair_ke,
 
     // Use one common radius for all reciprocal directions in skewed cells.
     radius = max(x_cut, max(y_cut, z_cut));
+
+    // Intersect the estimated range with the Gaussian cutoff used for plane and line clipping.
+    float e_cutoff = log_cicj - log_negligible;
+    if (ish == jsh % nbas) {
+        e_cutoff -= logf(2.f);
+    }
+    if (e_cutoff <= theta_rr) {
+        pair_ke[pair_id] = -1.f;
+        return;
+    }
+    float r_cut = sqrtf((e_cutoff - theta_rr) / aij) + 1e-3f;
+    radius = min(radius, r_cut);
 
     float b00 = c_reciprocal_lattice_vectors[0];
     float b01 = c_reciprocal_lattice_vectors[1];
@@ -550,7 +562,7 @@ int gaussian_prod_grid_ranges(float2 *grid_frac_ranges, float *pair_ke,
                               PBCIntEnvVars *envs,
                               int64_t *bas_ij_idx, int npairs,
                               int li_inc, int lj_inc, float log_threshold,
-                              float undressed_threshold, cudaStream_t stream)
+                              float log_negligible, float undressed_threshold, cudaStream_t stream)
 {
     int batches = (npairs + THREADS-1) / THREADS;
     auto threads = make_block(THREADS);
@@ -558,7 +570,7 @@ int gaussian_prod_grid_ranges(float2 *grid_frac_ranges, float *pair_ke,
     LAUNCH_KERNEL( grid_ranges_kernel, grids, threads, 0, stream,
                     grid_frac_ranges, pair_ke, Ecut_by_shell, primary_atoms,
                     *envs, bas_ij_idx, li_inc, lj_inc, npairs,
-                    log_threshold, undressed_threshold);
+                    log_threshold, log_negligible, undressed_threshold);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "CUDA Error in gaussian_prod_grid_ranges: %s\n", cudaGetErrorString(err));

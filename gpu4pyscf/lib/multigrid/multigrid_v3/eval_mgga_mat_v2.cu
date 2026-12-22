@@ -126,9 +126,6 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
         c_stop = floor(zfrac_upper * mesh_c);
         exp_da_squared = exp(-2 * aij * da_squared);
         e_cutoff = (float)(log(fabs(cc)) - log(negligible));
-        tighten_pair_abc_bounds(a_start, a_stop, b_start, b_stop, c_start, c_stop,
-                                xij, yij, zij, aij, theta_rr, e_cutoff,
-                                mesh_a, mesh_b, mesh_c);
     }
     __syncthreads();
     if (a_start > a_stop || b_start > b_stop || c_start > c_stop) {
@@ -159,7 +156,7 @@ void eval_mgga_mat_kernel_v2(double *out, double *vrho_weights, double *vtau_wei
         for (int b_base = b_start; b_base <= b_stop; b_base += tile) {
             int b_index = b_base + ty;
             int c_b_start, c_b_stop;
-            clip_plane_mid_range(
+            clip_mid_axis_range(
                 c_b_start, c_b_stop, b_index <= b_stop,
                 (float)(b_index * c_dxyz_dabc[3] - xij),
                 (float)(b_index * c_dxyz_dabc[4] - yij),

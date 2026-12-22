@@ -584,7 +584,7 @@ def _get_L_bases(nimgs, a):
     L_bases = cp.array(np.hstack([Tx, Ty, Tz]))
     return L_bases
 
-def _estimate_Ecut_and_grid_ranges(ni, bas_ij_idx, precision, xctype):
+def _estimate_Ecut_and_grid_ranges(ni, bas_ij_idx, precision, xctype, ao_val_threshold):
     '''Estimate the FFT energy cutoff and the spread of each orbital pair
     in real space'''
     cell = ni.sorted_cell
@@ -616,6 +616,7 @@ def _estimate_Ecut_and_grid_ranges(ni, bas_ij_idx, precision, xctype):
         ctypes.c_int(npairs),
         ctypes.c_int(li_inc), ctypes.c_int(lj_inc),
         ctypes.c_float(math.log(precision/3)),
+        ctypes.c_float(math.log(ao_val_threshold)),
         ctypes.c_float(undressed_threshold),
         ctypes.c_void_p(cp.cuda.get_current_stream().ptr))
     if err != 0:
@@ -702,8 +703,9 @@ def _partition_ke_for_fft(ni, pair_idx, init_ke, ke_max, precision, xctype, log)
     supmol_bas_ij_idx = _bvk_pairs_to_supmol_pairs(
         ni, pair_idx, precision, xctype)
 
+    ao_val_threshold = precision * 1e-6
     pair_ke, grid_frac_ranges, primary_atoms = _estimate_Ecut_and_grid_ranges(
-        ni, supmol_bas_ij_idx, precision, xctype)
+        ni, supmol_bas_ij_idx, precision, xctype, ao_val_threshold)
 
     atom_grid_ranges_kern = libmgrid.atom_grid_ranges
 
@@ -793,7 +795,6 @@ def _partition_ke_for_fft(ni, pair_idx, init_ke, ke_max, precision, xctype, log)
             #     Shell-pair indices contributing to the tiles in grid_tile_idx.
             #   - shl_pair_offsets:
             #     Partition the shell pairs in supmol_pair_idx by grid tile.
-            ao_val_threshold = precision * 1e-6
             buckets.append({
                 'ke_cutoff': ke_upper,
                 'mesh': np.asarray(mesh, dtype=np.int32),
