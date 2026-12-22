@@ -163,7 +163,7 @@ __device__ __forceinline__ unsigned get_smid()
     cudaFuncGetAttributes(&attr, kernel); \
     if (attr.numRegs <= 128) threads *= 2; }
 
-#ifndef MD_UNROLLED_NO_RDC
+#if defined(__CUDACC_RDC__) || defined(__HIPCC__)
 extern __constant__ Fold2Index c_i_in_fold2idx[];
 extern __constant__ Fold3Index c_i_in_fold3idx[];
 

@@ -298,6 +298,7 @@ class _VHFOpt(jk._VHFOpt):
         return ws
 
     def _get_j_1dm_compact(self, dms, log, mixed):
+        assert self.mol.omega == 0, '_get_j_1dm_compact requires omega == 0'
         mol = self.sorted_mol
         nao = mol.ao_loc[-1]
         if self._1dm_n_tot == 0:

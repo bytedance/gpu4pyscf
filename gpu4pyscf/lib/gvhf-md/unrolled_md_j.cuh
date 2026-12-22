@@ -101,22 +101,13 @@ __device__ __forceinline__ static void boys_unrolled_wscaled(
     }
 }
 
+// Full-range (omega == 0) Boys evaluation for unrolled 1-DM kernels.
 template<int M>
 __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, double p2, double q2, double rr,
-                                     double omega, double fac)
+                                     double fac)
 {
     // p2 and q2 are the inverse pair exponents.
     double inv_theta = p2 + q2;
-    // Unrolled 1-DM kernels only dispatch for omega == 0 (omega != 0 uses md_j_1dm_kernel / 4dm).
-#ifndef MD_UNROLLED_NO_RDC
-    if (omega != 0) {
-        double s = rsqrt(inv_theta);
-        boys_fn(tables, out, s*s, rr, omega, fac*s, M, 0, 1);
-        return;
-    }
-#else
-    (void)omega;
-#endif
     // Warp-uniform asymptotic far-field fast-path: when all 32 lanes satisfy
     // t = rr / (p2 + q2) > T_ASYMP_F64[M], the upper gamma tail is < 1e-16 and
     // F_n(t) * (-2*theta)^n * sqrt(theta) * fac reduces to (sqrt(pi)/2) * fac / R
@@ -586,8 +577,8 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
         // High-L Hermite path (4,0), (4,1), (5,0..4), (6,0..3): compute Boys and
         // Hermite R before loading density components, and stream dij/dkl from
         // shared memory when available to avoid holding 70-168 density registers.
-        double f[2*(M+1)], r[nf3(M)];
-        boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
+        double f[M+1], r[nf3(M)];
+        boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, fac);
         hermite_R<M>(r, f, x, y, z);
         constexpr HermiteComponents<LIJ> ij;
         constexpr HermiteComponents<LKL> kl;
@@ -616,15 +607,9 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
         }
         return;
     }
-#ifdef MD_UNROLLED_NO_RDC
     double f[M+1];
-    boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, 0.0, fac);
+    boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, fac);
     if constexpr (use_polynomial<LIJ, LKL>) {
-#else
-    double f[2*(M+1)];
-    boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
-    if (use_polynomial<LIJ, LKL> && jk.omega == 0) {
-#endif
         if (do_vij) {
             double dkl[nf3(LKL)];
             if (dkl_pre) {
