@@ -467,7 +467,38 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
         double fac, const double *tr_i, const double *tr_k, const MDBoundsInfo &bounds,
         const double *dij_pre = nullptr)
 {
-    // Each component spans all pairs in its angular group.
+    constexpr int M = LIJ + LKL;
+    constexpr int N = MD_J_TILE_THREADS;
+    if constexpr (LIJ >= 4 && !use_polynomial<LIJ, LKL>) {
+        // High-L Hermite path (4,0), (4,1), (5,0..4), (6,0..3): compute Boys and
+        // Hermite R before loading density components, and stream dij one scalar
+        // at a time to cut live register pressure and stack spills.
+        double f[2*(M+1)], r[nf3(M)];
+        boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
+        hermite_R<M>(r, f, x, y, z);
+        constexpr HermiteComponents<LIJ> ij;
+        constexpr HermiteComponents<LKL> kl;
+        double dkl[nf3(LKL)];
+#pragma unroll
+        for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
+#pragma unroll
+        for (int i = 0; i < nf3(LIJ); ++i) {
+            Component a = ij.xyz[i];
+            double di = jk.dm[ij_loc+i*bounds.npairs_ij];
+            double acc_i = 0.;
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) {
+                Component b = kl.xyz[k];
+                double s = r[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
+                if ((b.x + b.y + b.z) & 1) s = -s;
+                vj_kl[k] += s * di;
+                acc_i += s * dkl[k];
+            }
+            vj_ij[i] += acc_i;
+        }
+        return;
+    }
+    // Low/mid-L path: preload dij/dkl before boys_unrolled to overlap global load latency.
     double dij_buf[nf3(LIJ)], dkl[nf3(LKL)];
     const double *dij = dij_pre;
     if (!dij_pre) {
@@ -477,8 +508,6 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
     }
 #pragma unroll
     for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
-    constexpr int M = LIJ + LKL;
-    constexpr int N = MD_J_TILE_THREADS;
     double f[2*(M+1)], r[nf3(M)];
     boys_unrolled<M>(jk.boys, f, p2, q2, x*x+y*y+z*z, jk.omega, fac);
     if (use_polynomial<LIJ, LKL> && jk.omega == 0) {
