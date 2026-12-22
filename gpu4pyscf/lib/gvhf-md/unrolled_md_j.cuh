@@ -24,6 +24,32 @@ __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, doub
         boys_fn(tables, out, s*s, rr, omega, fac*s, M, 0, 1);
         return;
     }
+    // Warp-uniform asymptotic far-field fast-path: when all 32 lanes satisfy
+    // t = rr / (p2 + q2) > T_ASYMP_F64[M], the upper gamma tail is < 1e-16 and
+    // F_n(t) * (-2*theta)^n * sqrt(theta) * fac reduces to (sqrt(pi)/2) * fac / R
+    // scaled by -(2n-1)/R^2 with zero Boys table lookups or Horner evaluations.
+    constexpr double T_ASYMP_F64[10] = {
+        36.0, 40.0, 43.0, 46.0, 49.0, 51.0, 54.0, 56.0, 58.0, 60.0
+    };
+    if (__all_sync(~lane_mask_t(0), rr > T_ASYMP_F64[M] * inv_theta)) {
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+        double inv_r;
+        asm("rsqrt.approx.ftz.f64 %0, %1;" : "=d"(inv_r) : "d"(rr));
+        double err_r = fma(-rr, inv_r * inv_r, 1.0);
+        inv_r = fma(inv_r, err_r * fma(0.375, err_r, 0.5), inv_r);
+#else
+        double inv_r = rsqrt(rr);
+#endif
+        double inv_rr = inv_r * inv_r;
+        double val = fac * 0.88622692545275801365 * inv_r;
+        out[0] = val;
+#pragma unroll
+        for (int n = 1; n <= M; ++n) {
+            val *= -(double)(2*n - 1) * inv_rr;
+            out[n] = val;
+        }
+        return;
+    }
     double arg_inv = fmax(inv_theta, rr * (1./MD_J_BOYS_T_CAP));
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
     double sqrt_theta;
@@ -438,12 +464,17 @@ __device__ static inline void contract_hermite(T *vj_ij, T *vj_kl, const T *r,
 template<int LIJ, int LKL, int KL>
 __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, double *vj_kl,
         int ij_loc, int kl_loc, double p2, double q2, double x, double y, double z,
-        double fac, const double *tr_i, const double *tr_k, const MDBoundsInfo &bounds)
+        double fac, const double *tr_i, const double *tr_k, const MDBoundsInfo &bounds,
+        const double *dij_pre = nullptr)
 {
     // Each component spans all pairs in its angular group.
-    double dij[nf3(LIJ)], dkl[nf3(LKL)];
+    double dij_buf[nf3(LIJ)], dkl[nf3(LKL)];
+    const double *dij = dij_pre;
+    if (!dij_pre) {
 #pragma unroll
-    for (int i = 0; i < nf3(LIJ); ++i) dij[i] = jk.dm[ij_loc+i*bounds.npairs_ij];
+        for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = jk.dm[ij_loc+i*bounds.npairs_ij];
+        dij = dij_buf;
+    }
 #pragma unroll
     for (int k = 0; k < nf3(LKL); ++k) dkl[k] = jk.dm[kl_loc+k*bounds.npairs_kl];
     constexpr int M = LIJ + LKL;
@@ -481,6 +512,57 @@ __device__ static inline void reduce_kl(double *out, double *vj_kl, bool valid_k
     if constexpr (rem) {
         constexpr int k = nf3(LKL) - rem;
         reduce_row<(rem == 2 ? 2 : 4)>(out+k*component_stride, vj_kl+k, rem, valid_kl, component_stride);
+    }
+}
+
+// FP32 variant of reduce_row: performs all 16-lane shuffles in 32-bit float
+// (halving shuffle instructions and register usage) and widens once at atomicAdd.
+template<int C, int SHIFT>
+__device__ static inline void reduce_row_f32(double *out, float *values, int count, bool valid, int stride)
+{
+    setup_context();
+    constexpr int N = MD_J_TILE_THREADS;
+    constexpr int W = N/C;
+    int tx = threadIdx_x;
+#pragma unroll
+    for (int split = C/2; split > 0; split /= 2) {
+        int offset = W * split;
+        bool high = tx & offset;
+#pragma unroll
+        for (int i = 0; i < split; ++i) {
+            float a = values[i];
+            float b = values[i+split];
+            float send = high ? a : b;
+#ifdef USE_SYCL
+            float other = sycl::permute_group_by_xor(item.get_sub_group(), send, offset);
+#else
+            float other = __shfl_xor_sync(~lane_mask_t(0), send, offset, N);
+#endif
+            values[i] = (high ? b : a) + other;
+        }
+    }
+    float v = values[0];
+    for (int offset = W/2; offset > 0; offset /= 2) {
+        v += __shfl_down_sync(~lane_mask_t(0), v, offset, W);
+    }
+    if (valid && tx % W == 0 && tx/W < count) {
+        constexpr double unscale = 1.0 / double(1U << SHIFT);
+        atomicAdd(out+stride*(tx/W), (double)v * unscale);
+    }
+}
+
+template<int LKL, int SHIFT>
+__device__ static inline void reduce_kl_f32(double *out, float *vj_kl, bool valid_kl, int component_stride)
+{
+    constexpr int C = LKL >= 3 ? 16 : LKL == 2 ? 8 : LKL ? 4 : 1;
+#pragma unroll
+    for (int k = 0; k+C <= nf3(LKL); k += C) {
+        reduce_row_f32<C, SHIFT>(out+k*component_stride, vj_kl+k, C, valid_kl, component_stride);
+    }
+    constexpr int rem = nf3(LKL) % C;
+    if constexpr (rem) {
+        constexpr int k = nf3(LKL) - rem;
+        reduce_row_f32<(rem == 2 ? 2 : 4), SHIFT>(out+k*component_stride, vj_kl+k, rem, valid_kl, component_stride);
     }
 }
 

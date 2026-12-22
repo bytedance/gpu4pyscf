@@ -14,6 +14,24 @@ template<int M>
 __device__ static inline void boys_fp32(const BoysTaylor &table, float *f, float p2, float q2,
                                         float rr, float fac)
 {
+    // Warp-uniform asymptotic far-field fast-path (err < 1e-8, well below FP32 eps).
+    // Guard rr > 1e-2 for M >= 5 to prevent FP32 overflow in inv_rr^M * scale.
+    constexpr float T_ASYMP_F32[10] = {
+        17.f, 20.f, 23.f, 25.f, 28.f, 30.f, 32.f, 34.f, 36.f, 38.f
+    };
+    if (__all_sync(~lane_mask_t(0), rr > T_ASYMP_F32[M] * (p2 + q2) && (M <= 4 || rr > 1e-2f))) {
+        constexpr float scale = float(1U << fp32_boys_shift(M));
+        float inv_r = rsqrtf(rr);
+        float inv_rr = inv_r * inv_r;
+        float val = (fac * (0.886226925452758f * scale)) * inv_r;
+        f[0] = val;
+#pragma unroll
+        for (int n = 1; n <= M; ++n) {
+            val *= -(float)(2*n - 1) * inv_rr;
+            f[n] = val;
+        }
+        return;
+    }
     float st = rsqrtf(fmaxf(p2 + q2, rr*(1.f/float(MD_J_BOYS_T_CAP))));
     float theta = st*st;
     float t = rr*theta;
@@ -178,16 +196,17 @@ static constexpr int fp64_pair_slots = supports_ffloat<LIJ, LKL> ? 7 : 5;
 // 0-2             128              128
 // 3-4             255              128
 // 5-9             255              255
-__host__ __device__ static constexpr int register_limit(int order, bool fp32_only)
+__host__ __device__ static constexpr int register_limit(int lij, int lkl, bool fp32_only)
 {
+    int order = lij + lkl;
     if (order <= 2) return 128;
-    if (fp32_only && order <= 4) return 128;
+    if (fp32_only && (order <= 4 || (lij <= 3 && lkl <= 3))) return 128;
     return 255;
 }
 
 template<int LIJ, int LKL, int TILEY, bool FP32_ONLY>
 #if CUDA_VERSION >= 12040
-__global__ __maxnreg__(register_limit(LIJ + LKL, FP32_ONLY)) static
+__global__ __maxnreg__(register_limit(LIJ, LKL, FP32_ONLY)) static
 #else
 __global__ static
 #endif
@@ -266,14 +285,19 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
             oz = bounds.pdata_ij[(size_t)2 * bounds.npairs_ij + ij0];
         }
     }
+    double2 *Rq2 = reinterpret_cast<double2 *>(Rq);
     for (int i = tid; i < KL; i += N*N) {
         if (active & (Mask(1) << (i/N))) {
             if constexpr (FP32_ONLY) {
+                // H28: Pack the 4 doubles of each kl pair into 2 contiguous double2s for LDS.128.
+                double tmp[4];
                 if (bounds.pdata_kl) {
-                    stage_single_soa(Rq+i, KL, bounds.pdata_kl, bounds.npairs_kl, kl0+i, ox, oy, oz, 1.);
+                    stage_single_soa(tmp, 1, bounds.pdata_kl, bounds.npairs_kl, kl0+i, ox, oy, oz, 1.);
                 } else {
-                    stage_single(Rq+i, KL, gk, kl0+i, gi+ij0*5, 1.);
+                    stage_single(tmp, 1, gk, kl0+i, gi+ij0*5, 1.);
                 }
+                Rq2[2*i + 0] = make_double2(tmp[0], tmp[1]);
+                Rq2[2*i + 1] = make_double2(tmp[2], tmp[3]);
             } else {
                 if (bounds.pdata_kl) {
                     stage_pair_soa(Rq+i, KL, bounds.pdata_kl, bounds.npairs_kl, kl0+i);
@@ -320,21 +344,27 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
         for (int i = 0; i < nf3(LIJ); ++i)
             dij0[i] = dens[ij_loc+i*bounds.npairs_ij].hi;
     }
-    double vj_ij[nf3(LIJ)] = {};
-    // Pack short kl vectors across batches to keep more shuffle lanes busy.
-    // Each lane retains the output address for the component it owns.
-    //
-    // LKL   When to pack          Components x batches   row_width
-    // ---   -------------------   ---------------------   ---------
-    // 0     Both launches                1 x 4                4
-    // 1     FP32_ONLY or LIJ<=2          4 x 2                8
-    // All other cases go directly to reduce_kl, one batch at a time.
+    // In FP32_ONLY, accumulate directly in 32-bit float across batches (halving
+    // accumulator register pressure and avoiding inner-loop FP64 DADD/widen).
+    constexpr int shift_f32 = fp32_boys_shift(M);
+    float vj_ij_f[FP32_ONLY ? nf3(LIJ) : 1] = {};
+    double vj_ij[FP32_ONLY ? 1 : nf3(LIJ)] = {};
     constexpr int row_width = LKL == 1 ? 8 : 4;
-    double rows[row_width] = {};
+    float rows_f[FP32_ONLY ? row_width : 1] = {};
+    double rows[FP32_ONLY ? 1 : row_width] = {};
     int row = 0, dst = -1;
     __syncthreads();
-    // A second level of unrolling duplicates the entire angular kernel
-    // for each surviving batch and can spill the per-thread sums.
+    // H28: Keep Rp in registers across all kl batches in FP32_ONLY.
+    double rp_x = 0., rp_y = 0., rp_z = 0.;
+    float rp_p2 = 0.f, rp_p3 = 0.f;
+    if constexpr (FP32_ONLY) {
+        rp_x = Rp[tx];
+        rp_y = Rp[tx+N];
+        rp_z = Rp[tx+2*N];
+        double rp3 = Rp[tx+3*N];
+        rp_p2 = __int_as_float(__double2hiint(rp3));
+        rp_p3 = __int_as_float(__double2loint(rp3));
+    }
 #pragma unroll 1
     for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1, ffloat_mask >>= 1) {
         if (!(active & 1)) continue;
@@ -343,59 +373,26 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
         bool valid_kl = task_kl < bounds.npairs_kl;
         int kl_loc = bounds.pair_kl_loc[0] + (valid_kl ? task_kl : kl0);
         int j = batch*N + ty;
-        // When both sides use the same pair list, each quartet updates
-        // both outputs. Apply the same symmetry factor in all precisions.
-        //
-        // Pair indices       Factor   Reason
-        // ----------------   ------   ---------------------------------
-        // task_ij < task_kl     0     Handled by the transposed quartet
-        // task_ij = task_kl    1/2    Both updates reach the same pair
-        // task_ij > task_kl     1     Keep both updates
-        double fac = 0.;
-        float fp32_fac = 0.f;
-        if constexpr (FP32_ONLY) {
-            fp32_fac = __int_as_float(__double2loint(Rp[tx+3*N])) *
-                       __int_as_float(__double2loint(Rq[j+3*KL]));
-            if (same && task_ij <= task_kl) fp32_fac *= task_ij < task_kl ? 0.f : .5f;
-        } else if (!enable_ffloat || !(ffloat_mask & 1)) {
-            fac = Rp[tx+4*N] * Rq[j+4*KL];
-            if (same) {
-                if (task_ij == task_kl) fac *= .5;
-                else if (task_ij < task_kl) fac = 0.;
-            }
-        }
-        double x = Rp[tx] - Rq[j];
-        double y = Rp[tx+N] - Rq[j+KL];
-        double z = Rp[tx+2*N] - Rq[j+2*KL];
-        double vj_kl[(nf3(LKL)+3)/4*4] = {};
-        // For short dots, forming the source polynomial can cost more than
-        // it saves. The crossover depends on the arithmetic used for the dot.
-        // Hermite forms R first. Polynomial contracts the source density first.
-        //
-        // LIJ    LKL    Plain FP32   ffloat        FP64
-        // ----   ----   ----------   -----------   ----------
-        // 1-2    1      Hermite      Hermite       Polynomial
-        // 2      2      Hermite      Polynomial    Polynomial
-        // 3-4    2-4    Polynomial   Polynomial    Polynomial
-        // All other     Hermite      Hermite       Hermite
-        // The ffloat column applies only where supports_ffloat is true.
         constexpr bool polynomial = use_polynomial<LIJ, LKL>;
         if constexpr (FP32_ONLY) {
-            float xx = center_difference(Rp[tx], Rq[j]);
-            float yy = center_difference(Rp[tx+N], Rq[j+KL]);
-            float zz = center_difference(Rp[tx+2*N], Rq[j+2*KL]);
+            double2 q01 = Rq2[2*j + 0];
+            double2 q23 = Rq2[2*j + 1];
+            float fp32_fac = rp_p3 * __int_as_float(__double2loint(q23.y));
+            if (same && task_ij <= task_kl) fp32_fac *= task_ij < task_kl ? 0.f : .5f;
+            float xx = center_difference(rp_x, q01.x);
+            float yy = center_difference(rp_y, q01.y);
+            float zz = center_difference(rp_z, q23.x);
             float ff[M+1];
-            float p2 = __int_as_float(__double2hiint(Rp[tx+3*N]));
-            float q2 = __int_as_float(__double2hiint(Rq[j+3*KL]));
-            boys_fp32<M>(jk.boys[M], ff, p2, q2, xx*xx+yy*yy+zz*zz, fp32_fac);
-            float vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
+            float q2 = __int_as_float(__double2hiint(q23.y));
+            boys_fp32<M>(jk.boys[M], ff, rp_p2, q2, xx*xx+yy*yy+zz*zz, fp32_fac);
+            float vkl[(nf3(LKL)+3)/4*4] = {};
             if constexpr (polynomial && LIJ >= 3 && LKL >= 2) {
                 float dij[nf3(LIJ)], dkl[nf3(LKL)];
 #pragma unroll
                 for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i*bounds.npairs_ij].hi;
 #pragma unroll
                 for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc+k*bounds.npairs_kl].hi;
-                contract_polynomial<LKL, LIJ>(vij, dkl, ff, -xx, -yy, -zz);
+                contract_polynomial<LKL, LIJ>(vj_ij_f, dkl, ff, -xx, -yy, -zz);
                 contract_polynomial<LIJ, LKL>(vkl, dij, ff, xx, yy, zz);
             } else {
                 float rf[nf3(M)];
@@ -409,80 +406,128 @@ void md_j_mixed_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
                         float s = rf[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
                         if ((b.x + b.y + b.z) & 1) s = -s;
                         vkl[k] += s * (reuse ? dij0[i] : dens[ij_loc+i*bounds.npairs_ij].hi);
-                        vij[i] += s * dens[kl_loc+k*bounds.npairs_kl].hi;
+                        vj_ij_f[i] += s * dens[kl_loc+k*bounds.npairs_kl].hi;
                     }
                 }
             }
-            constexpr int shift = fp32_boys_shift(M);
+            if constexpr (LKL == 0 || LKL == 1) {
+                constexpr int components = LKL == 1 ? 4 : 1;
+                constexpr int vectors = row_width / components;
 #pragma unroll
-            for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_float<shift>(vij[i]);
+                for (int k = 0; k < vectors; ++k) {
+                    if (row == k) {
 #pragma unroll
-            for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_float<shift>(vkl[k]);
-        } else if (enable_ffloat && (ffloat_mask & 1)) {
-            ffloat fs[M+1];
-            ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
-            ffloat a, b, p, q;
-            get_powers(Rp+tx, N, a, p);
-            get_powers(Rq+j, KL, b, q);
-            ffloat scale = ffloat_mul_normalized(p, q);
-            float weight = ffloat_boys_scale<M>;
-            if (same && task_ij <= task_kl) weight *= task_ij < task_kl ? 0.f : .5f;
-            scale = {scale.hi*weight, scale.lo*weight};
-            boys_ffloat<M>(jk.boys[M], fs, ffloat_add(a, b), ffloat_norm2(xx,yy,zz), scale);
-            ffloat vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
-            ffloat dij[nf3(LIJ)], dkl[nf3(LKL)];
-#pragma unroll
-            for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i*bounds.npairs_ij];
-#pragma unroll
-            for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc+k*bounds.npairs_kl];
-            // With a linear kl pair, each ij output needs only four terms.
-            // Polynomial setup cost outweighed the savings for 3+1 and 4+1.
-            if constexpr (polynomial && LKL >= 2) {
-                contract_polynomial<LKL, LIJ>(vij, dkl, fs, -xx, -yy, -zz);
-                contract_polynomial<LIJ, LKL>(vkl, dij, fs, xx, yy, zz);
+                        for (int v = 0; v < components; ++v)
+                            rows_f[k*components+v] = vkl[v];
+                    }
+                }
+                if (tx / (N/vectors) == row) {
+                    int k = tx / (N/row_width) % components;
+                    dst = valid_kl ? kl_loc + k*bounds.npairs_kl : -1;
+                }
+                if (++row == vectors || active == 1) {
+                    reduce_row_f32<row_width, shift_f32>(jk.vj+(dst >= 0 ? dst : 0), rows_f, row_width, dst >= 0, 0);
+                    row = 0;
+                    dst = -1;
+                }
             } else {
-                ffloat rs[nf3(M)];
-                hermite_R<M>(rs, fs, xx, yy, zz);
-                contract_hermite<LIJ, LKL>(vij, vkl, rs, dij, dkl);
+                reduce_kl_f32<LKL, shift_f32>(jk.vj+kl_loc, vkl, valid_kl, bounds.npairs_kl);
             }
-#pragma unroll
-            for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_contraction<LIJ, LKL>(vij[i]);
-#pragma unroll
-            for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_contraction<LIJ, LKL>(vkl[k]);
         } else {
-            contract_fp64<LIJ, LKL, KL>(jk, vj_ij, vj_kl, ij_loc, kl_loc,
-                    Rp[tx+3*N], Rq[j+3*KL], x, y, z, fac, tr_i+tx, tr_k+j, bounds);
-        }
-        // Buffering eight doubles for LKL=1 competes with the larger
-        // ffloat/FP64 ij accumulators above order 2. Reduce those batches
-        // individually, as we do for longer kl vectors.
-        if (LKL == 0 || (LKL == 1 && (FP32_ONLY || LIJ <= 2))) {
-            constexpr int components = LKL == 1 ? 4 : 1;
-            constexpr int vectors = row_width / components;
-#pragma unroll
-            for (int k = 0; k < vectors; ++k) {
-                if (row == k) {
-#pragma unroll
-                    for (int v = 0; v < components; ++v)
-                        rows[k*components+v] = vj_kl[v];
+            double fac = 0.;
+            if (!enable_ffloat || !(ffloat_mask & 1)) {
+                fac = Rp[tx+4*N] * Rq[j+4*KL];
+                if (same) {
+                    if (task_ij == task_kl) fac *= .5;
+                    else if (task_ij < task_kl) fac = 0.;
                 }
             }
-            if (tx / (N/vectors) == row) {
-                int k = tx / (N/row_width) % components;
-                dst = valid_kl ? kl_loc + k*bounds.npairs_kl : -1;
+            double x = Rp[tx] - Rq[j];
+            double y = Rp[tx+N] - Rq[j+KL];
+            double z = Rp[tx+2*N] - Rq[j+2*KL];
+            double vj_kl[(nf3(LKL)+3)/4*4] = {};
+            if (enable_ffloat && (ffloat_mask & 1)) {
+                ffloat fs[M+1];
+                ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
+                ffloat a, b, p, q;
+                get_powers(Rp+tx, N, a, p);
+                get_powers(Rq+j, KL, b, q);
+                ffloat scale = ffloat_mul_normalized(p, q);
+                float weight = ffloat_boys_scale<M>;
+                if (same && task_ij <= task_kl) weight *= task_ij < task_kl ? 0.f : .5f;
+                scale = {scale.hi*weight, scale.lo*weight};
+                boys_ffloat<M>(jk.boys[M], fs, ffloat_add(a, b), ffloat_norm2(xx,yy,zz), scale);
+                ffloat vij[nf3(LIJ)] = {}, vkl[nf3(LKL)] = {};
+                ffloat dij[nf3(LIJ)], dkl[nf3(LKL)];
+#pragma unroll
+                for (int i = 0; i < nf3(LIJ); ++i) dij[i] = dens[ij_loc+i*bounds.npairs_ij];
+#pragma unroll
+                for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dens[kl_loc+k*bounds.npairs_kl];
+                if constexpr (polynomial && LKL >= 2) {
+                    contract_polynomial<LKL, LIJ>(vij, dkl, fs, -xx, -yy, -zz);
+                    contract_polynomial<LIJ, LKL>(vkl, dij, fs, xx, yy, zz);
+                } else {
+                    ffloat rs[nf3(M)];
+                    hermite_R<M>(rs, fs, xx, yy, zz);
+                    contract_hermite<LIJ, LKL>(vij, vkl, rs, dij, dkl);
+                }
+#pragma unroll
+                for (int i = 0; i < nf3(LIJ); ++i) vj_ij[i] += widen_contraction<LIJ, LKL>(vij[i]);
+#pragma unroll
+                for (int k = 0; k < nf3(LKL); ++k) vj_kl[k] = widen_contraction<LIJ, LKL>(vkl[k]);
+            } else {
+                contract_fp64<LIJ, LKL, KL>(jk, vj_ij, vj_kl, ij_loc, kl_loc,
+                        Rp[tx+3*N], Rq[j+3*KL], x, y, z, fac, tr_i+tx, tr_k+j, bounds);
             }
-            // active shifts right after each batch. A mask of 1 means
-            // this is the last live batch, so flush even a partial row.
-            if (++row == vectors || active == 1) {
-                reduce_row<row_width>(jk.vj+(dst >= 0 ? dst : 0), rows, row_width, dst >= 0, 0);
-                row = 0;
-                dst = -1;
+            if (LKL == 0 || (LKL == 1 && LIJ <= 2)) {
+                constexpr int components = LKL == 1 ? 4 : 1;
+                constexpr int vectors = row_width / components;
+#pragma unroll
+                for (int k = 0; k < vectors; ++k) {
+                    if (row == k) {
+#pragma unroll
+                        for (int v = 0; v < components; ++v)
+                            rows[k*components+v] = vj_kl[v];
+                    }
+                }
+                if (tx / (N/vectors) == row) {
+                    int k = tx / (N/row_width) % components;
+                    dst = valid_kl ? kl_loc + k*bounds.npairs_kl : -1;
+                }
+                if (++row == vectors || active == 1) {
+                    reduce_row<row_width>(jk.vj+(dst >= 0 ? dst : 0), rows, row_width, dst >= 0, 0);
+                    row = 0;
+                    dst = -1;
+                }
+            } else {
+                reduce_kl<LKL>(jk.vj+kl_loc, vj_kl, valid_kl, bounds.npairs_kl);
             }
-        } else {
-            reduce_kl<LKL>(jk.vj+kl_loc, vj_kl, valid_kl, bounds.npairs_kl);
         }
     }
-    reduce_ij<LIJ>(jk, bounds, Rq, vj_ij, ij0, tx, ty);
+    if constexpr (FP32_ONLY) {
+        // Transpose float accumulators through shared memory and reduce in float, widening once at atomicAdd.
+        constexpr int B = ij_reduction_width[LIJ];
+        bool valid = ij0+ty < bounds.npairs_ij;
+        int loc = bounds.pair_ij_loc[0] + (valid ? ij0+ty : ij0);
+        float *sbuf = reinterpret_cast<float *>(Rq);
+#pragma unroll
+        for (int i = 0; i < nf3(LIJ); i += B) {
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < B && i+j < nf3(LIJ); ++j) {
+                sbuf[ty*N+(tx^ty)+j*N*N] = vj_ij_f[i+j];
+            }
+            __syncthreads();
+            float v[B] = {};
+#pragma unroll
+            for (int j = 0; j < B && i+j < nf3(LIJ); ++j) {
+                v[j] = sbuf[tx*N+(tx^ty)+j*N*N];
+            }
+            reduce_row_f32<B, shift_f32>(jk.vj+loc+i*bounds.npairs_ij, v, nf3(LIJ)-i, valid, bounds.npairs_ij);
+        }
+    } else {
+        reduce_ij<LIJ>(jk, bounds, Rq, vj_ij, ij0, tx, ty);
+    }
 }
 
 // Reuse ij data across many cheap low-order batches and distribute
