@@ -138,10 +138,10 @@ class _VHFOpt(jk._VHFOpt):
         self.pair_loc = cp.asarray(pair_loc)
         self.dm_xyz_size = int(pair_loc[-1])
         norms = _ao_norm(mol)
-        # Reserve 20% of j_tol for screening: preserve contraction amplification
-        # norms.max()**2 while scaling pair accumulation statistically as sqrt(nao)
-        # (with a floor of 8 for coincident small-basis sums).
-        self._log_cutoff = math.log(.2 * self.j_tol / (max(8.0, math.sqrt(mol.nao)) * norms.max()**2))
+        # Statistical L2 screening bound: preserve contraction amplification
+        # norms.max()**2 while scaling inter-atomic pair accumulation as sqrt(nao),
+        # with a floor of 40 for coherent same-atom shell-pair sums.
+        self._log_cutoff = math.log(self.j_tol / (max(40.0, math.sqrt(mol.nao)) * norms.max()**2))
         self._low_pairs = sum(n for (i, j), n in zip(self.bas_pair_cache, counts) if i <= 2)
         pairs, qs = zip(*self.bas_pair_cache.values())
         flat = cp.concatenate(pairs).astype(cp.int32, copy=False)
@@ -426,7 +426,7 @@ class _VHFOpt(jk._VHFOpt):
             nf3kl = (lkl + 1) * (lkl + 2) * (lkl + 3) // 6
             work = (m_ij * m_kl) * (nf3ij * nf3kl + 4) * (0.5 if lij == lkl else 1.0)
             use_mixed = 1 if (mixed and lij <= 6 and lkl <= 4 and lij + lkl <= 9 and pb_ptr != 0) else 0
-            s0, s1, s2, s3, s4, s5 = (0, 0, 0, 0, 0, 0) if lij <= 6 else _md_j_engine_quartets_scheme((lij, 0, lkl, 0), n_dm=1)
+            s0, s1, s2, s3, s4, s5 = (0, 0, 0, 0, 0, 0) if (lij <= 6 and lij + lkl < 10) else _md_j_engine_quartets_scheme((lij, 0, lkl, 0), n_dm=1)
             task_rows.append((work, (lij, lkl, m_ij, m_kl, p_ij, p_kl, h_ij, h_kl, t_ij, t_kl, use_mixed, s0, s1, s2, s3, s4, s5)))
         if task_rows:
             task_rows.sort(key=lambda x: x[0], reverse=True)

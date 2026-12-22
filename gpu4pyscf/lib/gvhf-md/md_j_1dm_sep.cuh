@@ -4,93 +4,6 @@
 
 namespace md_sep1d {
 
-// Pure register-indexed FP64 Boys evaluation for omega == 0 up to M = 12 (0 local memory!).
-template<int M>
-__device__ __forceinline__ static void boys_omega0_f64(
-    const BoysTaylor *tables, double (&out)[M + 1], double p2, double q2, double rr, double fac)
-{
-    double inv_theta = p2 + q2;
-    constexpr double T_ASYMP_F64[13] = {
-        36.0, 40.0, 43.0, 46.0, 49.0, 51.0, 54.0, 56.0, 58.0, 60.0, 62.0, 64.0, 66.0
-    };
-    if (__all_sync(~lane_mask_t(0), rr > T_ASYMP_F64[M] * inv_theta)) {
-#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
-        double inv_r;
-        asm("rsqrt.approx.ftz.f64 %0, %1;" : "=d"(inv_r) : "d"(rr));
-        double err_r = fma(-rr, inv_r * inv_r, 1.0);
-        inv_r = fma(inv_r, err_r * fma(0.375, err_r, 0.5), inv_r);
-#else
-        double inv_r = rsqrt(rr);
-#endif
-        double inv_rr = inv_r * inv_r;
-        double val = fac * 0.88622692545275801365 * inv_r;
-        out[0] = val;
-#pragma unroll
-        for (int n = 1; n <= M; ++n) {
-            val *= -(double)(2 * n - 1) * inv_rr;
-            out[n] = val;
-        }
-        return;
-    }
-    constexpr double t_cap = (M <= 9 ? 60.0 : double(44 + 2 * M)) - 1.0 / 64.0;
-    double arg_inv = fmax(inv_theta, rr * (1.0 / t_cap));
-#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
-    double sqrt_theta;
-    asm("rsqrt.approx.ftz.f64 %0, %1;" : "=d"(sqrt_theta) : "d"(arg_inv));
-    double err_r = fma(-arg_inv, sqrt_theta * sqrt_theta, 1.0);
-    sqrt_theta = fma(sqrt_theta, err_r * fma(0.375, err_r, 0.5), sqrt_theta);
-#else
-    double sqrt_theta = rsqrt(arg_inv);
-#endif
-    double theta = sqrt_theta * sqrt_theta;
-    double t = theta * rr;
-    {
-        const BoysTaylor &table = tables[M];
-        int bi = (int)(32.0 * t);
-        double h = (bi * 0.03125f + 0.015625f) - t;
-        constexpr double coeff[7] = {
-            1.0, 1.0, 0.5, 1.0 / 6.0, 1.0 / 24.0, 1.0 / 120.0, 1.0 / 720.0
-        };
-#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
-        float4 tail4 = __ldg(reinterpret_cast<const float4 *>(&table.tail[bi]));
-        float fh = tail4.y + (float)h * (tail4.z + (float)h * tail4.w);
-        float eh = (float)coeff[4] + (float)h * ((float)coeff[5] + (float)h * (float)coeff[6]);
-        double fv = fh;
-        double ev = eh;
-#pragma unroll
-        for (int n = 3; n >= 0; --n) {
-            fv = __ldg(&table.c[n][bi]) + h * fv;
-            ev = coeff[n] + h * ev;
-        }
-        ev *= __ldg(&table.exp_half[bi]);
-#else
-        auto tail = table.tail[bi];
-        float fh = tail.c[1] + (float)h * (tail.c[2] + (float)h * tail.c[3]);
-        float eh = (float)coeff[4] + (float)h * ((float)coeff[5] + (float)h * (float)coeff[6]);
-        double fv = fh;
-        double ev = eh;
-#pragma unroll
-        for (int n = 3; n >= 0; --n) {
-            fv = table.c[n][bi] + h * fv;
-            ev = coeff[n] + h * ev;
-        }
-        ev *= table.exp_half[bi];
-#endif
-        out[M] = fv;
-#pragma unroll
-        for (int n = M - 1; n >= 0; --n) {
-            fv = fma(t, fv, ev) * (1.0 / (n + 0.5));
-            out[n] = fv;
-        }
-    }
-    fac *= sqrt_theta;
-#pragma unroll
-    for (int n = 0; n <= M; ++n) {
-        out[n] *= fac;
-        fac *= -2.0 * theta;
-    }
-}
-
 template <int I, int END, typename Fn>
 __device__ __forceinline__ static void static_for(Fn &&fn)
 {
@@ -262,7 +175,7 @@ __device__ __forceinline__ static void contract_sep1d_f32(
     });
 }
 
-// Two-pass zero-spill FP32 slices for (5,3), (5,4), (6,3):
+// Two-pass zero-spill FP32 slices for (5,3), (5,4), (6,3) (M = 8, 9 < 10):
 template <int L, int K, int E_MIN_SLICE, int E_MAX_SLICE, int K_START, int K_LEN>
 __device__ __forceinline__ static void pass1_slice_sep1d_f32(
     float *vkl_slice,

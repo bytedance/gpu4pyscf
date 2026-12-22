@@ -1,11 +1,11 @@
 #include "gvhf-md/md_j_1dm_sep.cuh"
 
-// Zero-spill 1D-Hermite separable FP64 kernels for high-L s,p,d,f pairs:
-// covers (5,2..5) and (6,2..6) including (6,4), (5,5), (6,5), (6,6) up to M=12,
-// with independent directional Pass 1 (ij->kl) and Pass 2 (kl->ij) tile masks (H31).
+// Zero-spill 1D-Hermite separable FP64 kernels for high-L s,p,d,f pairs with M < 10:
+// covers (5,2), (5,3), (5,4), (6,2), (6,3) (omega == 0 only),
+// with H30 pair weight factoring, H20/H33 __ldg Boys loads, and H31 directional Pass 1/Pass 2 gating.
 template<int LIJ, int LKL, int TILEY>
 #if CUDA_VERSION >= 12040
-__global__ __maxnreg__(168) static
+__global__ __maxnreg__(255) static
 #else
 __global__ static
 #endif
@@ -15,6 +15,7 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                          const double *gi, const double *gk, int rt_tilex)
 {
     static_assert(TILEY <= 32, "TILEY must fit in 32-bit ballot mask");
+    static_assert(LIJ + LKL < 10, "md_j_sep_f64_kernel supports M < 10");
     setup_context();
     constexpr int M = LIJ + LKL;
     constexpr int N = MD_J_TILE_THREADS;
@@ -38,7 +39,8 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 
     DYNAMIC_SHARED_PTR(double, shm);
     double2 *Rq2 = reinterpret_cast<double2 *>(shm);
-    double *dkl_sh = shm + 6 * KL;
+    double *sh_w_kl = shm + 4 * KL;
+    double *dkl_sh = sh_w_kl + KL;
     double *vj_kl_sh = dkl_sh + nf3(LKL) * KL;
     double *meta_base = vj_kl_sh + nf3(LKL) * VJ_STRIDE;
     uint32_t *sh_kl_mask = reinterpret_cast<uint32_t *>(meta_base);
@@ -135,24 +137,25 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                     v3 = bounds.pdata_kl[(size_t)3 * bounds.npairs_kl + idx_kl];
                     v4 = bounds.pdata_kl[(size_t)4 * bounds.npairs_kl + idx_kl];
                 } else {
-                    v0 = v1 = v2 = 2e5; v3 = 1.; v4 = 0.;
+                    v0 = v1 = v2 = 1e4; v3 = 1.; v4 = 0.;
                 }
             } else if (gk) {
                 const double *src = gk + idx_kl / 16 * 80 + idx_kl % 16;
-                v0 = src[0]; v1 = src[16]; v2 = src[32]; v3 = src[48]; v4 = src[64];
+                v0 = src[0]; v1 = src[16]; v2 = src[32]; v3 = src[48]; v4 = valid_kl ? src[64] : 0.;
             } else {
                 double tmp[5];
                 cache_pair_data(tmp, 1, envs, bounds.pair_kl_mapping, idx_kl, bounds.npairs_kl);
-                v0 = tmp[0]; v1 = tmp[1]; v2 = tmp[2]; v3 = tmp[3]; v4 = tmp[4];
+                v0 = tmp[0]; v1 = tmp[1]; v2 = tmp[2]; v3 = tmp[3]; v4 = valid_kl ? tmp[4] : 0.;
             }
-            Rq2[3 * i + 0] = make_double2(v0, v1);
-            Rq2[3 * i + 1] = make_double2(v2, v3);
-            Rq2[3 * i + 2] = make_double2(v4, 0.);
+            Rq2[2 * i + 0] = make_double2(v0, v1);
+            Rq2[2 * i + 1] = make_double2(v2, v3);
+            double w_kl = valid_kl ? (MD_PI_32 * v4) : 0.;
+            sh_w_kl[i] = w_kl;
             int kl_loc = kl_base + (valid_kl ? idx_kl : kl0);
 #pragma unroll
             for (int k = 0; k < nf3(LKL); ++k) {
                 Component b = kl_comp.xyz[k];
-                double dk = valid_kl ? jk.dm[kl_loc + k * bounds.npairs_kl] : 0.;
+                double dk = valid_kl ? (w_kl * jk.dm[kl_loc + k * bounds.npairs_kl]) : 0.;
                 dkl_sh[k * KL + i] = ((b.x + b.y + b.z) & 1) ? -dk : dk;
                 vj_kl_sh[k * VJ_STRIDE + i] = 0.;
             }
@@ -176,7 +179,7 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 #pragma unroll
                     for (int s = 0; s < 5; ++s) Rp[tx + s * N] = bounds.pdata_ij[(size_t)s * bounds.npairs_ij + task_ij];
                 } else {
-                    Rp[tx] = Rp[tx + N] = Rp[tx + 2 * N] = 2e5;
+                    Rp[tx] = Rp[tx + N] = Rp[tx + 2 * N] = 1e4;
                     Rp[tx + 3 * N] = 1.;
                     Rp[tx + 4 * N] = 0.;
                 }
@@ -184,17 +187,21 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 const double *src = gi + task_ij / 16 * 80 + task_ij % 16;
 #pragma unroll
                 for (int s = 0; s < 5; ++s) Rp[tx + s * N] = src[s * 16];
+                if (!valid_ij) Rp[tx + 4 * N] = 0.;
             } else {
                 cache_pair_data(Rp + tx, N, envs, bounds.pair_ij_mapping, task_ij, bounds.npairs_ij);
+                if (!valid_ij) Rp[tx + 4 * N] = 0.;
             }
-            Rp[tx + 4 * N] *= PI_FAC;
+            Rp[tx + 4 * N] *= MD_PI_32;
         }
+        __syncthreads();
+
         double *dij_sh = scratch;
         for (int idx = tid; idx < nf3(LIJ) * N; idx += N * N) {
             int c = idx / N;
             int p = idx % N;
             int p_ij = ij0 + p;
-            dij_sh[idx] = (vkl_m_ti != 0u && p_ij < bounds.npairs_ij) ? jk.dm[ij_base + p_ij + c * bounds.npairs_ij] : 0.;
+            dij_sh[idx] = (vkl_m_ti != 0u && p_ij < bounds.npairs_ij) ? (Rp[p + 4 * N] * jk.dm[ij_base + p_ij + c * bounds.npairs_ij]) : 0.;
         }
         __syncthreads();
 
@@ -205,19 +212,18 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 if (!(active & 1u)) continue;
                 int task_kl = kl0 + batch * N + ty;
                 int j = batch * N + ty;
-                double2 q01 = Rq2[3 * j + 0];
-                double2 q23 = Rq2[3 * j + 1];
-                double q4 = Rq2[3 * j + 2].x;
-                double fac = Rp[tx + 4 * N] * q4;
+                double2 q01 = Rq2[2 * j + 0];
+                double2 q23 = Rq2[2 * j + 1];
+                double sym_fac = (valid_ij && task_kl < bounds.npairs_kl) ? 1.0 : 0.0;
                 if (same) {
-                    if (task_ij == task_kl) fac *= .5;
-                    else if (task_ij < task_kl) fac = 0.;
+                    if (task_ij == task_kl) sym_fac *= .5;
+                    else if (task_ij < task_kl) sym_fac = 0.;
                 }
                 double x = Rp[tx] - q01.x;
                 double y = Rp[tx + N] - q01.y;
                 double z = Rp[tx + 2 * N] - q23.x;
                 double f[M + 1];
-                md_sep1d::boys_omega0_f64<M>(jk.boys, f, Rp[tx + 3 * N], q23.y, x * x + y * y + z * z, fac);
+                boys_unrolled_wscaled<M>(jk.boys, f, Rp[tx + 3 * N], q23.y, x * x + y * y + z * z, sym_fac);
                 if constexpr (LKL == 2) {
                     md_sep1d::pass1_slice_sep1d_f64<LIJ, 2, 0, 2,  0, 10>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
                 } else if constexpr (LKL == 3) {
@@ -225,72 +231,62 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 } else if constexpr (LKL == 4) {
                     md_sep1d::pass1_slice_sep1d_f64<LIJ, 4, 0, 0,  0, 15>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
                     md_sep1d::pass1_slice_sep1d_f64<LIJ, 4, 1, 4, 15, 20>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                } else if constexpr (LKL == 5) {
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 5, 0, 0,  0, 21>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 5, 1, 1, 21, 15>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 5, 2, 5, 36, 20>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                } else if constexpr (LKL == 6) {
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 6, 0, 0,  0, 13>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 6, 0, 0, 13, 15>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 6, 1, 1, 28, 21>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 6, 2, 2, 49, 15>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 6, 3, 6, 64, 20>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
                 }
             }
         }
         __syncthreads();
 
-        auto run_pass2 = [&](auto tmin_ic, auto tmax_ic, auto istart_ic, auto ilen_ic) {
-            constexpr int T_MIN_S = decltype(tmin_ic)::value;
-            constexpr int T_MAX_S = decltype(tmax_ic)::value;
-            constexpr int I_START_S = decltype(istart_ic)::value;
-            constexpr int I_LEN_S = decltype(ilen_ic)::value;
-            double vij[I_LEN_S] = {};
-            uint32_t active = vij_m_ti;
-#pragma unroll 1
-            for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1) {
-                if (!(active & 1u)) continue;
-                int task_kl = kl0 + batch * N + ty;
-                int j = batch * N + ty;
-                double2 q01 = Rq2[3 * j + 0];
-                double2 q23 = Rq2[3 * j + 1];
-                double q4 = Rq2[3 * j + 2].x;
-                double fac = Rp[tx + 4 * N] * q4;
-                if (same) {
-                    if (task_ij == task_kl) fac *= .5;
-                    else if (task_ij < task_kl) fac = 0.;
-                }
-                double x = Rp[tx] - q01.x;
-                double y = Rp[tx + N] - q01.y;
-                double z = Rp[tx + 2 * N] - q23.x;
-                double f[M + 1];
-                md_sep1d::boys_omega0_f64<M>(jk.boys, f, Rp[tx + 3 * N], q23.y, x * x + y * y + z * z, fac);
-                md_sep1d::pass2_slice_sep1d_f64<LIJ, LKL, T_MIN_S, T_MAX_S, I_START_S, I_LEN_S>(
-                    vij, dkl_sh + j, KL, f, x, y, z);
-            }
-            md_sep1d::flush_vij_slice_f64<I_LEN_S>(jk, bounds, scratch, vij, ij0, I_START_S, tx, ty, vij_m_ti != 0u);
-        };
+#define RUN_PASS2_F64(T_MIN_S, T_MAX_S, I_START_S, I_LEN_S) do { \
+            double vij[I_LEN_S] = {}; \
+            uint32_t active = vij_m_ti; \
+            _Pragma("unroll 1") \
+            for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1) { \
+                if (!(active & 1u)) continue; \
+                int task_kl = kl0 + batch * N + ty; \
+                int j = batch * N + ty; \
+                double2 q01 = Rq2[2 * j + 0]; \
+                double2 q23 = Rq2[2 * j + 1]; \
+                double sym_fac = (valid_ij && task_kl < bounds.npairs_kl) ? 1.0 : 0.0; \
+                if (same) { \
+                    if (task_ij == task_kl) sym_fac *= .5; \
+                    else if (task_ij < task_kl) sym_fac = 0.; \
+                } \
+                double x = Rp[tx] - q01.x; \
+                double y = Rp[tx + N] - q01.y; \
+                double z = Rp[tx + 2 * N] - q23.x; \
+                double f[M + 1]; \
+                boys_unrolled_wscaled<M>(jk.boys, f, Rp[tx + 3 * N], q23.y, x * x + y * y + z * z, sym_fac); \
+                md_sep1d::pass2_slice_sep1d_f64<LIJ, LKL, T_MIN_S, T_MAX_S, I_START_S, I_LEN_S>( \
+                    vij, dkl_sh + j, KL, f, x, y, z); \
+            } \
+            double w_ij_s = Rp[tx + 4 * N]; \
+            _Pragma("unroll") \
+            for (int c = 0; c < I_LEN_S; ++c) vij[c] *= w_ij_s; \
+            md_sep1d::flush_vij_slice_f64<I_LEN_S>(jk, bounds, scratch, vij, ij0, I_START_S, tx, ty, vij_m_ti != 0u); \
+        } while (0)
 
         if constexpr (LIJ == 5) {
-            run_pass2(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int,  0>{}, std::integral_constant<int, 21>{});
-            run_pass2(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 21>{}, std::integral_constant<int, 15>{});
-            run_pass2(std::integral_constant<int, 2>{}, std::integral_constant<int, 5>{}, std::integral_constant<int, 36>{}, std::integral_constant<int, 20>{});
+            RUN_PASS2_F64(0, 0,  0, 21);
+            RUN_PASS2_F64(1, 1, 21, 15);
+            RUN_PASS2_F64(2, 5, 36, 20);
         } else if constexpr (LIJ == 6) {
-            run_pass2(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int,  0>{}, std::integral_constant<int, 13>{});
-            run_pass2(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 13>{}, std::integral_constant<int, 15>{});
-            run_pass2(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 28>{}, std::integral_constant<int, 21>{});
-            run_pass2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 49>{}, std::integral_constant<int, 15>{});
-            run_pass2(std::integral_constant<int, 3>{}, std::integral_constant<int, 6>{}, std::integral_constant<int, 64>{}, std::integral_constant<int, 20>{});
+            RUN_PASS2_F64(0, 0,  0, 13);
+            RUN_PASS2_F64(0, 0, 13, 15);
+            RUN_PASS2_F64(1, 1, 28, 21);
+            RUN_PASS2_F64(2, 2, 49, 15);
+            RUN_PASS2_F64(3, 6, 64, 20);
         }
+#undef RUN_PASS2_F64
         __syncthreads();
     }
 
     for (int j = tid; j < KL; j += N * N) {
         if ((union_vkl & (1u << (j / N))) && (kl0 + j < bounds.npairs_kl)) {
             int kl_loc = kl_base + kl0 + j;
+            double w_kl = sh_w_kl[j];
 #pragma unroll
             for (int c = 0; c < nf3(LKL); ++c) {
-                double val = vj_kl_sh[c * VJ_STRIDE + j];
+                double val = vj_kl_sh[c * VJ_STRIDE + j] * w_kl;
                 if (val != 0.) {
                     atomicAdd(jk.vj + kl_loc + c * bounds.npairs_kl, val);
                 }
@@ -308,7 +304,7 @@ static int launch_md_j_sep(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *boun
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int kl = TILEY * N;
     constexpr int vj_stride = kl + 1;
-    constexpr int persist = 6 * kl + nf3(LKL) * kl + nf3(LKL) * vj_stride + 120 + 5 * N;
+    constexpr int persist = 5 * kl + nf3(LKL) * kl + nf3(LKL) * vj_stride + 120 + 5 * N;
     constexpr int scratch = (nf3(LIJ) * N > 4 * N * N) ? (nf3(LIJ) * N) : (4 * N * N);
     constexpr int bytes = (persist + scratch) * sizeof(double);
     static_assert(bytes <= 48 * 1024, "FP64 sep kernel exceeds 48KB default shared memory");
@@ -346,12 +342,8 @@ int md_j_unrolled_sep(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
     LAUNCH_SEP(5, 2, 4);
     LAUNCH_SEP(5, 3, 4);
     LAUNCH_SEP(5, 4, 2);
-    LAUNCH_SEP(5, 5, 2);
     LAUNCH_SEP(6, 2, 4);
     LAUNCH_SEP(6, 3, 4);
-    LAUNCH_SEP(6, 4, 2);
-    LAUNCH_SEP(6, 5, 2);
-    LAUNCH_SEP(6, 6, 1);
     default: return 0;
     }
 #undef LAUNCH_SEP

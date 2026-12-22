@@ -1,8 +1,9 @@
 #include "gvhf-md/unrolled_md_j.cuh"
 
-// Multi-tile 1-DM FP64 MD kernel: stages Rq and dkl once per CTA in shared memory,
-// loops over rt_tilex (1..32) ij tiles with directional one-way tile gating (H31),
-// accumulates vj_kl in conflict-free shared memory, and flushes coalesced atomicAdds once.
+// Multi-tile 1-DM FP64 MD kernel (omega == 0 only, M < 10):
+// - H28: Rp (px, py, pz, pp2) kept in registers on low/mid-L kernels, Rq loaded via double2 LDS.128
+// - H30: Pair weights w_ij = pi^(3/2)*p3_ij and w_kl = pi^(3/2)*p3_kl factored into dm and vj
+// - H31: Independent one-way directional tile gating (sh_vkl_mask / sh_vij_mask) across all pairs
 template<int LIJ, int LKL, int TILEY>
 #if CUDA_VERSION >= 12040
 __global__ __maxnreg__(((LIJ <= 2 && LKL <= 2) || (LIJ == 3 && LKL == 0)) ? 128 : 255) static
@@ -15,11 +16,13 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                           const double *gi, const double *gk, int rt_tilex)
 {
     static_assert(TILEY <= 32, "TILEY must fit in 32-bit ballot mask");
+    static_assert(LIJ + LKL < 10, "md_j_unrolled_kernel supports M < 10");
     setup_context();
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int KL = TILEY * N;
     constexpr int VJ_STRIDE = KL + 1;
     constexpr bool traces = LIJ >= 3 && LIJ <= 4 && LKL >= 2;
+
     int tx = threadIdx_x;
     int ty = threadIdx_y;
     int tid = tx + N * ty;
@@ -35,8 +38,10 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     }
 
     DYNAMIC_SHARED_PTR(double, shm);
+    // H30: Rq2 needs only 4*KL doubles (qx, qy, qz, q2); sh_w_kl[KL] holds pi^(3/2)*q3 for epilogue.
     double2 *Rq2 = reinterpret_cast<double2 *>(shm);
-    double *dkl_sh = shm + 6 * KL;
+    double *sh_w_kl = shm + 4 * KL;
+    double *dkl_sh = sh_w_kl + KL;
     double *vj_kl_sh = dkl_sh + nf3(LKL) * KL;
     double *tr_k = vj_kl_sh + nf3(LKL) * VJ_STRIDE;
     double *meta_base = tr_k + (traces && LKL == 3 ? 3 * KL : 0);
@@ -133,23 +138,24 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                     v3 = bounds.pdata_kl[(size_t)3 * bounds.npairs_kl + idx_kl];
                     v4 = bounds.pdata_kl[(size_t)4 * bounds.npairs_kl + idx_kl];
                 } else {
-                    v0 = v1 = v2 = 2e5; v3 = 1.; v4 = 0.;
+                    v0 = v1 = v2 = 1e4; v3 = 1.; v4 = 0.;
                 }
             } else if (gk) {
                 const double *src = gk + idx_kl / 16 * 80 + idx_kl % 16;
-                v0 = src[0]; v1 = src[16]; v2 = src[32]; v3 = src[48]; v4 = src[64];
+                v0 = src[0]; v1 = src[16]; v2 = src[32]; v3 = src[48]; v4 = valid_kl ? src[64] : 0.;
             } else {
                 double tmp[5];
                 cache_pair_data(tmp, 1, envs, bounds.pair_kl_mapping, idx_kl, bounds.npairs_kl);
-                v0 = tmp[0]; v1 = tmp[1]; v2 = tmp[2]; v3 = tmp[3]; v4 = tmp[4];
+                v0 = tmp[0]; v1 = tmp[1]; v2 = tmp[2]; v3 = tmp[3]; v4 = valid_kl ? tmp[4] : 0.;
             }
-            Rq2[3 * i + 0] = make_double2(v0, v1);
-            Rq2[3 * i + 1] = make_double2(v2, v3);
-            Rq2[3 * i + 2] = make_double2(v4, 0.);
+            Rq2[2 * i + 0] = make_double2(v0, v1);
+            Rq2[2 * i + 1] = make_double2(v2, v3);
+            double w_kl = valid_kl ? (MD_PI_32 * v4) : 0.;
+            sh_w_kl[i] = w_kl;
             int kl_loc = kl_base + (valid_kl ? idx_kl : kl0);
 #pragma unroll
             for (int k = 0; k < nf3(LKL); ++k) {
-                dkl_sh[k * KL + i] = valid_kl ? jk.dm[kl_loc + k * bounds.npairs_kl] : 0.;
+                dkl_sh[k * KL + i] = valid_kl ? (w_kl * jk.dm[kl_loc + k * bounds.npairs_kl]) : 0.;
                 vj_kl_sh[k * VJ_STRIDE + i] = 0.;
             }
             if constexpr (traces && LKL == 3) {
@@ -161,7 +167,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 
     int ij_base = bounds.pair_ij_loc[0];
     constexpr bool cache_dij_reg = (LIJ <= 1);
-    constexpr bool reg_rp = (LIJ <= 2 && LKL <= 1);
+    constexpr bool reg_rp = (LIJ <= 2 && LKL <= 2) || (LIJ == 3 && LKL >= 1 && LKL <= 2);
 
     for (int ti = 0; ti < rt_tilex; ++ti) {
         if (!(row_mask & (1u << ti))) continue;
@@ -182,7 +188,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
 #pragma unroll
                     for (int s = 0; s < 5; ++s) Rp[tx + s * N] = bounds.pdata_ij[(size_t)s * bounds.npairs_ij + task_ij];
                 } else {
-                    Rp[tx] = Rp[tx + N] = Rp[tx + 2 * N] = 2e5;
+                    Rp[tx] = Rp[tx + N] = Rp[tx + 2 * N] = 1e4;
                     Rp[tx + 3 * N] = 1.;
                     Rp[tx + 4 * N] = 0.;
                 }
@@ -190,37 +196,44 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 const double *src = gi + task_ij / 16 * 80 + task_ij % 16;
 #pragma unroll
                 for (int s = 0; s < 5; ++s) Rp[tx + s * N] = src[s * 16];
+                if (!valid_ij) Rp[tx + 4 * N] = 0.;
             } else {
                 cache_pair_data(Rp + tx, N, envs, bounds.pair_ij_mapping, task_ij, bounds.npairs_ij);
+                if (!valid_ij) Rp[tx + 4 * N] = 0.;
             }
-            Rp[tx + 4 * N] *= PI_FAC;
+            Rp[tx + 4 * N] *= MD_PI_32;
         }
+        __syncthreads();
+
+        double w_ij = Rp[tx + 4 * N];
         if constexpr (!cache_dij_reg) {
-            if (vkl_m_ti != 0u || !(use_polynomial<LIJ, LKL> && jk.omega == 0)) {
+            if (vkl_m_ti != 0u) {
                 for (int idx = tid; idx < nf3(LIJ) * N; idx += N * N) {
                     int c = idx / N;
                     int p = idx % N;
                     int p_ij = ij0 + p;
-                    dij_sh[idx] = (p_ij < bounds.npairs_ij) ? jk.dm[ij_base + p_ij + c * bounds.npairs_ij] : 0.;
+                    dij_sh[idx] = (p_ij < bounds.npairs_ij) ? (Rp[p + 4 * N] * jk.dm[ij_base + p_ij + c * bounds.npairs_ij]) : 0.;
                 }
             }
-        }
-        __syncthreads();
-        if constexpr (traces && LIJ == 3) {
-            if (vkl_m_ti != 0u || !(use_polynomial<LIJ, LKL> && jk.omega == 0)) {
-                if (ty == 0) cubic_trace(tr_i + tx, dij_sh + tx, N, N);
-                __syncthreads();
+            __syncthreads();
+            if constexpr (traces && LIJ == 3) {
+                if (vkl_m_ti != 0u) {
+                    if (ty == 0) cubic_trace(tr_i + tx, dij_sh + tx, N, N);
+                    __syncthreads();
+                }
             }
         }
 
         double dij0[cache_dij_reg ? nf3(LIJ) : 1];
         if constexpr (cache_dij_reg) {
+            if (vkl_m_ti != 0u) {
 #pragma unroll
-            for (int i = 0; i < nf3(LIJ); ++i) dij0[i] = valid_ij ? jk.dm[ij_loc + i * bounds.npairs_ij] : 0.;
+                for (int i = 0; i < nf3(LIJ); ++i) dij0[i] = valid_ij ? (w_ij * jk.dm[ij_loc + i * bounds.npairs_ij]) : 0.;
+            }
         }
-        double rp0 = 0., rp1 = 0., rp2 = 0., rp3 = 0., rp4 = 0.;
+        double rp0 = 0., rp1 = 0., rp2 = 0., rp3 = 0.;
         if constexpr (reg_rp) {
-            rp0 = Rp[tx]; rp1 = Rp[tx + N]; rp2 = Rp[tx + 2 * N]; rp3 = Rp[tx + 3 * N]; rp4 = Rp[tx + 4 * N];
+            rp0 = Rp[tx]; rp1 = Rp[tx + N]; rp2 = Rp[tx + 2 * N]; rp3 = Rp[tx + 3 * N];
         }
 
         double vj_ij[nf3(LIJ)] = {};
@@ -232,45 +245,45 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             bool do_vij = (vij_m_ti >> batch) & 1u;
             int task_kl = kl0 + batch * N + ty;
             int j = batch * N + ty;
-            double2 q01 = Rq2[3 * j + 0];
-            double2 q23 = Rq2[3 * j + 1];
-            double q4 = Rq2[3 * j + 2].x;
+            double2 q01 = Rq2[2 * j + 0];
+            double2 q23 = Rq2[2 * j + 1];
             double px = reg_rp ? rp0 : Rp[tx];
             double py = reg_rp ? rp1 : Rp[tx + N];
             double pz = reg_rp ? rp2 : Rp[tx + 2 * N];
             double pp2 = reg_rp ? rp3 : Rp[tx + 3 * N];
-            double pp3 = reg_rp ? rp4 : Rp[tx + 4 * N];
-            double fac = pp3 * q4;
+            double sym_fac = (valid_ij && task_kl < bounds.npairs_kl) ? 1.0 : 0.0;
             if (same) {
-                if (task_ij == task_kl) fac *= .5;
-                else if (task_ij < task_kl) fac = 0.;
+                if (task_ij == task_kl) sym_fac *= .5;
+                else if (task_ij < task_kl) sym_fac = 0.;
             }
             double x = px - q01.x;
             double y = py - q01.y;
             double z = pz - q23.x;
             double vj_kl[(nf3(LKL) + 3) / 4 * 4] = {};
-            contract_fp64<LIJ, LKL, KL>(
-                jk, vj_ij, vj_kl, ij_loc, 0,
-                pp2, q23.y, x, y, z, fac, tr_i + tx, tr_k + j, bounds,
+            contract_fp64_wscaled<LIJ, LKL, KL>(
+                jk, vj_ij, vj_kl,
+                pp2, q23.y, x, y, z, sym_fac, tr_i + tx, tr_k + j,
                 cache_dij_reg ? dij0 : (dij_sh + tx), cache_dij_reg ? 1 : N,
                 dkl_sh + j, KL, do_vij, do_vkl);
-            if (do_vkl || !(use_polynomial<LIJ, LKL> && jk.omega == 0)) {
+            if (do_vkl) {
                 reduce_kl_shm<LKL, double>(vj_kl_sh, j, VJ_STRIDE, vj_kl);
             }
         }
-        if (vij_m_ti != 0u || !(use_polynomial<LIJ, LKL> && jk.omega == 0)) {
+        if (vij_m_ti != 0u) {
+#pragma unroll
+            for (int c = 0; c < nf3(LIJ); ++c) vj_ij[c] *= w_ij;
             reduce_ij<LIJ, 4>(jk, bounds, scratch, vj_ij, ij0, tx, ty);
         }
         __syncthreads();
     }
 
-    uint32_t flush_mask = (use_polynomial<LIJ, LKL> && jk.omega == 0) ? union_vkl : union_kl;
     for (int j = tid; j < KL; j += N * N) {
-        if ((flush_mask & (1u << (j / N))) && (kl0 + j < bounds.npairs_kl)) {
+        if ((union_vkl & (1u << (j / N))) && (kl0 + j < bounds.npairs_kl)) {
             int kl_loc = kl_base + kl0 + j;
+            double w_kl = sh_w_kl[j];
 #pragma unroll
             for (int c = 0; c < nf3(LKL); ++c) {
-                double val = vj_kl_sh[c * VJ_STRIDE + j];
+                double val = vj_kl_sh[c * VJ_STRIDE + j] * w_kl;
                 if (val != 0.) {
                     atomicAdd(jk.vj + kl_loc + c * bounds.npairs_kl, val);
                 }
@@ -289,7 +302,7 @@ static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
     constexpr int kl = TILEY * N;
     constexpr int vj_stride = kl + 1;
     constexpr bool traces = LIJ >= 3 && LIJ <= 4 && LKL >= 2;
-    constexpr int persist = 6 * kl + nf3(LKL) * kl + nf3(LKL) * vj_stride
+    constexpr int persist = 5 * kl + nf3(LKL) * kl + nf3(LKL) * vj_stride
                           + (traces && LKL == 3 ? 3 * kl : 0) + 120;
     constexpr int stage_ij = 5 * N + (traces && LIJ == 3 ? 3 * N : 0) + (LIJ <= 1 ? 0 : nf3(LIJ) * N);
     constexpr int red_ij = (ij_reduction_width[LIJ] <= 4 ? ij_reduction_width[LIJ] : 4) * N * N;

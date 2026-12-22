@@ -10,6 +10,96 @@
 // Beyond this point theta^(n+1/2) F_n(theta*rr) depends only on rr
 // to this accuracy. Capping theta avoids a separate asymptotic branch.
 constexpr double MD_J_BOYS_T_CAP = 60. - 1./64.;
+constexpr double MD_PI_32 = 5.56832799683170784528;           // pi^(3/2)
+constexpr double MD_TWO_OVER_SQRT_PI = 1.12837916709551257390; // 2 / sqrt(pi)
+
+// H20/H24/H30/H33: omega == 0 Boys evaluation with pair weights w_ij = pi^(3/2)*p3_ij
+// and w_kl = pi^(3/2)*p3_kl factored into dm and vj (M < 10).
+template<int M>
+__device__ __forceinline__ static void boys_unrolled_wscaled(
+    const BoysTaylor *tables, double (&out)[M + 1], double p2, double q2, double rr, double sym_fac)
+{
+    static_assert(M >= 0 && M < 10, "boys_unrolled_wscaled supports M < 10");
+    double inv_theta = p2 + q2;
+    constexpr double T_ASYMP_F64[10] = {
+        34.0, 38.0, 41.5, 44.5, 47.5, 50.0, 52.5, 55.0, 57.5, 59.5
+    };
+    if (__all_sync(~lane_mask_t(0), rr > T_ASYMP_F64[M] * inv_theta)) {
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+        double inv_r;
+        asm("rsqrt.approx.ftz.f64 %0, %1;" : "=d"(inv_r) : "d"(rr));
+        double err_r = fma(-rr, inv_r * inv_r, 1.0);
+        inv_r = fma(inv_r, err_r * fma(0.375, err_r, 0.5), inv_r);
+#else
+        double inv_r = rsqrt(rr);
+#endif
+        double inv_rr = inv_r * inv_r;
+        double val = sym_fac * inv_r;
+        out[0] = val;
+#pragma unroll
+        for (int n = 1; n <= M; ++n) {
+            val *= -(double)(2 * n - 1) * inv_rr;
+            out[n] = val;
+        }
+        return;
+    }
+    double arg_inv = fmax(inv_theta, rr * (1.0 / MD_J_BOYS_T_CAP));
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+    double sqrt_theta;
+    asm("rsqrt.approx.ftz.f64 %0, %1;" : "=d"(sqrt_theta) : "d"(arg_inv));
+    double err_r = fma(-arg_inv, sqrt_theta * sqrt_theta, 1.0);
+    sqrt_theta = fma(sqrt_theta, err_r * fma(0.375, err_r, 0.5), sqrt_theta);
+#else
+    double sqrt_theta = rsqrt(arg_inv);
+#endif
+    double theta = sqrt_theta * sqrt_theta;
+    double t = theta * rr;
+    {
+        const BoysTaylor &table = tables[M];
+        int bi = (int)(32.0 * t);
+        double h = (bi * 0.03125f + 0.015625f) - t;
+        constexpr double coeff[7] = {
+            1.0, 1.0, 0.5, 1.0 / 6.0, 1.0 / 24.0, 1.0 / 120.0, 1.0 / 720.0
+        };
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+        float4 tail4 = __ldg(reinterpret_cast<const float4 *>(&table.tail[bi]));
+        float fh = tail4.y + (float)h * (tail4.z + (float)h * tail4.w);
+        float eh = (float)coeff[4] + (float)h * ((float)coeff[5] + (float)h * (float)coeff[6]);
+        double fv = fh;
+        double ev = eh;
+#pragma unroll
+        for (int n = 3; n >= 0; --n) {
+            fv = __ldg(&table.c[n][bi]) + h * fv;
+            ev = coeff[n] + h * ev;
+        }
+        ev *= __ldg(&table.exp_half[bi]);
+#else
+        auto tail = table.tail[bi];
+        float fh = tail.c[1] + (float)h * (tail.c[2] + (float)h * tail.c[3]);
+        float eh = (float)coeff[4] + (float)h * ((float)coeff[5] + (float)h * (float)coeff[6]);
+        double fv = fh;
+        double ev = eh;
+#pragma unroll
+        for (int n = 3; n >= 0; --n) {
+            fv = table.c[n][bi] + h * fv;
+            ev = coeff[n] + h * ev;
+        }
+        ev *= table.exp_half[bi];
+#endif
+        out[M] = fv;
+#pragma unroll
+        for (int n = M - 1; n >= 0; --n) {
+            fv = fma(t, fv, ev) * (1.0 / (n + 0.5));
+            out[n] = fv;
+        }
+    }
+    double fac = (sym_fac * MD_TWO_OVER_SQRT_PI) * sqrt_theta;
+#pragma unroll
+    for (int n = 0; n <= M; ++n) {
+        out[n] *= fac;
+        fac *= -2.0 * theta;
+    }
+}
 
 template<int M>
 __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, double p2, double q2, double rr,
@@ -584,6 +674,98 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
         double r[nf3(M)];
         hermite_R<M>(r, f, x, y, z);
         contract_hermite<LIJ, LKL>(vj_ij, vj_kl, r, dij, dkl);
+    }
+}
+
+// H28/H30/H31: omega == 0 weight-factored FP64 contraction with full directional gating.
+template<int LIJ, int LKL, int KL>
+__device__ static inline void contract_fp64_wscaled(
+        const MDMatrix &jk, double *vj_ij, double *vj_kl,
+        double p2, double q2, double x, double y, double z,
+        double sym_fac, const double *tr_i, const double *tr_k,
+        const double *dij_pre, int dij_stride,
+        const double *dkl_pre, int dkl_stride,
+        bool do_vij, bool do_vkl)
+{
+    constexpr int M = LIJ + LKL;
+    constexpr int N = MD_J_TILE_THREADS;
+    double f[M + 1];
+    boys_unrolled_wscaled<M>(jk.boys, f, p2, q2, x * x + y * y + z * z, sym_fac);
+    if constexpr (use_polynomial<LIJ, LKL>) {
+        if (do_vij) {
+            double dkl[nf3(LKL)];
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) dkl[k] = dkl_pre[k * dkl_stride];
+            contract_polynomial<LKL, LIJ>(vj_ij, dkl, f, -x, -y, -z,
+                                          LKL == 3 ? tr_k : nullptr, KL);
+        }
+        if (do_vkl) {
+            if (dij_stride == 1) {
+                contract_polynomial<LIJ, LKL>(vj_kl, dij_pre, f, x, y, z,
+                                              LIJ == 3 ? tr_i : nullptr, N);
+            } else {
+                double dij_buf[nf3(LIJ)];
+#pragma unroll
+                for (int i = 0; i < nf3(LIJ); ++i) dij_buf[i] = dij_pre[i * dij_stride];
+                contract_polynomial<LIJ, LKL>(vj_kl, dij_buf, f, x, y, z,
+                                              LIJ == 3 ? tr_i : nullptr, N);
+            }
+        }
+    } else {
+        double r[nf3(M)];
+        hermite_R<M>(r, f, x, y, z);
+        constexpr HermiteComponents<LIJ> ij;
+        constexpr HermiteComponents<LKL> kl;
+        if (do_vij && do_vkl) {
+            double dkl_buf[nf3(LKL)];
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) dkl_buf[k] = dkl_pre[k * dkl_stride];
+#pragma unroll
+            for (int i = 0; i < nf3(LIJ); ++i) {
+                Component a = ij.xyz[i];
+                double di = dij_pre[i * dij_stride];
+                double acc_i = 0.;
+#pragma unroll
+                for (int k = 0; k < nf3(LKL); ++k) {
+                    Component b = kl.xyz[k];
+                    double s = r[addr<M>(a.x + b.x, a.y + b.y, a.z + b.z)];
+                    if ((b.x + b.y + b.z) & 1) s = -s;
+                    vj_kl[k] += s * di;
+                    acc_i += s * dkl_buf[k];
+                }
+                vj_ij[i] += acc_i;
+            }
+        } else if (do_vij) {
+            double dkl_buf[nf3(LKL)];
+#pragma unroll
+            for (int k = 0; k < nf3(LKL); ++k) dkl_buf[k] = dkl_pre[k * dkl_stride];
+#pragma unroll
+            for (int i = 0; i < nf3(LIJ); ++i) {
+                Component a = ij.xyz[i];
+                double acc_i = 0.;
+#pragma unroll
+                for (int k = 0; k < nf3(LKL); ++k) {
+                    Component b = kl.xyz[k];
+                    double s = r[addr<M>(a.x + b.x, a.y + b.y, a.z + b.z)];
+                    if ((b.x + b.y + b.z) & 1) s = -s;
+                    acc_i += s * dkl_buf[k];
+                }
+                vj_ij[i] += acc_i;
+            }
+        } else if (do_vkl) {
+#pragma unroll
+            for (int i = 0; i < nf3(LIJ); ++i) {
+                Component a = ij.xyz[i];
+                double di = dij_pre[i * dij_stride];
+#pragma unroll
+                for (int k = 0; k < nf3(LKL); ++k) {
+                    Component b = kl.xyz[k];
+                    double s = r[addr<M>(a.x + b.x, a.y + b.y, a.z + b.z)];
+                    if ((b.x + b.y + b.z) & 1) s = -s;
+                    vj_kl[k] += s * di;
+                }
+            }
+        }
     }
 }
 

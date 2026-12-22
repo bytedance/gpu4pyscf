@@ -12,17 +12,24 @@ __host__ __device__ static constexpr int fp32_boys_shift(int order)
 }
 
 template<int M>
-__device__ static inline void boys_fp32(const BoysTaylor &table, float *f, float p2, float q2,
-                                        float rr, float fac)
+__device__ __forceinline__ static void boys_fp32(const BoysTaylor &table, float *f, float p2, float q2,
+                                                 float rr, float fac)
 {
     // Warp-uniform asymptotic far-field fast-path (err < 1e-8, well below FP32 eps).
     // Guard rr > 1e-2 for M >= 5 to prevent FP32 overflow in inv_rr^M * scale.
+    // All admitted FP32 tiles satisfy 2^-8 <= p <= 2^16, so p2+q2 >= 3e-5 >> FLT_MIN
+    // and rr << FLT_MAX, allowing single-instruction rsqrt.approx.ftz.f32 (MUFU.RSQ).
     constexpr float T_ASYMP_F32[10] = {
         17.f, 20.f, 23.f, 25.f, 28.f, 30.f, 32.f, 34.f, 36.f, 38.f
     };
     if (__all_sync(~lane_mask_t(0), rr > T_ASYMP_F32[M] * (p2 + q2) && (M <= 4 || rr > 1e-2f))) {
         constexpr float scale = float(1U << fp32_boys_shift(M));
-        float inv_r = rsqrtf(rr);
+        float inv_r;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+        asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inv_r) : "f"(rr));
+#else
+        inv_r = rsqrtf(rr);
+#endif
         float inv_rr = inv_r * inv_r;
         float val = (fac * (0.886226925452758f * scale)) * inv_r;
         f[0] = val;
@@ -33,7 +40,13 @@ __device__ static inline void boys_fp32(const BoysTaylor &table, float *f, float
         }
         return;
     }
-    float st = rsqrtf(fmaxf(p2 + q2, rr*(1.f/float(MD_J_BOYS_T_CAP))));
+    float arg = fmaxf(p2 + q2, rr*(1.f/float(MD_J_BOYS_T_CAP)));
+    float st;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(st) : "f"(arg));
+#else
+    st = rsqrtf(arg);
+#endif
     float theta = st*st;
     float t = rr*theta;
     // The shared Boys table trades 32 intervals per unit instead of 16
@@ -105,16 +118,28 @@ __device__ static inline void stage_single(double *r, int stride, const double *
 
 __device__ static inline void stage_single_soa(double *r, int stride, const double *pdata,
                                                int npairs, int i,
-                                               double ox, double oy, double oz, double scale)
+                                               double ox, double oy, double oz, double scale,
+                                               bool uweak = false)
 {
     double o[3] = {ox, oy, oz};
     if (i >= npairs) {
 #pragma unroll
         for (int d = 0; d < 3; ++d) {
-            ffloat x = double_to_ffloat_fast(2e5 - o[d]);
-            r[d*stride] = __hiloint2double(__float_as_int(x.hi), __float_as_int(x.lo));
+            float hi = (float)(1e4 - o[d]);
+            r[d*stride] = __hiloint2double(__float_as_int(hi), 0);
         }
-        r[3*stride] = __hiloint2double(__float_as_int(1.f), __float_as_int(0.f));
+        r[3*stride] = __hiloint2double(__float_as_int(1.f), 0);
+        return;
+    }
+    if (uweak) {
+#pragma unroll
+        for (int d = 0; d < 3; ++d) {
+            float hi = (float)(pdata[(size_t)d * npairs + i] - o[d]);
+            r[d*stride] = __hiloint2double(__float_as_int(hi), 0);
+        }
+        float p2 = (float)pdata[(size_t)3 * npairs + i];
+        float p3 = (float)(pdata[(size_t)4 * npairs + i] * scale);
+        r[3*stride] = __hiloint2double(__float_as_int(p2), __float_as_int(p3));
         return;
     }
 #pragma unroll
@@ -256,8 +281,6 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
     //   dkl_sh   : nf3(LKL)*KL floats
     //   vj_kl_sh : nf3(LKL)*VJ_STRIDE floats
     double2 *Rq2 = reinterpret_cast<double2 *>(shm_d);
-    float4 *Rq_f4 = reinterpret_cast<float4 *>(shm_d);                    // ultra-weak fast-path: KL float4s (2*KL doubles)
-    float *Rq_p3 = reinterpret_cast<float *>(shm_d + 2 * KL);             // ultra-weak fast-path: KL floats
     double *meta_base = shm_d + 4 * KL;
     uint32_t *sh_kl_mask = reinterpret_cast<uint32_t *>(meta_base);       // 32 uint32s = 16 doubles
     uint32_t *sh_vkl_mask = sh_kl_mask + 32;                              // 32 uint32s = 16 doubles
@@ -321,7 +344,8 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
                     kv = (a >= dir_cut);
                     iv = (b >= dir_cut);
                     if (!kv && !iv) { kv = true; iv = true; }
-                    hilo = (p_ik >= 1e-2f || p_ki >= 1e-2f);
+                    // 10x margin below FP32 error bound suffices for ultra-weak fast-path.
+                    hilo = (p_ik >= 0.1f || p_ki >= 0.1f);
                 }
             }
             uint32_t kmask = (uint32_t)__ballot_sync(~lane_mask_t(0), keep);
@@ -363,23 +387,10 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
         if (union_kl & (1u << (i / N))) {
             int idx_kl = kl0 + i;
             bool valid_kl = idx_kl < bounds.npairs_kl;
-            if (cta_uweak) {
-                if (valid_kl) {
-                    float qx = (float)(bounds.pdata_kl[(size_t)0 * bounds.npairs_kl + idx_kl] - ox);
-                    float qy = (float)(bounds.pdata_kl[(size_t)1 * bounds.npairs_kl + idx_kl] - oy);
-                    float qz = (float)(bounds.pdata_kl[(size_t)2 * bounds.npairs_kl + idx_kl] - oz);
-                    float q2 = (float)(bounds.pdata_kl[(size_t)3 * bounds.npairs_kl + idx_kl]);
-                    float q3 = (float)(bounds.pdata_kl[(size_t)4 * bounds.npairs_kl + idx_kl]);
-                    Rq_f4[i] = make_float4(qx, qy, qz, q2);
-                    Rq_p3[i] = q3;
-                } else {
-                    Rq_f4[i] = make_float4((float)(2e5 - ox), (float)(2e5 - oy), (float)(2e5 - oz), 1.f);
-                    Rq_p3[i] = 0.f;
-                }
-            } else {
+            {
                 double tmp[4];
                 if (bounds.pdata_kl) {
-                    stage_single_soa(tmp, 1, bounds.pdata_kl, bounds.npairs_kl, idx_kl, ox, oy, oz, 1.);
+                    stage_single_soa(tmp, 1, bounds.pdata_kl, bounds.npairs_kl, idx_kl, ox, oy, oz, 1., cta_uweak);
                 } else {
                     stage_single(tmp, 1, gk, idx_kl, legacy_origin, 1.);
                 }
@@ -400,7 +411,6 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
     constexpr bool reuse = (LIJ <= 3);
     constexpr bool polynomial = use_polynomial<LIJ, LKL>;
     constexpr bool fp32_poly = (polynomial && LIJ >= 2 && LKL >= 1) || (LIJ == 3 && LKL == 1);
-    constexpr bool dir_capable = fp32_poly || (LIJ >= 5);
 
     for (int ti = 0; ti < rt_tilex; ++ti) {
         if (!(row_mask & (1u << ti))) continue;
@@ -412,31 +422,16 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
         uint32_t vij_m_ti = sh_vij_mask[ti];
 
         double *Rp = scratch_d;
-        float *Rp_uw = reinterpret_cast<float *>(scratch_d);
         float *dij_sh = reinterpret_cast<float *>(Rp + 4 * N);
         if (ty == 0) {
-            if (cta_uweak) {
-                if (valid_ij) {
-                    Rp_uw[tx + 0 * N] = (float)(bounds.pdata_ij[(size_t)0 * bounds.npairs_ij + task_ij] - ox);
-                    Rp_uw[tx + 1 * N] = (float)(bounds.pdata_ij[(size_t)1 * bounds.npairs_ij + task_ij] - oy);
-                    Rp_uw[tx + 2 * N] = (float)(bounds.pdata_ij[(size_t)2 * bounds.npairs_ij + task_ij] - oz);
-                    Rp_uw[tx + 3 * N] = (float)(bounds.pdata_ij[(size_t)3 * bounds.npairs_ij + task_ij]);
-                    Rp_uw[tx + 4 * N] = (float)(bounds.pdata_ij[(size_t)4 * bounds.npairs_ij + task_ij] * PI_FAC);
-                } else {
-                    Rp_uw[tx + 0 * N] = (float)(2e5 - ox);
-                    Rp_uw[tx + 1 * N] = (float)(2e5 - oy);
-                    Rp_uw[tx + 2 * N] = (float)(2e5 - oz);
-                    Rp_uw[tx + 3 * N] = 1.f;
-                    Rp_uw[tx + 4 * N] = 0.f;
-                }
-            } else if (bounds.pdata_ij) {
-                stage_single_soa(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij, ox, oy, oz, PI_FAC);
+            if (bounds.pdata_ij) {
+                stage_single_soa(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij, ox, oy, oz, PI_FAC, cta_uweak);
             } else {
                 stage_single(Rp + tx, N, gi, task_ij, legacy_origin, PI_FAC);
             }
         }
         if constexpr (!reuse) {
-            if (vkl_m_ti != 0u || !dir_capable) {
+            if (vkl_m_ti != 0u) {
                 for (int idx = tid; idx < nf3(LIJ) * N; idx += N * N) {
                     int c = idx / N;
                     int p = idx % N;
@@ -449,32 +444,20 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
 
         float dij0[reuse ? nf3(LIJ) : 1];
         if constexpr (reuse) {
-            if (vkl_m_ti != 0u || !dir_capable) {
+            if (vkl_m_ti != 0u) {
 #pragma unroll
                 for (int i = 0; i < nf3(LIJ); ++i)
                     dij0[i] = valid_ij ? dens[ij_loc + i * bounds.npairs_ij].hi : 0.f;
             }
         }
-        double rp_x = 0., rp_y = 0., rp_z = 0.;
-        float uw_px = 0.f, uw_py = 0.f, uw_pz = 0.f, rp_p2 = 0.f, rp_p3 = 0.f;
-        if (cta_uweak) {
-            uw_px = Rp_uw[tx + 0 * N];
-            uw_py = Rp_uw[tx + 1 * N];
-            uw_pz = Rp_uw[tx + 2 * N];
-            rp_p2 = Rp_uw[tx + 3 * N];
-            rp_p3 = Rp_uw[tx + 4 * N];
-        } else {
-            rp_x = Rp[tx];
-            rp_y = Rp[tx + N];
-            rp_z = Rp[tx + 2 * N];
-            double rp3 = Rp[tx + 3 * N];
-            rp_p2 = __int_as_float(__double2hiint(rp3));
-            rp_p3 = __int_as_float(__double2loint(rp3));
-        }
+        double rp_x = Rp[tx];
+        double rp_y = Rp[tx + N];
+        double rp_z = Rp[tx + 2 * N];
+        double rp3 = Rp[tx + 3 * N];
+        float rp_p2 = __int_as_float(__double2hiint(rp3));
+        float rp_p3 = __int_as_float(__double2loint(rp3));
 
         if constexpr (LIJ >= 5 && LKL >= 3) {
-            // Two-pass zero-spill FP32 separable contraction for (5,3), (5,4), (6,3):
-            // Pass 1 (ij -> kl) holds 0 vj_ij registers; Pass 2 (kl -> ij) holds <= 28 vj_ij registers.
             {
                 uint32_t act1 = vkl_m_ti;
 #pragma unroll 1
@@ -482,19 +465,12 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
                     if (!(act1 & 1u)) continue;
                     int task_kl = kl0 + batch * N + ty;
                     int j = batch * N + ty;
-                    float xx, yy, zz, q2, fp32_fac;
-                    if (cta_uweak) {
-                        float4 q = Rq_f4[j];
-                        xx = uw_px - q.x; yy = uw_py - q.y; zz = uw_pz - q.z;
-                        q2 = q.w; fp32_fac = rp_p3 * Rq_p3[j];
-                    } else {
-                        double2 q01 = Rq2[2 * j + 0]; double2 q23 = Rq2[2 * j + 1];
-                        fp32_fac = rp_p3 * __int_as_float(__double2loint(q23.y));
-                        xx = center_difference(rp_x, q01.x);
-                        yy = center_difference(rp_y, q01.y);
-                        zz = center_difference(rp_z, q23.x);
-                        q2 = __int_as_float(__double2hiint(q23.y));
-                    }
+                    double2 q01 = Rq2[2 * j + 0]; double2 q23 = Rq2[2 * j + 1];
+                    float fp32_fac = rp_p3 * __int_as_float(__double2loint(q23.y));
+                    float xx = center_difference(rp_x, q01.x);
+                    float yy = center_difference(rp_y, q01.y);
+                    float zz = center_difference(rp_z, q23.x);
+                    float q2 = __int_as_float(__double2hiint(q23.y));
                     if (same && task_ij <= task_kl) fp32_fac *= task_ij < task_kl ? 0.f : .5f;
                     float ff[M + 1];
                     boys_fp32<M>(jk.boys[M], ff, rp_p2, q2, xx * xx + yy * yy + zz * zz, fp32_fac);
@@ -513,63 +489,53 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
             float *sbuf = reinterpret_cast<float *>(scratch_d);
             bool valid_out = (vij_m_ti != 0u) && (ij0 + ty < bounds.npairs_ij);
             int loc = ij_base + ((ij0 + ty < bounds.npairs_ij) ? ij0 + ty : ij0);
-            auto run_p2_f32 = [&](auto tmin_ic, auto tmax_ic, auto istart_ic, auto ilen_ic) {
-                constexpr int T_MIN_S = decltype(tmin_ic)::value;
-                constexpr int T_MAX_S = decltype(tmax_ic)::value;
-                constexpr int I_START_S = decltype(istart_ic)::value;
-                constexpr int I_LEN_S = decltype(ilen_ic)::value;
-                float vij_s[I_LEN_S] = {};
-                uint32_t act2 = vij_m_ti;
-#pragma unroll 1
-                for (int batch = 0; batch < TILEY && act2; ++batch, act2 >>= 1) {
-                    if (!(act2 & 1u)) continue;
-                    int task_kl = kl0 + batch * N + ty;
-                    int j = batch * N + ty;
-                    float xx, yy, zz, q2, fp32_fac;
-                    if (cta_uweak) {
-                        float4 q = Rq_f4[j];
-                        xx = uw_px - q.x; yy = uw_py - q.y; zz = uw_pz - q.z;
-                        q2 = q.w; fp32_fac = rp_p3 * Rq_p3[j];
-                    } else {
-                        double2 q01 = Rq2[2 * j + 0]; double2 q23 = Rq2[2 * j + 1];
-                        fp32_fac = rp_p3 * __int_as_float(__double2loint(q23.y));
-                        xx = center_difference(rp_x, q01.x);
-                        yy = center_difference(rp_y, q01.y);
-                        zz = center_difference(rp_z, q23.x);
-                        q2 = __int_as_float(__double2hiint(q23.y));
-                    }
-                    if (same && task_ij <= task_kl) fp32_fac *= task_ij < task_kl ? 0.f : .5f;
-                    float ff[M + 1];
-                    boys_fp32<M>(jk.boys[M], ff, rp_p2, q2, xx * xx + yy * yy + zz * zz, fp32_fac);
-                    if (ff[0] == 0.f) { xx = 0.f; yy = 0.f; zz = 0.f; }
-                    md_sep1d::pass2_slice_sep1d_f32<LIJ, LKL, T_MIN_S, T_MAX_S, I_START_S, I_LEN_S>(
-                        vij_s, dkl_sh + j, KL, ff, xx, yy, zz);
-                }
-                constexpr int B = 8;
-#pragma unroll
-                for (int i = 0; i < I_LEN_S; i += B) {
-                    __syncthreads();
-#pragma unroll
-                    for (int rj = 0; rj < B && i + rj < I_LEN_S; ++rj) {
-                        sbuf[ty * N + (tx ^ ty) + rj * N * N] = vij_s[i + rj];
-                    }
-                    __syncthreads();
-                    float v[B] = {};
-#pragma unroll
-                    for (int rj = 0; rj < B && i + rj < I_LEN_S; ++rj) {
-                        v[rj] = sbuf[tx * N + (tx ^ ty) + rj * N * N];
-                    }
-                    reduce_row_f32<B, shift_f32>(jk.vj + loc + (I_START_S + i) * bounds.npairs_ij, v, I_LEN_S - i, valid_out, bounds.npairs_ij);
-                }
-            };
+#define RUN_P2_F32(T_MIN_S, T_MAX_S, I_START_S, I_LEN_S) do { \
+                float vij_s[I_LEN_S] = {}; \
+                uint32_t act2 = vij_m_ti; \
+                _Pragma("unroll 1") \
+                for (int batch = 0; batch < TILEY && act2; ++batch, act2 >>= 1) { \
+                    if (!(act2 & 1u)) continue; \
+                    int task_kl = kl0 + batch * N + ty; \
+                    int j = batch * N + ty; \
+                    double2 q01 = Rq2[2 * j + 0]; double2 q23 = Rq2[2 * j + 1]; \
+                    float fp32_fac = rp_p3 * __int_as_float(__double2loint(q23.y)); \
+                    float xx = center_difference(rp_x, q01.x); \
+                    float yy = center_difference(rp_y, q01.y); \
+                    float zz = center_difference(rp_z, q23.x); \
+                    float q2 = __int_as_float(__double2hiint(q23.y)); \
+                    if (same && task_ij <= task_kl) fp32_fac *= task_ij < task_kl ? 0.f : .5f; \
+                    float ff[M + 1]; \
+                    boys_fp32<M>(jk.boys[M], ff, rp_p2, q2, xx * xx + yy * yy + zz * zz, fp32_fac); \
+                    if (ff[0] == 0.f) { xx = 0.f; yy = 0.f; zz = 0.f; } \
+                    md_sep1d::pass2_slice_sep1d_f32<LIJ, LKL, T_MIN_S, T_MAX_S, I_START_S, I_LEN_S>( \
+                        vij_s, dkl_sh + j, KL, ff, xx, yy, zz); \
+                } \
+                constexpr int B = 8; \
+                _Pragma("unroll") \
+                for (int i = 0; i < I_LEN_S; i += B) { \
+                    __syncthreads(); \
+                    _Pragma("unroll") \
+                    for (int rj = 0; rj < B && i + rj < I_LEN_S; ++rj) { \
+                        sbuf[ty * N + (tx ^ ty) + rj * N * N] = vij_s[i + rj]; \
+                    } \
+                    __syncthreads(); \
+                    float v[B] = {}; \
+                    _Pragma("unroll") \
+                    for (int rj = 0; rj < B && i + rj < I_LEN_S; ++rj) { \
+                        v[rj] = sbuf[tx * N + (tx ^ ty) + rj * N * N]; \
+                    } \
+                    reduce_row_f32<B, shift_f32>(jk.vj + loc + (I_START_S + i) * bounds.npairs_ij, v, I_LEN_S - i, valid_out, bounds.npairs_ij); \
+                } \
+            } while (0)
             if constexpr (LIJ == 5) {
-                run_p2_f32(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int,  0>{}, std::integral_constant<int, 21>{});
-                run_p2_f32(std::integral_constant<int, 1>{}, std::integral_constant<int, 5>{}, std::integral_constant<int, 21>{}, std::integral_constant<int, 35>{});
+                RUN_P2_F32(0, 0,  0, 21);
+                RUN_P2_F32(1, 5, 21, 35);
             } else {
-                run_p2_f32(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int,  0>{}, std::integral_constant<int, 28>{});
-                run_p2_f32(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 28>{}, std::integral_constant<int, 21>{});
-                run_p2_f32(std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}, std::integral_constant<int, 49>{}, std::integral_constant<int, 35>{});
+                RUN_P2_F32(0, 0,  0, 28);
+                RUN_P2_F32(1, 1, 28, 21);
+                RUN_P2_F32(2, 6, 49, 35);
             }
+#undef RUN_P2_F32
         } else {
             float vj_ij_f[nf3(LIJ)] = {};
             uint32_t active = sh_kl_mask[ti];
@@ -580,26 +546,17 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
                 bool do_vij = (vij_m_ti >> batch) & 1u;
                 int task_kl = kl0 + batch * N + ty;
                 int j = batch * N + ty;
-                float xx, yy, zz, q2, fp32_fac;
-                if (cta_uweak) {
-                    float4 q = Rq_f4[j];
-                    xx = uw_px - q.x;
-                    yy = uw_py - q.y;
-                    zz = uw_pz - q.z;
-                    q2 = q.w;
-                    fp32_fac = rp_p3 * Rq_p3[j];
-                } else {
-                    double2 q01 = Rq2[2 * j + 0];
-                    double2 q23 = Rq2[2 * j + 1];
-                    fp32_fac = rp_p3 * __int_as_float(__double2loint(q23.y));
-                    xx = center_difference(rp_x, q01.x);
-                    yy = center_difference(rp_y, q01.y);
-                    zz = center_difference(rp_z, q23.x);
-                    q2 = __int_as_float(__double2hiint(q23.y));
-                }
+                double2 q01 = Rq2[2 * j + 0];
+                double2 q23 = Rq2[2 * j + 1];
+                float fp32_fac = rp_p3 * __int_as_float(__double2loint(q23.y));
+                float xx = center_difference(rp_x, q01.x);
+                float yy = center_difference(rp_y, q01.y);
+                float zz = center_difference(rp_z, q23.x);
+                float q2 = __int_as_float(__double2hiint(q23.y));
                 if (same && task_ij <= task_kl) fp32_fac *= task_ij < task_kl ? 0.f : .5f;
                 float ff[M + 1];
                 boys_fp32<M>(jk.boys[M], ff, rp_p2, q2, xx * xx + yy * yy + zz * zz, fp32_fac);
+                if (ff[0] == 0.f) { xx = 0.f; yy = 0.f; zz = 0.f; }
                 float vkl[(nf3(LKL) + 3) / 4 * 4] = {};
                 if constexpr (fp32_poly) {
                     if (do_vij) {
@@ -624,31 +581,63 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
                 } else {
                     float rf[nf3(M)];
                     hermite_R<M>(rf, ff, xx, yy, zz);
-                    float dkl_reg[nf3(LKL)];
+                    if (do_vij && do_vkl) {
+                        float dkl_reg[nf3(LKL)];
 #pragma unroll
-                    for (int k = 0; k < nf3(LKL); ++k) dkl_reg[k] = dkl_sh[k * KL + j];
+                        for (int k = 0; k < nf3(LKL); ++k) dkl_reg[k] = dkl_sh[k * KL + j];
 #pragma unroll
-                    for (int i = 0; i < nf3(LIJ); ++i) {
-                        Component a = ij.xyz[i];
-                        float di = reuse ? dij0[i] : dij_sh[i * N + tx];
-                        float acc_i = 0.f;
+                        for (int i = 0; i < nf3(LIJ); ++i) {
+                            Component a = ij.xyz[i];
+                            float di = reuse ? dij0[i] : dij_sh[i * N + tx];
+                            float acc_i = 0.f;
 #pragma unroll
-                        for (int k = 0; k < nf3(LKL); ++k) {
-                            Component b = kl.xyz[k];
-                            float s = rf[addr<M>(a.x + b.x, a.y + b.y, a.z + b.z)];
-                            if ((b.x + b.y + b.z) & 1) s = -s;
-                            vkl[k] += s * di;
-                            acc_i += s * dkl_reg[k];
+                            for (int k = 0; k < nf3(LKL); ++k) {
+                                Component b = kl.xyz[k];
+                                float s = rf[addr<M>(a.x + b.x, a.y + b.y, a.z + b.z)];
+                                if ((b.x + b.y + b.z) & 1) s = -s;
+                                vkl[k] += s * di;
+                                acc_i += s * dkl_reg[k];
+                            }
+                            vj_ij_f[i] += acc_i;
                         }
-                        vj_ij_f[i] += acc_i;
+                    } else if (do_vij) {
+                        float dkl_reg[nf3(LKL)];
+#pragma unroll
+                        for (int k = 0; k < nf3(LKL); ++k) dkl_reg[k] = dkl_sh[k * KL + j];
+#pragma unroll
+                        for (int i = 0; i < nf3(LIJ); ++i) {
+                            Component a = ij.xyz[i];
+                            float acc_i = 0.f;
+#pragma unroll
+                            for (int k = 0; k < nf3(LKL); ++k) {
+                                Component b = kl.xyz[k];
+                                float s = rf[addr<M>(a.x + b.x, a.y + b.y, a.z + b.z)];
+                                if ((b.x + b.y + b.z) & 1) s = -s;
+                                acc_i += s * dkl_reg[k];
+                            }
+                            vj_ij_f[i] += acc_i;
+                        }
+                    } else if (do_vkl) {
+#pragma unroll
+                        for (int i = 0; i < nf3(LIJ); ++i) {
+                            Component a = ij.xyz[i];
+                            float di = reuse ? dij0[i] : dij_sh[i * N + tx];
+#pragma unroll
+                            for (int k = 0; k < nf3(LKL); ++k) {
+                                Component b = kl.xyz[k];
+                                float s = rf[addr<M>(a.x + b.x, a.y + b.y, a.z + b.z)];
+                                if ((b.x + b.y + b.z) & 1) s = -s;
+                                vkl[k] += s * di;
+                            }
+                        }
                     }
                 }
-                if (do_vkl || !dir_capable) {
+                if (do_vkl) {
                     reduce_kl_shm<LKL, float>(vj_kl_sh, j, VJ_STRIDE, vkl);
                 }
             }
 
-            if (vij_m_ti != 0u || !dir_capable) {
+            if (vij_m_ti != 0u) {
                 constexpr int B = ij_reduction_width[LIJ] <= 8 ? ij_reduction_width[LIJ] : 8;
                 bool valid_out = ij0 + ty < bounds.npairs_ij;
                 int loc = ij_base + (valid_out ? ij0 + ty : ij0);
@@ -674,9 +663,8 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
     }
 
     constexpr double unscale = 1.0 / double(1U << shift_f32);
-    uint32_t flush_mask = dir_capable ? union_vkl : union_kl;
     for (int j = tid; j < KL; j += N * N) {
-        if ((flush_mask & (1u << (j / N))) && (kl0 + j < bounds.npairs_kl)) {
+        if ((union_vkl & (1u << (j / N))) && (kl0 + j < bounds.npairs_kl)) {
             int kl_loc = kl_base + kl0 + j;
 #pragma unroll
             for (int c = 0; c < nf3(LKL); ++c) {
@@ -1122,7 +1110,8 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
         // 719 + 55*(2*26+55) = 6604 including recurrence and product errors.
         constexpr double ffloat_coeff[] = {382.54, 604.97, 1078., 2068., 3896.225, 6604.};
         tile_bounds[pair_idx/16*3] = q_cond;
-        tile_bounds[pair_idx/16*3+1] = qd * (fp32_coeff[lij] * fp32_roundoff);
+        tile_bounds[pair_idx/16*3+1] = lij <= 6
+                ? qd * (fp32_coeff[lij] * fp32_roundoff) : 0.;
         tile_bounds[pair_idx/16*3+2] = lij <= 5
                 ? qd * (ffloat_coeff[lij] * fp32_roundoff*fp32_roundoff) : 0.;
     }
