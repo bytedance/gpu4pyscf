@@ -302,8 +302,7 @@ void _dot_aux_top(double& out, double *Rt, double *auxvec,
  * [naux_shells,7]  Shell x, y, z, v = 1/ak, v^(3/2), split v and v^(3/2)
  * @endverbatim
  *
- * The packed pointer addresses split Hermite inputs. See packed_row_safe
- * for the row marker.
+ * The packed pointer addresses split Hermite inputs.
  * spherical indicates that the auxiliary basis uses spherical harmonics.
  */
 struct PairGeometry {

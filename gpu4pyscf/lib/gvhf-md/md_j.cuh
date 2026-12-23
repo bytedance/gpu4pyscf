@@ -101,15 +101,6 @@ static inline auto md_j_grid(int nij, int nkl)
     return make_grid(nij, (nkl + nz - 1) / nz, nz);
 }
 
-// Check each coefficient before converting. For out-of-range values
-// the original FP64 vector remains available to the general contraction.
-__device__ static inline bool ffloat_coeff_in_range(double x)
-{
-    unsigned hi = __double2hiint(x) & 0x7fffffffU;
-    constexpr unsigned low = (1023-96) << 20;
-    return hi-low < ((96+12) << 20) || (hi | __double2loint(x)) == 0;
-}
-
 // Load one pair from the bucket's [5, npairs] array. Padded lanes have zero weight.
 __device__ static inline void cache_pair_data(double *out, int stride, const double *pdata,
                                               int npairs, int i, double pad = 2e5)

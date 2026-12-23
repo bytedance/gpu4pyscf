@@ -202,13 +202,8 @@ void aux_to_Rt_kernel(double *out, double *aux, RysIntEnvVars envs,
         int n = group_info[2*ksh_idx + 1];
         int i = ksh_idx - p0;
         ffloat *pout = (ffloat *)(out + aux_xyz_loc[nbas_aux]) + aux_xyz_loc[p0];
-        bool safe = true;
-        for (int j = 0; j < nf3k; ++j) {
-            double v = Rt[j];
-            safe &= ffloat_coeff_in_range(v);
-            pout[j*n + i] = double_to_ffloat_fast(v);
-        }
-        if (!safe) pout[i] = {4096.f, 0.f};
+        for (int j = 0; j < nf3k; ++j)
+            pout[j*n + i] = double_to_ffloat(Rt[j]);
     }
 }
 
@@ -366,13 +361,12 @@ __global__ static void et_transform(double *dm, double *Rt, RysIntEnvVars envs,
     __syncwarp(((1u << W) - 1) << (threadIdx_x % 32 / W * W));
 #else
     __syncthreads();
-    if (!valid && !WRITE_FFLOAT) return;
+    if (!valid) return;
 #endif
     if constexpr (!INVERSE) {
-        int count = valid ? (lij+1)*(lij+2)*(lij+3)/6 : 0;
+        int count = (lij+1)*(lij+2)*(lij+3)/6;
         ffloat *rt_ffloat = WRITE_FFLOAT ? (ffloat *)(Rt + rt_stride) : nullptr;
         bool ffloat_eligible = count >= 4 && count <= 84;
-        bool lane_safe = true;
         for (int n = lane; n < count; n += W) {
             int v = n;
             int t = 0, u = 0;
@@ -406,22 +400,8 @@ __global__ static void et_transform(double *dm, double *Rt, RysIntEnvVars envs,
             } }
             Rt[n*component_stride] = val;
             if constexpr (WRITE_FFLOAT) {
-                if (ffloat_eligible) {
-                    lane_safe &= ffloat_coeff_in_range(val);
-                    rt_ffloat[n*component_stride] = double_to_ffloat_fast(val);
-                }
+                if (ffloat_eligible) rt_ffloat[n*component_stride] = double_to_ffloat(val);
             }
-        }
-        if constexpr (WRITE_FFLOAT) {
-            // Each W-lane group contributes one independent safety flag.
-            lane_mask_t mask = lane_mask_t((1u << W) - 1) << (threadIdx_x % WARP_SIZE / W * W);
-#if defined(__CUDACC__) && !defined(__HIPCC__)
-            bool safe = __all_sync(mask, lane_safe);
-#else
-            // Include padded groups so the subgroup vote is convergent.
-            bool safe = !(__ballot_sync(~lane_mask_t(0), !lane_safe) & mask);
-#endif
-            if (!safe && lane == 0) rt_ffloat[0] = {4096.f, 0.f};
         }
     } else {
         int ni = (li+1)*(li+2)/2, nj = (lj+1)*(lj+2)/2;
