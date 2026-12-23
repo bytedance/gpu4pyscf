@@ -16,43 +16,9 @@
 
 #include "gvhf-md/contract_int3c2e.cuh"
 
-// Int3c2eOpt sends specialized CUDA FP64 batches to unrolled_int3c2e_md.cu.
-// The entry points below route mixed batches to unrolled_int3c2e_md_mixed.cu
-// and handle the remaining FP64 batches with the general recurrence.
-
-// One block per pair batch and auxiliary batch. Visit auxiliary batches in reverse.
-__global__ static
-void contract_dm_kernel(RysIntEnvVars envs, MDMatrix jk,
-                        int *shl_pair_offsets, int *ksh_offsets, uint32_t *bas_ij_idx,
-                        int *pair_ij_loc, int *nsp_lookup, PairGeometry geom)
-{
-    setup_context();
-    int kb = gridDim_x - blockIdx_x - 1;
-    int ksh0 = ksh_offsets[kb];
-    int ksh1 = ksh_offsets[kb+1];
-    int lk = envs.bas[ANG_OF + ksh0*BAS_SLOTS];
-    contract_dm_general(envs, jk, shl_pair_offsets, bas_ij_idx, pair_ij_loc,
-                        nsp_lookup, geom, lk, ksh0, ksh1);
-}
-
-// The reverse contraction assigns the pair batches to the x dimension.
-__global__ static
-void contract_auxvec_kernel(RysIntEnvVars envs, MDMatrix jk,
-                            int *shl_pair_offsets, int *ksh_offsets,
-                            uint32_t *bas_ij_idx, int *pair_ij_loc,
-                            int *aux_loc, int *nsp_lookup, PairGeometry geom)
-{
-    setup_context();
-    int ksh_block_id = gridDim_y - blockIdx_y - 1;
-    int ksh = ksh_offsets[ksh_block_id];
-    int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
-    contract_auxvec_general(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx,
-                             pair_ij_loc, aux_loc, nsp_lookup, geom, lk);
-}
-
 extern "C" {
 /**
- * Accumulate (ij|P) Dji for one transformed density. Mixed mode separates the first nshort pair
+ * Accumulate (ij|P) Dji for one transformed density. Mixed mode separates the first nij_low pair
  * batches so the low-order grid can run without dynamic shared memory.
  *
  * @param[in,out] vj                 Cartesian auxiliary output, accumulated across pair batches.
@@ -72,16 +38,15 @@ extern "C" {
  * @param[in]     centers            Pair planes, split inverse powers and auxiliary records. See
  *                                   PairGeometry.
  * @param[in]     npairs             Orbital pair count and stride of each FP64 pair plane.
- * @param[in]     map                Optional pair and shell indices whose sum selects a theta
- *                                   entry.
- * @param[in]     theta              Cached (theta, geometric prefactor) rows, used only with map.
  * @param[in]     omega              Range-separation parameter. Zero selects the full Coulomb
  *                                   operator.
  * @param[in]     boys               Device Boys tables indexed by total order.
  * @param[in]     mixed              Enable mixed arithmetic for eligible batches.
  * @param[in]     spherical          Nonzero when the auxiliary basis uses spherical projection.
  * @param[in]     nxyz               FP64 input length in doubles before the optional ffloat copy.
- * @param[in]     nshort             Leading pair batches assigned to separate grids in mixed mode.
+ * @param[in]     nij_low            Leading orbital pair batches (LIJ <= 2) on separate mixed grids.
+ * @param[in]     ntasks             Number of FP64 tasks, ignored in mixed mode.
+ * @param[in]     tasks              Host array of angular groups and their batch ranges.
  * @param[in]     stream             CUDA stream for asynchronous launches.
  * @return Zero on success, nonzero on a CUDA launch error.
  */
@@ -90,25 +55,20 @@ int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int nk_low,
                         int nbatches_shl_pair, int nbatches_ksh,
                         int *shl_pair_offsets, int *ksh_offsets, uint32_t *bas_ij_idx,
                         int *pair_ij_loc, int *nsp_lookup, const double *centers, int npairs,
-                        const int *map, const double *theta,
                         double omega, const BoysTaylor *boys, int mixed, int spherical,
-                        int nxyz, int nshort, cudaStream_t stream)
+                        int nxyz, int nij_low, int ntasks, const Fp64Task *tasks,
+                        cudaStream_t stream)
 {
     assert(n_dm == 1);
     ffloat *pack = mixed ? (ffloat *)(dm+nxyz) : nullptr;
-    PairGeometry geom = {centers, npairs, map, theta, pack, (bool)spherical};
+    PairGeometry geom = {centers, npairs, pack, (bool)spherical};
     MDMatrix jk = {vj, dm, n_dm, omega, boys};
     if (mixed) {
         launch_mixed_dm(envs, jk, geom, nbatches_shl_pair, nbatches_ksh, shl_pair_offsets,
-                        ksh_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, shm_size, nshort, nk_low, stream);
+                        ksh_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, shm_size, nij_low, nk_low, stream);
     } else {
-        auto threads = make_block(THREADS, 1);
-        if (shm_size > 0) {
-            cudaFuncSetAttribute(contract_dm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-        }
-        auto blocks = make_grid(nbatches_ksh, nbatches_shl_pair);
-        LAUNCH_KERNEL(contract_dm_kernel, blocks, threads, shm_size, stream,
-                      *envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, nsp_lookup, geom);
+        launch_fp64(envs, jk, geom, true, ntasks, tasks, shl_pair_offsets, ksh_offsets,
+                    bas_ij_idx, pair_ij_loc, nullptr, nsp_lookup, shm_size, stream);
     }
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -120,7 +80,7 @@ int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int nk_low,
 
 /**
  * Accumulate (ij|P) cP in orbital Hermite order for the reverse Et transform. The low-order
- * grid covers the intersection of the leading nshort and nk_low batches in mixed mode.
+ * grid covers the intersection of the leading nij_low and nk_low batches in mixed mode.
  *
  * @param[in,out] vj                 Orbital Hermite output, accumulated across auxiliary batches.
  * @param[in]     auxvec             Auxiliary coefficients after the auxiliary Et transform.
@@ -140,16 +100,15 @@ int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int nk_low,
  * @param[in]     centers            Pair planes, split inverse powers and auxiliary records. See
  *                                   PairGeometry.
  * @param[in]     npairs             Orbital pair count and stride of each FP64 pair plane.
- * @param[in]     map                Optional pair and shell indices whose sum selects a theta
- *                                   entry.
- * @param[in]     theta              Cached (theta, geometric prefactor) rows, used only with map.
  * @param[in]     omega              Range-separation parameter. Zero selects the full Coulomb
  *                                   operator.
  * @param[in]     boys               Device Boys tables indexed by total order.
  * @param[in]     mixed              Enable mixed arithmetic for eligible batches.
  * @param[in]     spherical          Nonzero when the auxiliary basis uses spherical projection.
  * @param[in]     nxyz               FP64 input length in doubles before the optional ffloat copy.
- * @param[in]     nshort             Leading pair batches assigned to separate grids in mixed mode.
+ * @param[in]     nij_low            Leading orbital pair batches (LIJ <= 2) on separate mixed grids.
+ * @param[in]     ntasks             Number of FP64 tasks, ignored in mixed mode.
+ * @param[in]     tasks              Host array of angular groups and their batch ranges.
  * @param[in]     stream             CUDA stream for asynchronous launches.
  * @return Zero on success, nonzero on a CUDA launch error.
  */
@@ -159,28 +118,21 @@ int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int nk_low,
                             int *shl_pair_offsets, int *ksh_offsets,
                             uint32_t *bas_ij_idx, int *pair_ij_loc, int *aux_loc,
                             int *nsp_lookup, const double *centers, int npairs,
-                            const int *map, const double *theta,
                             double omega, const BoysTaylor *boys, int mixed, int spherical,
-                            int nxyz, int nshort,
+                            int nxyz, int nij_low, int ntasks, const Fp64Task *tasks,
                             cudaStream_t stream)
 {
     assert(n_dm == 1);
     ffloat *pack = mixed ? (ffloat *)(auxvec+nxyz) : nullptr;
-    PairGeometry geom = {centers, npairs, map, theta, pack, (bool)spherical};
+    PairGeometry geom = {centers, npairs, pack, (bool)spherical};
     MDMatrix jk = {vj, auxvec, n_dm, omega, boys};
     if (mixed) {
         launch_mixed_auxvec(envs, jk, geom, nbatches_shl_pair, nbatches_ksh, shl_pair_offsets,
                             ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup, shm_size,
-                            nshort, nk_low, stream);
+                            nij_low, nk_low, stream);
     } else {
-        auto threads = make_block(THREADS, 1);
-        if (shm_size > 0) {
-            cudaFuncSetAttribute(contract_auxvec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shm_size);
-        }
-        auto blocks = make_grid(nbatches_shl_pair, nbatches_ksh);
-        LAUNCH_KERNEL(contract_auxvec_kernel, blocks, threads, shm_size, stream,
-                      *envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc,
-                      aux_loc, nsp_lookup, geom);
+        launch_fp64(envs, jk, geom, false, ntasks, tasks, shl_pair_offsets, ksh_offsets,
+                    bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup, shm_size, stream);
     }
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

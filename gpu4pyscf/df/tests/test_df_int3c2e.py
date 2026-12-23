@@ -664,8 +664,11 @@ def test_contract_Et():
 def test_contract_pair_batches(mixed):
     from gpu4pyscf.df import j_engine_3c2e
     # The p-s group spans multiple batches with different splits in each mode.
-    mol = pyscf.M(atom='O 0 0 0; O 1 0 0; O 0 1 0; O 0 0 1; O 1 1 1', basis='def2-svp')
-    auxmol = pyscf.M(atom=mol.atom, basis=[[l, [1., 1.]] for l in range(4)])
+    # Include f-d and f-f pairs with multiple same-center s and p auxiliaries.
+    basis = pyscf.gto.basis.load('def2-svp', 'O') + [[3, [.8, 1.]]]
+    mol = pyscf.M(atom='O 0 0 0; O 1 0 0; O 0 1 0; O 0 0 1; O 1 1 1', basis=basis)
+    auxbasis = [[l, [1., 1.]] for l in range(4)] + [[0, [.5, 1.]], [1, [.5, 1.]]]
+    auxmol = pyscf.M(atom=mol.atom, basis=auxbasis)
     opt = j_engine_3c2e.Int3c2eOpt(mol, auxmol).build(cutoff=1e-14)
     rng = np.random.default_rng(10)
     dm = rng.random((mol.nao, mol.nao)) - .5
@@ -678,11 +681,12 @@ def test_contract_pair_batches(mixed):
     assert abs(rho.get() - np.einsum('ijP,ji->P', eri, dm)).max() < 1e-11
     assert abs(vj.get() - np.einsum('ijP,P->ij', eri, aux)).max() < 1e-11
 
-def test_contract_auxvec_split_atom():
+@pytest.mark.parametrize('lk,nshell', [(1, 129), (3, 33)])
+def test_contract_auxvec_split_atom(lk, nshell):
     from gpu4pyscf.df import j_engine_3c2e
     mol = pyscf.M(atom='He 0 0 0; He 1 0 2', basis=[[0, [1., 1.]], [3, [.8, 1.]]])
-    # One more f shell than fits in a single shared-memory stage.
-    auxmol = pyscf.M(atom=mol.atom, basis=[[3, [a, 1.]] for a in np.geomspace(.1, 10., 33)])
+    # The p shells on each center span two shared-memory stages.
+    auxmol = pyscf.M(atom=mol.atom, basis=[[lk, [a, 1.]] for a in np.geomspace(.1, 10., nshell)])
     aux = np.random.default_rng(10).random(auxmol.nao) - .5
     vj = j_engine_3c2e.contract_int3c2e_auxvec(mol, auxmol, aux, mixed_precision=False)
     ref = np.einsum('ijP,P->ij', incore.aux_e2(mol, auxmol), aux)

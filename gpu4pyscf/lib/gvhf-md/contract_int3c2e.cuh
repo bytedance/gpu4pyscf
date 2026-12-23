@@ -302,19 +302,36 @@ void _dot_aux_top(double& out, double *Rt, double *auxvec,
  * [naux_shells,7]  Shell x, y, z, v = 1/ak, v^(3/2), split v and v^(3/2)
  * @endverbatim
  *
- * When map is present, map[p] + map[stride + ksh - envs.nbas] selects a
- * theta row containing 1/(u+v) and w*v^(3/2)/sqrt(u+v). The packed pointer
- * addresses split Hermite inputs. See packed_row_safe for the row marker.
+ * The packed pointer addresses split Hermite inputs. See packed_row_safe
+ * for the row marker.
  * spherical indicates that the auxiliary basis uses spherical harmonics.
  */
 struct PairGeometry {
     const double *data;
     int stride;
-    const int *map;
-    const double *theta;
     const ffloat *packed;
     bool spherical;
 };
+
+// Compute scaled Boys values for either direction of the general recurrence.
+// In the far field the inverse exponent sum cancels from every radial order.
+__device__ static inline void boys_3c2e(const MDMatrix& jk, double *out, int order,
+                                      int stride, double rr, double inv_theta, double weight)
+{
+    if (jk.omega == 0. && rr >= boys_cutoff(order) * inv_theta) {
+        constexpr double HALF_SQRT_PI = 0.88622692545275801365;
+        double inv = rsqrt(rr), inv2 = inv * inv;
+        double f = weight * (HALF_SQRT_PI * inv);
+        out[0] = f;
+        for (int n = 1; n <= order; ++n) {
+            f *= (1 - 2*n) * inv2;
+            out[n*stride] = f;
+        }
+    } else {
+        double s = rsqrt(inv_theta);
+        boys_fn(jk.boys, out, s*s, rr, jk.omega, weight*s, order, 0, stride);
+    }
+}
 
 /**
  * Use shared-memory recurrence for a pair batch and one auxiliary shell. Reduce the contributions
@@ -329,8 +346,7 @@ struct PairGeometry {
  *                                  batch.
  * @param[in]     nsp_lookup        Pairs per block indexed by (lij,lk), with L_AUX_MAX+1 columns.
  * @param[in]     ksh               Auxiliary shell index in the combined basis.
- * @param[in]     geom              Pair and shell geometry, optional exponent cache and split
- *                                  coefficients.
+ * @param[in]     geom              Pair and shell geometry and split coefficients.
  */
 template <int LK, int RT_SIZE> __device__ inline
 void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
@@ -401,49 +417,8 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
                 double rr = xpq*xpq + ypq*ypq + zpq*zpq;
                 double u = geom.data[p + 3*geom.stride];
                 double c4 = geom.data[p + 4*geom.stride];
-                if (jk.omega == 0.) {
-                    double cutoff_m = (double)boys_cutoff(order);
-                    double theta = 0., fac = 0., arg = 0.;
-                    bool far;
-                    if (geom.map) {
-                        int idx = geom.map[p] + geom.map[geom.stride + ksh - envs.nbas];
-                        double2 item = ((const double2 *)geom.theta)[idx];
-                        theta = D2X(item);
-                        fac = D2Y(item) * ck_raw;
-                        arg = theta * rr;
-                        far = (arg >= cutoff_m);
-                    } else {
-                        far = (rr >= cutoff_m * (u + rk_geom[3]));
-                        if (!far) {
-                            double s = rsqrt(u + rk_geom[3]);
-                            theta = s * s;
-                            fac = (c4 * rk_geom[4] * ck_raw) * s;
-                            arg = theta * rr;
-                        }
-                    }
-                    if (far) {
-                        constexpr double HALF_SQRT_PI = 0.88622692545275801365;
-                        double inv = rsqrt(rr), inv2 = inv * inv;
-                        double f = (c4 * rk_geom[4] * ck_raw) * (HALF_SQRT_PI * inv);
-                        gamma_inc[0] = f;
-                        for (int n = 1; n <= order; ++n) {
-                            f *= (1 - 2*n) * inv2;
-                            gamma_inc[n*nsp_per_block] = f;
-                        }
-                    } else {
-                        boys_taylor(jk.boys[order], gamma_inc, arg, order, nsp_per_block);
-                        double a2 = -2. * theta;
-                        for (int n = 0; n <= order; ++n) {
-                            gamma_inc[n*nsp_per_block] *= fac;
-                            fac *= a2;
-                        }
-                    }
-                } else {
-                    double s = rsqrt(u + rk_geom[3]);
-                    double theta = s * s;
-                    double fac = (c4 * rk_geom[4] * ck_raw) * s;
-                    boys_fn(jk.boys, gamma_inc, theta, rr, jk.omega, fac, order, 0, nsp_per_block);
-                }
+                boys_3c2e(jk, gamma_inc, order, nsp_per_block, rr,
+                          u + rk_geom[3], c4 * rk_geom[4] * ck_raw);
             }
         }
         if (Rt_id == 0) {
@@ -523,8 +498,8 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
 
     __syncthreads();
     double vj_aux[nfk];
-    if (geom.spherical) dot_Et_top_3c<LK>(vj_aux, vj_xyz, ak);
-    else dot_Et_3c<LK>(vj_aux, vj_xyz, ak);
+    if (geom.spherical) hermite_to_aux_cart_for_spherical<LK>(vj_aux, vj_xyz, ak);
+    else hermite_to_aux_cart<LK>(vj_aux, vj_xyz, ak);
     int *ao_loc = envs.ao_loc;
     int k0 = ao_loc[ksh] - ao_loc[envs.nbas];
     int lane = thread_id % WARP_SIZE;
@@ -568,8 +543,7 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
  *                                  batch.
  * @param[in]     aux_loc           Auxiliary Hermite offsets indexed relative to envs.nbas.
  * @param[in]     nsp_lookup        Pairs per block indexed by (lij,lk), with L_AUX_MAX+1 columns.
- * @param[in]     geom              Pair and shell geometry, optional exponent cache and split
- *                                  coefficients.
+ * @param[in]     geom              Pair and shell geometry and split coefficients.
  */
 template <int LK, int IJ_SIZE, int RT_SIZE> __device__ inline
 void unroll_contract_auxvec(RysIntEnvVars& envs, MDMatrix& jk,
@@ -636,11 +610,9 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, MDMatrix& jk,
         double yij = geom.data[p + geom.stride];
         double zij = geom.data[p + 2*geom.stride];
         double u_ij = 0., c4_ij = 0.;
-        int map_p = 0;
         if (Rt_id == 0 && pair_ij < shl_pair1) {
             u_ij = geom.data[p + 3*geom.stride];
             c4_ij = geom.data[p + 4*geom.stride];
-            if (geom.map) map_p = geom.map[p];
         }
 
         for (int ksh = ksh0; ksh < ksh1; ++ksh) {
@@ -659,49 +631,8 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, MDMatrix& jk,
                     for (int n = 0; n <= order; ++n) gamma_inc[n*nsp_per_block] = 0.;
                 } else {
                     double rr = xpq*xpq + ypq*ypq + zpq*zpq;
-                    if (jk.omega == 0.) {
-                        double cutoff_m = (double)boys_cutoff(order);
-                        double theta = 0., fac = 0., arg = 0.;
-                        bool far;
-                        if (geom.map) {
-                            int idx = map_p + geom.map[geom.stride + ksh - envs.nbas];
-                            double2 item = ((const double2 *)geom.theta)[idx];
-                            theta = D2X(item);
-                            fac = D2Y(item);
-                            arg = theta * rr;
-                            far = (arg >= cutoff_m);
-                        } else {
-                            far = (rr >= cutoff_m * (u_ij + rk_geom[3]));
-                            if (!far) {
-                                double s = rsqrt(u_ij + rk_geom[3]);
-                                theta = s * s;
-                                fac = (c4_ij * rk_geom[4]) * s;
-                                arg = theta * rr;
-                            }
-                        }
-                        if (far) {
-                            constexpr double HALF_SQRT_PI = 0.88622692545275801365;
-                            double inv = rsqrt(rr), inv2 = inv * inv;
-                            double f = (c4_ij * rk_geom[4]) * (HALF_SQRT_PI * inv);
-                            gamma_inc[0] = f;
-                            for (int n = 1; n <= order; ++n) {
-                                f *= (1 - 2*n) * inv2;
-                                gamma_inc[n*nsp_per_block] = f;
-                            }
-                        } else {
-                            boys_taylor(jk.boys[order], gamma_inc, arg, order, nsp_per_block);
-                            double a2 = -2. * theta;
-                            for (int n = 0; n <= order; ++n) {
-                                gamma_inc[n*nsp_per_block] *= fac;
-                                fac *= a2;
-                            }
-                        }
-                    } else {
-                        double s = rsqrt(u_ij + rk_geom[3]);
-                        double theta = s * s;
-                        double fac = (c4_ij * rk_geom[4]) * s;
-                        boys_fn(jk.boys, gamma_inc, theta, rr, jk.omega, fac, order, 0, nsp_per_block);
-                    }
+                    boys_3c2e(jk, gamma_inc, order, nsp_per_block, rr,
+                              u_ij + rk_geom[3], c4_ij * rk_geom[4]);
                 }
             }
             if (Rt_id == 0) {
@@ -778,7 +709,7 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, MDMatrix& jk,
     }
 }
 
-// Shared-memory recurrence for batches outside either mode's specialized kernels.
+// Shared-memory recurrence for higher orders in both precision modes.
 __device__ static inline void contract_dm_general(RysIntEnvVars &envs, MDMatrix &jk,
         int *shl_pair_offsets, uint32_t *bas_ij_idx, int *pair_ij_loc, int *nsp_lookup,
         PairGeometry geom, int lk, int ksh0, int ksh1)
@@ -818,9 +749,23 @@ __device__ static inline void contract_auxvec_general(RysIntEnvVars &envs, MDMat
 void launch_mixed_dm(RysIntEnvVars *envs, MDMatrix jk, PairGeometry geom,
                      int nbatches_shl_pair, int nbatches_ksh, int *shl_pair_offsets,
                      int *ksh_offsets, uint32_t *bas_ij_idx, int *pair_ij_loc,
-                     int *nsp_lookup, int shm_size, int nshort, int nk_low, cudaStream_t stream);
+                     int *nsp_lookup, int shm_size, int nij_low, int nk_low, cudaStream_t stream);
 
 void launch_mixed_auxvec(RysIntEnvVars *envs, MDMatrix jk, PairGeometry geom,
                          int nbatches_shl_pair, int nbatches_ksh, int *shl_pair_offsets,
                          int *ksh_offsets, uint32_t *bas_ij_idx, int *pair_ij_loc, int *aux_loc,
-                         int *nsp_lookup, int shm_size, int nshort, int nk_low, cudaStream_t stream);
+                         int *nsp_lookup, int shm_size, int nij_low, int nk_low, cudaStream_t stream);
+
+// Each host task selects contiguous ranges of pair and auxiliary batches.
+// A negative lk sends a contracted auxiliary block to the general recurrence.
+struct Fp64Task {
+    int lij, lk;
+    int pair_start, pair_count;
+    int aux_start, aux_count;
+    int splits;
+};
+
+void launch_fp64(RysIntEnvVars *envs, MDMatrix jk, PairGeometry geom, bool dm,
+                 int ntasks, const Fp64Task *tasks, int *pair_offsets, int *ksh_offsets,
+                 uint32_t *bas_ij_idx, int *pair_loc, int *aux_loc, int *nsp_lookup,
+                 int shm_size, cudaStream_t stream);

@@ -13,10 +13,9 @@
 # limitations under the License.
 
 import ctypes
-import math
 import numpy as np
 import cupy as cp
-from pyscf.gto.mole import ANG_OF, ATOM_OF, PTR_EXP, PTR_COEFF, PTR_COORD, conc_env
+from pyscf.gto.mole import ANG_OF, ATOM_OF, PTR_EXP, conc_env
 from gpu4pyscf import BACKEND, __config__
 from gpu4pyscf.lib.rys import _get_boys_table
 from gpu4pyscf.lib import logger
@@ -31,9 +30,7 @@ from gpu4pyscf.scf.j_engine import (
 THREADS = 128
 
 def _sort_aux_by_atom(auxmol):
-    """Within each (lk, ctr == 1) block of a decontracted SortedGTO, group shells
-    by (atom_id, -exp) so same-atom shells are contiguous for O(1) far-field
-    atom-multipole collapse."""
+    """Group single-primitive shells by atom, tightest first, for same-center batches."""
     bas = auxmol._bas
     env = auxmol._env
     perm = np.arange(len(bas), dtype=np.int32)
@@ -203,11 +200,10 @@ class Int3c2eOpt:
                                                   np.hstack([aux, split(aux[:,3:])]).ravel()]))
 
         simple_aux = bool(aux_lmax <= 4 and auxmol.uniq_l_ctr[:,1].max() == 1)
-        self._simple_aux = simple_aux
-        self._dm_scheme, self._dm_shm_simple = _int3c2e_dm_scheme(lmax, aux_lmax)
-        self._auxvec_scheme, self._aux_shm_simple = _int3c2e_auxvec_scheme(lmax, aux_lmax)
+        self._dm_scheme = _int3c2e_dm_scheme(lmax, aux_lmax)
+        self._auxvec_scheme = _int3c2e_auxvec_scheme(lmax, aux_lmax)
         # The first four groups, ss, ps, pp and ds, have pair order at most two.
-        self._short_blocks = min(4, low_blocks) if simple_aux else 0
+        self._dm_low_pair_blocks = min(4, low_blocks) if simple_aux else 0
         l = auxmol._bas[:,ANG_OF]
         self._low_aux = int(np.count_nonzero(l <= 2))
         nf3 = (l+1)*(l+2)*(l+3)//6
@@ -219,7 +215,7 @@ class Int3c2eOpt:
         self._aux_data = (asarray(auxmol.recontract_coef), asarray(auxmol.recontract_bas),
                           asarray(auxmol.recontraction_idx), auxmol.c_ao_loc, self._aux_loc)
 
-        # Mixed precision uses separate short and long grids. Shorter
+        # Mixed precision puts low-order pairs on a separate grid. Smaller
         # chunks keep the small grid of high angular orders occupied.
         def pair_chunks(low, high):
             chunks = []
@@ -227,16 +223,16 @@ class Int3c2eOpt:
                 step = low if li+lj <= 2 else high if li+lj <= 4 else 64
                 chunks.append(np.arange(a, b, step, dtype=np.int32))
             return chunks
-        aux_pair_chunks = pair_chunks(512, 256)
-        aux_pair_offsets_cpu = np.hstack(aux_pair_chunks + [offsets[-1:]])
-        self._aux_pair_offsets = asarray(aux_pair_offsets_cpu)
+        # Each FP64 auxvec thread owns one pair in its Et output batch.
+        aux_pair_offsets = np.hstack(pair_chunks(THREADS, THREADS) + [offsets[-1:]])
+        self._aux_pair_offsets = asarray(aux_pair_offsets)
         chunks = pair_chunks(384, 128)
         self._mixed_pair_offsets = asarray(np.hstack(chunks + [offsets[-1:]]))
         # A separate grid for f and g targets needs enough orbital
         # chunks to schedule a complete wave on its own.
-        self._aux_short = sum(map(len, chunks[:self._short_blocks]))
-        if self._aux_short < __config__.props['multiProcessorCount']:
-            self._aux_short = 0
+        self._aux_low_pair_blocks = sum(map(len, chunks[:self._dm_low_pair_blocks]))
+        if self._aux_low_pair_blocks < __config__.props['multiProcessorCount']:
+            self._aux_low_pair_blocks = 0
 
         # Split auxiliary shells into batches for the general and mixed kernels.
         ksh_offsets = []
@@ -244,24 +240,21 @@ class Int3c2eOpt:
         k0 = k1 = mol.nbas
         for (lk, ctr), n in zip(auxmol.uniq_l_ctr, auxmol.l_ctr_counts):
             k0, k1 = k1, k1 + n
-            if lk <= 1 and ctr == 1:
+            # Auxvec groups s, p and d shells by center, higher orders by fours.
+            if lk <= 2:
                 ptr = _bas_cpu[k0:k1,PTR_BAS_COORD]
-                starts = np.flatnonzero(np.r_[True, np.diff(ptr) != 0])
-                ends = np.r_[starts[1:], n]
-                ksh_offsets.append(k0 + starts)
-                step = 8 if lk == 0 else 6
-                for s, e in zip(starts, ends):
-                    dm_ksh_offsets.append(np.arange(k0 + s, k0 + e, step, dtype=np.int32))
-            elif lk <= 2:
-                # Combine s, p or d shells with the same center.
-                ptr = _bas_cpu[k0:k1,PTR_BAS_COORD]
-                starts = np.flatnonzero(np.r_[True, np.diff(ptr) != 0])
-                ksh_offsets.append(k0 + starts)
-                dm_ksh_offsets.append(np.arange(k0, k1, 1, dtype=np.int32))
+                starts = k0 + np.flatnonzero(np.r_[True, np.diff(ptr) != 0])
             else:
-                # Keep batches short when the high orders use shared memory.
-                ksh_offsets.append(np.arange(k0, k1, 4, dtype=np.int32))
-                dm_ksh_offsets.append(np.arange(k0, k1, 1, dtype=np.int32))
+                starts = np.arange(k0, k1, 4, dtype=np.int32)
+            ksh_offsets.append(starts)
+
+            # DM batches only single-primitive s and p shells on the same center.
+            if lk <= 1 and ctr == 1:
+                step = 8 if lk == 0 else 6
+                for start, end in zip(starts, np.r_[starts[1:], k1]):
+                    dm_ksh_offsets.append(np.arange(start, end, step, dtype=np.int32))
+            else:
+                dm_ksh_offsets.append(np.arange(k0, k1, dtype=np.int32))
         ksh_offsets.append(np.int32(k1))
         ksh_offsets = np.hstack(ksh_offsets, dtype=np.int32)
         self._low_aux_blocks = int(np.searchsorted(ksh_offsets, mol.nbas + self._low_aux))
@@ -276,131 +269,32 @@ class Int3c2eOpt:
         self._dm_ksh_offsets = asarray(dm_ksh_offsets)
         self._ao_data = None
 
-        self._build_fast_3c2e(
-            mol, auxmol, _bas_cpu, _env_cpu, aux,
-            aux_pair_chunks, aux_pair_offsets_cpu, ksh_offsets, dm_ksh_offsets)
-
-        # Cache repeated exponent combinations with storage bounded by the
-        # size of the pair list even when every atom has a different basis.
-        u, iu = np.unique(geom[3], return_inverse=True)
-        v, iv = np.unique(aux[:,3], return_inverse=True)
-        if len(u) * len(v) <= 8 * (len(i) + len(aux)):
-            self._theta_map = asarray(np.r_[iu, iv*len(u)], dtype=np.int32)
-            # Store theta and the matching geometric prefactor together.
-            root = 1. / np.sqrt(u + v[:,None])
-            pref = (u*np.sqrt(u) * (2 * np.pi**2.5)) * (v*np.sqrt(v))[:,None]
-            self._theta_cache = asarray(np.stack([root*root, root*pref], axis=-1))
-        else:
-            self._theta_map = cp.empty(0, dtype=np.int32)
-            self._theta_cache = cp.empty(0)
+        # Fp64Task rows index existing Et and auxiliary batch boundaries.
+        # The CUDA dispatcher owns the supported (lij, lk) combinations.
+        shell_bounds = mol.nbas + np.cumsum(np.r_[0, auxmol.l_ctr_counts])
+        dm_bounds = np.searchsorted(dm_ksh_offsets, shell_bounds)
+        aux_bounds = np.searchsorted(ksh_offsets, shell_bounds)
+        pair_bounds = np.searchsorted(aux_pair_offsets, offsets)
+        dm_tasks = []
+        aux_tasks = []
+        target_blocks = 4 * __config__.props['multiProcessorCount']
+        for i, (li, lj) in enumerate(self.bas_pair_cache):
+            npairs = int(offsets[i+1] - offsets[i])
+            if npairs == 0:
+                continue
+            ntile = int(pair_bounds[i+1] - pair_bounds[i])
+            for k, (lk, ctr) in enumerate(auxmol.uniq_l_ctr):
+                order = lk if ctr == 1 else -1
+                ndm = int(dm_bounds[k+1] - dm_bounds[k])
+                naux = int(aux_bounds[k+1] - aux_bounds[k])
+                # Split the contracted dimension when the output grid is small.
+                psplit = min(64, (npairs+511)//512, (target_blocks+ndm-1)//ndm)
+                ksplit = min(16, naux, (target_blocks+ntile-1)//ntile)
+                dm_tasks.append((li+lj, order, i, 1, dm_bounds[k], ndm, psplit))
+                aux_tasks.append((li+lj, order, pair_bounds[i], ntile, aux_bounds[k], naux, ksplit))
+        self._dm_tasks = np.asarray(dm_tasks, dtype=np.int32)
+        self._aux_tasks = np.asarray(aux_tasks, dtype=np.int32)
         return self
-
-    def _build_fast_3c2e(self, mol, auxmol, _bas_cpu, _env_cpu, aux,
-                         aux_pair_chunks, aux_pair_offsets_cpu,
-                         ksh_offsets, dm_ksh_offsets):
-        bas_aux = _bas_cpu[mol.nbas:]
-        n_aux_shl = auxmol.nbas
-        aux_vw = np.ascontiguousarray(aux[:, 3:5], dtype=np.float64)
-        aux_ak_ck = np.empty((n_aux_shl, 2), dtype=np.float64)
-        aux_ak_ck[:, 0] = _env_cpu[bas_aux[:, PTR_EXP]]
-        aux_ak_ck[:, 1] = _env_cpu[bas_aux[:, PTR_COEFF]]
-        aux_ao_off = np.ascontiguousarray(auxmol.p_ao_loc[:-1], dtype=np.int32)
-
-        # Group ctr == 1 aux shells (lk <= 4) into contiguous same-atom records.
-        atom_xyzm = []
-        atom_srange = []
-        kbatches = []
-        aux_blocks = []
-        # Each atom record must fit STAGE_SHELLS in md_3c2e_auxvec_f64_kernel.
-        stage_shells = (192, 144, 96, 32, 32)
-        dm_batch_s = (8, 6, 1, 1, 1)
-
-        s0 = 0
-        for (lk_raw, ctr_raw), n_raw in zip(auxmol.uniq_l_ctr, auxmol.l_ctr_counts):
-            lk = int(lk_raw)
-            ctr = int(ctr_raw)
-            n = int(n_raw)
-            s1 = s0 + n
-            if n == 0:
-                continue
-            if ctr == 1 and lk <= 4:
-                atom0 = len(atom_xyzm)
-                kb0 = len(kbatches)
-                ptr = bas_aux[s0:s1, PTR_BAS_COORD]
-                starts = np.flatnonzero(np.r_[True, np.diff(ptr) != 0])
-                ends = np.r_[starts[1:], n]
-                bstep = dm_batch_s[lk]
-                capacity = stage_shells[lk]
-                for st, en in zip(starts, ends):
-                    end = s0 + int(en)
-                    for gs0 in range(s0 + int(st), end, capacity):
-                        gs1 = min(gs0 + capacity, end)
-                        qx, qy, qz = aux[gs0, :3]
-                        vmax = float(aux[gs0:gs1, 3].max())
-                        a_id = len(atom_xyzm)
-                        atom_xyzm.append((qx, qy, qz, vmax))
-                        atom_srange.append((gs0, gs1))
-                        for bs0 in range(gs0, gs1, bstep):
-                            bs1 = min(bs0 + bstep, gs1)
-                            kbatches.append((a_id, bs0, bs1, 0))
-                n_atoms = len(atom_xyzm) - atom0
-                n_kb = len(kbatches) - kb0
-            else:
-                atom0 = n_atoms = kb0 = n_kb = 0
-            shells = (mol.nbas + s0, mol.nbas + s1)
-            i, j = np.searchsorted(dm_ksh_offsets, shells)
-            dm_k = self._dm_ksh_offsets[i:j + 1]
-            i, j = np.searchsorted(ksh_offsets, shells)
-            aux_k = self._ksh_offsets[i:j + 1]
-            aux_blocks.append((lk, ctr, dm_k, aux_k, atom0, n_atoms, kb0, n_kb))
-            s0 = s1
-
-        # Both directions cover the same shell groups. Only auxvec splits
-        # orbital pairs into chunks, each of which can span multiple tiles.
-        pair_tiles = []
-        fast_aux_tasks = []
-        fast_dm_tasks = []
-        # FP64 orders outside the unrolled table use the general recurrence.
-        # Store the corresponding device offset views once for each direction.
-        self._fp64_dm_batches = []
-        self._fp64_aux_batches = []
-        offsets = self.shl_pair_offsets
-        c1 = 0
-        for g, (li, lj) in enumerate(self.bas_pair_cache):
-            p0, p1 = offsets[g:g + 2]
-            c0, c1 = c1, c1 + len(aux_pair_chunks[g])
-            if p0 == p1:
-                continue
-            t0 = len(pair_tiles)
-            for ci in range(c0, c1):
-                a, b = aux_pair_offsets_cpu[ci:ci + 2]
-                for sub in range(0, b - a, THREADS):
-                    pair_tiles.append((a, b, self.pair_loc[a], sub))
-            n_tiles = len(pair_tiles) - t0
-            lij = int(li + lj)
-            for lk, ctr, dm_k, aux_k, atom0, n_atoms, kb0, n_kb in aux_blocks:
-                if ctr == 1 and lij <= 6 and lk <= 4 and lij + lk < 10:
-                    fast_aux_tasks.append((lij, lk, t0, n_tiles, atom0, n_atoms))
-                    fast_dm_tasks.append((lij, lk, p0, p1, self.pair_loc[p0], kb0, n_kb))
-                else:
-                    self._fp64_dm_batches.append((self._pair_data[1][g:g+2], dm_k))
-                    self._fp64_aux_batches.append((self._aux_pair_offsets[c0:c1+1], aux_k))
-
-        self._fast_atom_xyzm = asarray(
-            np.asarray(atom_xyzm, dtype=np.float64).reshape(-1, 4))
-        self._fast_atom_srange = asarray(
-            np.asarray(atom_srange, dtype=np.int32).reshape(-1, 2))
-        self._fast_aux_vw = asarray(aux_vw)
-        self._fast_aux_ak_ck = asarray(aux_ak_ck)
-        self._fast_aux_ao_off = asarray(aux_ao_off)
-        self._fast_pair_tiles = asarray(
-            np.asarray(pair_tiles, dtype=np.int32).reshape(-1, 4))
-        self._fast_kbatches = asarray(
-            np.asarray(kbatches, dtype=np.int32).reshape(-1, 4))
-        self._fast_aux_tasks = np.ascontiguousarray(
-            fast_aux_tasks, dtype=np.int32).reshape(-1, 6)
-        self._fast_dm_tasks = np.ascontiguousarray(
-            fast_dm_tasks, dtype=np.int32).reshape(-1, 7)
 
     def _ao_transform(self, mat, inverse):
         if self._ao_data is None:
@@ -456,8 +350,6 @@ class Int3c2eOpt:
 
         mixed = __config__.mixed_precision if mixed_precision is None else mixed_precision
         nsp_lookup, shm_size = self._dm_scheme
-        if mixed and self._simple_aux:
-            shm_size = self._dm_shm_simple
         shl_pair_idx, pair_ij_offsets, pair_loc = self._pair_data
         sp_blocks = len(pair_ij_offsets) - 1
         log.debug1('sp_blocks = %d, shm_size = %d B', sp_blocks, shm_size)
@@ -470,52 +362,29 @@ class Int3c2eOpt:
         int3c2e_envs = self.int3c2e_envs
         stream = cp.cuda.get_current_stream()
         vj_aux = cp.zeros((n_dm, naux))
-        theta_map_ptr = ctypes.c_void_p(self._theta_map.data.ptr if self._theta_map.size else 0)
-        batches = ((pair_ij_offsets, self._dm_ksh_offsets),) if mixed else self._fp64_dm_batches
+        ksh_offsets = self._dm_ksh_offsets
         for i_dm in range(n_dm):
             _Et_dot_dm(dm_xyz, dm[i_dm], int3c2e_envs, shl_pair_idx, pair_loc,
                        self._low_pairs, pair_ij_offsets, mixed=mixed)
-            if not mixed:
-                ntasks = len(self._fast_dm_tasks)
-                err = libvhf_md.MD_contract_int3c2e_dm_fast(
-                    ctypes.c_void_p(vj_aux[i_dm].data.ptr),
-                    ctypes.c_void_p(dm_xyz.data.ptr),
-                    boys,
-                    ctypes.c_void_p(self._pair_geom.data.ptr),
-                    ctypes.c_int(len(shl_pair_idx)),
-                    ctypes.c_void_p(self._fast_kbatches.data.ptr),
-                    ctypes.c_void_p(self._fast_atom_xyzm.data.ptr),
-                    ctypes.c_void_p(self._fast_aux_vw.data.ptr),
-                    ctypes.c_void_p(self._fast_aux_ak_ck.data.ptr),
-                    ctypes.c_void_p(self._fast_aux_ao_off.data.ptr),
-                    ctypes.c_int(_spherical),
-                    ctypes.c_int(ntasks),
-                    self._fast_dm_tasks.ctypes.data_as(ctypes.c_void_p),
-                    ctypes.c_void_p(stream.ptr))
-                if err != 0:
-                    raise RuntimeError('MD_contract_int3c2e_dm_fast kernel failed')
-            for p_slice, k_slice in batches:
-                err = libvhf_md.contract_int3c2e_dm(
-                    ctypes.cast(vj_aux[i_dm].data.ptr, ctypes.c_void_p),
-                    ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
-                    ctypes.c_int(1), ctypes.c_int(self._dm_low_aux_blocks),
-                    ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
-                    ctypes.c_int(len(p_slice) - 1),
-                    ctypes.c_int(len(k_slice) - 1),
-                    ctypes.cast(p_slice.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(k_slice.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
-                    ctypes.c_void_p(self._pair_geom.data.ptr), ctypes.c_int(len(shl_pair_idx)),
-                    theta_map_ptr,
-                    ctypes.c_void_p(self._theta_cache.data.ptr),
-                    ctypes.c_double(omega), boys, ctypes.c_int(mixed),
-                    ctypes.c_int(_spherical), ctypes.c_int(dm_xyz_size),
-                    ctypes.c_int(self._short_blocks),
-                    ctypes.c_void_p(stream.ptr))
-                if err != 0:
-                    raise RuntimeError('contract_int3c2e_dm kernel failed')
+            err = libvhf_md.contract_int3c2e_dm(
+                ctypes.cast(vj_aux[i_dm].data.ptr, ctypes.c_void_p),
+                ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(1), ctypes.c_int(self._dm_low_aux_blocks),
+                ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
+                ctypes.c_int(sp_blocks),
+                ctypes.c_int(len(ksh_offsets) - 1),
+                ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
+                ctypes.cast(ksh_offsets.data.ptr, ctypes.c_void_p),
+                ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
+                ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
+                ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
+                ctypes.c_void_p(self._pair_geom.data.ptr), ctypes.c_int(len(shl_pair_idx)),
+                ctypes.c_double(omega), boys, ctypes.c_int(mixed),
+                ctypes.c_int(_spherical), ctypes.c_int(dm_xyz_size),
+                ctypes.c_int(self._dm_low_pair_blocks), ctypes.c_int(len(self._dm_tasks)),
+                ctypes.c_void_p(self._dm_tasks.ctypes.data), ctypes.c_void_p(stream.ptr))
+            if err != 0:
+                raise RuntimeError('contract_int3c2e_dm kernel failed')
         if dm_ndim == 2:
             vj_aux = vj_aux[0]
         log.timer_debug1('processing contract_int3c2e_dm', *t0)
@@ -539,8 +408,6 @@ class Int3c2eOpt:
         assert omega == 0
         mixed = __config__.mixed_precision if mixed_precision is None else mixed_precision
         nsp_lookup, shm_size = self._auxvec_scheme
-        if mixed and self._simple_aux:
-            shm_size = self._aux_shm_simple
         shl_pair_idx, _, pair_loc = self._pair_data
         pair_ij_offsets = self._mixed_pair_offsets if mixed else self._aux_pair_offsets
         sp_blocks = len(pair_ij_offsets) - 1
@@ -561,8 +428,6 @@ class Int3c2eOpt:
         aux_loc = self._aux_loc
         aux_xyz_loc = self._aux_xyz_loc
         stream = cp.cuda.get_current_stream()
-        theta_map_ptr = ctypes.c_void_p(self._theta_map.data.ptr if self._theta_map.size else 0)
-        batches = ((pair_ij_offsets, self._ksh_offsets),) if mixed else self._fp64_aux_batches
         for i_dm in range(n_dm):
             err = libvhf_md.aux_to_Rt(
                 ctypes.c_void_p(aux_xyz.data.ptr),
@@ -576,48 +441,26 @@ class Int3c2eOpt:
                 ctypes.c_void_p(stream.ptr))
             if err:
                 raise RuntimeError('aux_to_Rt kernel failed')
-            if not mixed:
-                ntasks = len(self._fast_aux_tasks)
-                err = libvhf_md.MD_contract_int3c2e_auxvec_fast(
-                    ctypes.c_void_p(vj_xyz[i_dm].data.ptr),
-                    ctypes.c_void_p(aux_xyz.data.ptr),
-                    ctypes.c_void_p(aux_xyz_loc.data.ptr),
-                    boys,
-                    ctypes.c_void_p(self._pair_geom.data.ptr),
-                    ctypes.c_int(len(shl_pair_idx)),
-                    ctypes.c_void_p(self._fast_pair_tiles.data.ptr),
-                    ctypes.c_void_p(self._fast_atom_xyzm.data.ptr),
-                    ctypes.c_void_p(self._fast_atom_srange.data.ptr),
-                    ctypes.c_void_p(self._fast_aux_vw.data.ptr),
-                    ctypes.c_int(_spherical),
-                    ctypes.c_int(ntasks),
-                    self._fast_aux_tasks.ctypes.data_as(ctypes.c_void_p),
-                    ctypes.c_void_p(stream.ptr))
-                if err != 0:
-                    raise RuntimeError('MD_contract_int3c2e_auxvec_fast kernel failed')
-            for p_slice, k_slice in batches:
-                err = libvhf_md.contract_int3c2e_auxvec(
-                    ctypes.cast(vj_xyz[i_dm].data.ptr, ctypes.c_void_p),
-                    ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
-                    ctypes.c_int(1), ctypes.c_int(self._low_aux_blocks),
-                    ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
-                    ctypes.c_int(len(p_slice) - 1),
-                    ctypes.c_int(len(k_slice) - 1),
-                    ctypes.cast(p_slice.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(k_slice.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
-                    ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
-                    ctypes.c_void_p(self._pair_geom.data.ptr), ctypes.c_int(len(shl_pair_idx)),
-                    theta_map_ptr,
-                    ctypes.c_void_p(self._theta_cache.data.ptr),
-                    ctypes.c_double(omega), boys, ctypes.c_int(mixed), ctypes.c_int(_spherical),
-                    ctypes.c_int(self._aux_xyz_size),
-                    ctypes.c_int(self._aux_short),
-                    ctypes.c_void_p(stream.ptr))
-                if err != 0:
-                    raise RuntimeError('contract_int3c2e_auxvec kernel failed')
+            err = libvhf_md.contract_int3c2e_auxvec(
+                ctypes.cast(vj_xyz[i_dm].data.ptr, ctypes.c_void_p),
+                ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
+                ctypes.c_int(1), ctypes.c_int(self._low_aux_blocks),
+                ctypes.byref(int3c2e_envs), ctypes.c_int(shm_size),
+                ctypes.c_int(sp_blocks),
+                ctypes.c_int(ksh_blocks),
+                ctypes.cast(pair_ij_offsets.data.ptr, ctypes.c_void_p),
+                ctypes.cast(ksh_offsets.data.ptr, ctypes.c_void_p),
+                ctypes.cast(shl_pair_idx.data.ptr, ctypes.c_void_p),
+                ctypes.cast(pair_loc.data.ptr, ctypes.c_void_p),
+                ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
+                ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
+                ctypes.c_void_p(self._pair_geom.data.ptr), ctypes.c_int(len(shl_pair_idx)),
+                ctypes.c_double(omega), boys, ctypes.c_int(mixed), ctypes.c_int(_spherical),
+                ctypes.c_int(self._aux_xyz_size),
+                ctypes.c_int(self._aux_low_pair_blocks), ctypes.c_int(len(self._aux_tasks)),
+                ctypes.c_void_p(self._aux_tasks.ctypes.data), ctypes.c_void_p(stream.ptr))
+            if err != 0:
+                raise RuntimeError('contract_int3c2e_auxvec kernel failed')
             vj[i_dm].fill(0.)
             _jengine_dot_Et(vj[i_dm], vj_xyz[i_dm], int3c2e_envs, shl_pair_idx,
                             pair_loc, self._low_pairs, pair_ij_offsets)
@@ -644,9 +487,8 @@ def _int3c2e_dm_scheme(lmax=LMAX, aux_lmax=L_AUX_MAX):
 
     words = (nsp_per_block * unit)[:2*lmax+1, :aux_lmax+1]
     shm_size = int(words.max() * 8)
-    shm_simple = int(words[5:].max(initial=0) * 8)
     nsp_lookup = cp.asarray(nsp_per_block, dtype=np.int32)
-    return (nsp_lookup, shm_size), shm_simple
+    return nsp_lookup, shm_size
 
 def _int3c2e_auxvec_scheme(lmax=LMAX, aux_lmax=L_AUX_MAX):
     li = np.arange(LMAX*2+1)
@@ -671,9 +513,5 @@ def _int3c2e_auxvec_scheme(lmax=LMAX, aux_lmax=L_AUX_MAX):
 
     words = (nsp_per_block * unit)[:2*lmax+1, :aux_lmax+1]
     shm_size = int((words.max() + nf3k) * 8)
-    # try_contract_low_order handles pair orders through 4, plus (5,0), (5,1) and (6,0).
-    general = (li[:,None] >= 5) & (order >= 7)
-    general_words = words[general[:2*lmax+1, :aux_lmax+1]]
-    shm_simple = int((general_words.max() + nf3k) * 8) if general_words.size else 0
     nsp_lookup = asarray(nsp_per_block, dtype=np.int32)
-    return (nsp_lookup, shm_size), shm_simple
+    return nsp_lookup, shm_size

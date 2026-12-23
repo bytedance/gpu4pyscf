@@ -17,6 +17,13 @@
 #pragma once
 #include "gvhf-md/boys_mixed.cuh"
 
+// Combined order LIJ + LK for the specialized three-center kernels.
+__device__ static constexpr int boys_asymptotic_cutoff_3c(int order)
+{
+    constexpr int cutoff[] = {36, 40, 44, 47, 50, 52, 55, 57, 60};
+    return cutoff[order];
+}
+
 /**
  * Index the symmetric quadratic coefficients in contract_d.
  *
@@ -251,29 +258,6 @@ __device__ static inline void contract_aux_spherical(T *sum, const T *aux,
 }
 
 /**
- * Expand p derivatives along one axis. Each paired derivative removes two
- * powers of the displacement and lowers the radial order by one. With a
- * such pairs the monomial has degree p-2a.
- *
- * @param[out] h  h[p][a] multiplies radial seed p-a, for 0 <= 2a <= p <= M.
- * @param[in]  x  Signed displacement on this axis.
- */
-template<int M, class T>
-__device__ static inline void hermite_coefficients(T h[M+1][M/2+1], T x)
-{
-    h[0][0] = T(1);
-#pragma unroll
-    for (int p = 1; p <= M; ++p) {
-        h[p][0] = x * h[p-1][0];
-#pragma unroll
-        for (int a = 1; a <= p/2; ++a) {
-            T lower = T(p-1) * h[p-2][a-1];
-            h[p][a] = 2*a == p ? lower : x*h[p-1][a] + lower;
-        }
-    }
-}
-
-/**
  * Group the density contraction by radial order so shells at the same
  * center can reuse the moments with different exponent-dependent seeds.
  * For displacement r and radial seeds f,
@@ -292,123 +276,232 @@ template<int LIJ, class T>
 __device__ static inline void dm_radial_moments(T *moments, const T *dm, int dm_stride,
                                                 T x, T y, T z)
 {
-    if constexpr (LIJ <= 4) {
-        moments[0] = dm[0];
-        if constexpr (LIJ == 0) return;
+    moments[0] = dm[0];
+    if constexpr (LIJ == 0) return;
 
-        T dx = dm[addr<LIJ>(1,0,0)*dm_stride];
-        T dy = dm[addr<LIJ>(0,1,0)*dm_stride];
-        T dz = dm[addr<LIJ>(0,0,1)*dm_stride];
-        if constexpr (LIJ == 1) {
-            moments[1] = x*dx + (y*dy + z*dz);
-            return;
-        }
+    T dx = dm[addr<LIJ>(1,0,0)*dm_stride];
+    T dy = dm[addr<LIJ>(0,1,0)*dm_stride];
+    T dz = dm[addr<LIJ>(0,0,1)*dm_stride];
+    if constexpr (LIJ == 1) {
+        moments[1] = x*dx + (y*dy + z*dz);
+        return;
+    }
 
-        T dxx = dm[addr<LIJ>(2,0,0)*dm_stride];
-        T dxy = dm[addr<LIJ>(1,1,0)*dm_stride];
-        T dxz = dm[addr<LIJ>(1,0,1)*dm_stride];
-        T dyy = dm[addr<LIJ>(0,2,0)*dm_stride];
-        T dyz = dm[addr<LIJ>(0,1,1)*dm_stride];
-        T dzz = dm[addr<LIJ>(0,0,2)*dm_stride];
-        moments[1] = x*dx + (y*dy + (z*dz + dzz + dyy + dxx));
-        if constexpr (LIJ == 2) {
-            moments[2] = x*(x*dxx + (y*dxy + z*dxz)) + (y*(y*dyy + z*dyz) + z*(z*dzz));
-            return;
-        }
+    T dxx = dm[addr<LIJ>(2,0,0)*dm_stride];
+    T dxy = dm[addr<LIJ>(1,1,0)*dm_stride];
+    T dxz = dm[addr<LIJ>(1,0,1)*dm_stride];
+    T dyy = dm[addr<LIJ>(0,2,0)*dm_stride];
+    T dyz = dm[addr<LIJ>(0,1,1)*dm_stride];
+    T dzz = dm[addr<LIJ>(0,0,2)*dm_stride];
+    moments[1] = x*dx + (y*dy + (z*dz + dzz + dyy + dxx));
+    if constexpr (LIJ == 2) {
+        moments[2] = x*(x*dxx + (y*dxy + z*dxz)) + (y*(y*dyy + z*dyz) + z*(z*dzz));
+        return;
+    }
 
-        T dxxx = dm[addr<LIJ>(3,0,0)*dm_stride];
-        T dxxy = dm[addr<LIJ>(2,1,0)*dm_stride];
-        T dxxz = dm[addr<LIJ>(2,0,1)*dm_stride];
-        T dxyy = dm[addr<LIJ>(1,2,0)*dm_stride];
-        T dxyz = dm[addr<LIJ>(1,1,1)*dm_stride];
-        T dxzz = dm[addr<LIJ>(1,0,2)*dm_stride];
-        T dyyy = dm[addr<LIJ>(0,3,0)*dm_stride];
-        T dyyz = dm[addr<LIJ>(0,2,1)*dm_stride];
-        T dyzz = dm[addr<LIJ>(0,1,2)*dm_stride];
-        T dzzz = dm[addr<LIJ>(0,0,3)*dm_stride];
-        T trace_x = dxzz + dxyy + 3*dxxx;
-        T trace_y = dyzz + dxxy + 3*dyyy;
-        T trace_z = dyyz + dxxz + 3*dzzz;
-        T qx = x*dxx + (y*dxy + (z*dxz + trace_x));
-        T qy = y*dyy + (z*dyz + trace_y);
-        T qz = z*dzz + trace_z;
-        if constexpr (LIJ == 3) {
-            moments[2] = x*qx + (y*qy + z*qz);
-            T cx = x*(x*dxxx + (y*dxxy + z*dxxz)) + (y*(y*dxyy + z*dxyz) + z*(z*dxzz));
-            T cy = y*(y*dyyy + z*dyyz) + z*(z*dyzz);
-            moments[3] = x*cx + (y*cy + z*(z*(z*dzzz)));
-            return;
-        }
+    T dxxx = dm[addr<LIJ>(3,0,0)*dm_stride];
+    T dxxy = dm[addr<LIJ>(2,1,0)*dm_stride];
+    T dxxz = dm[addr<LIJ>(2,0,1)*dm_stride];
+    T dxyy = dm[addr<LIJ>(1,2,0)*dm_stride];
+    T dxyz = dm[addr<LIJ>(1,1,1)*dm_stride];
+    T dxzz = dm[addr<LIJ>(1,0,2)*dm_stride];
+    T dyyy = dm[addr<LIJ>(0,3,0)*dm_stride];
+    T dyyz = dm[addr<LIJ>(0,2,1)*dm_stride];
+    T dyzz = dm[addr<LIJ>(0,1,2)*dm_stride];
+    T dzzz = dm[addr<LIJ>(0,0,3)*dm_stride];
+    T trace_x = dxzz + dxyy + 3*dxxx;
+    T trace_y = dyzz + dxxy + 3*dyyy;
+    T trace_z = dyyz + dxxz + 3*dzzz;
+    T qx = x*dxx + (y*dxy + (z*dxz + trace_x));
+    T qy = y*dyy + (z*dyz + trace_y);
+    T qz = z*dzz + trace_z;
+    if constexpr (LIJ == 3) {
+        moments[2] = x*qx + (y*qy + z*qz);
+        T cx = x*(x*dxxx + (y*dxxy + z*dxxz)) + (y*(y*dxyy + z*dxyz) + z*(z*dxzz));
+        T cy = y*(y*dyyy + z*dyyz) + z*(z*dyzz);
+        moments[3] = x*cx + (y*cy + z*(z*(z*dzzz)));
+        return;
+    }
 
-        T dxxxx = dm[addr<LIJ>(4,0,0)*dm_stride];
-        T dxxxy = dm[addr<LIJ>(3,1,0)*dm_stride];
-        T dxxxz = dm[addr<LIJ>(3,0,1)*dm_stride];
-        T dxxyy = dm[addr<LIJ>(2,2,0)*dm_stride];
-        T dxxyz = dm[addr<LIJ>(2,1,1)*dm_stride];
-        T dxxzz = dm[addr<LIJ>(2,0,2)*dm_stride];
-        T dxyyy = dm[addr<LIJ>(1,3,0)*dm_stride];
-        T dxyyz = dm[addr<LIJ>(1,2,1)*dm_stride];
-        T dxyzz = dm[addr<LIJ>(1,1,2)*dm_stride];
-        T dxzzz = dm[addr<LIJ>(1,0,3)*dm_stride];
-        T dyyyy = dm[addr<LIJ>(0,4,0)*dm_stride];
-        T dyyyz = dm[addr<LIJ>(0,3,1)*dm_stride];
-        T dyyzz = dm[addr<LIJ>(0,2,2)*dm_stride];
-        T dyzzz = dm[addr<LIJ>(0,1,3)*dm_stride];
-        T dzzzz = dm[addr<LIJ>(0,0,4)*dm_stride];
-        T trace2 = dyyzz + dxxzz + dxxyy + 3*(dzzzz + dyyyy + dxxxx);
-        moments[2] = x*qx + (y*qy + (z*qz + trace2));
+    T dxxxx = dm[addr<LIJ>(4,0,0)*dm_stride];
+    T dxxxy = dm[addr<LIJ>(3,1,0)*dm_stride];
+    T dxxxz = dm[addr<LIJ>(3,0,1)*dm_stride];
+    T dxxyy = dm[addr<LIJ>(2,2,0)*dm_stride];
+    T dxxyz = dm[addr<LIJ>(2,1,1)*dm_stride];
+    T dxxzz = dm[addr<LIJ>(2,0,2)*dm_stride];
+    T dxyyy = dm[addr<LIJ>(1,3,0)*dm_stride];
+    T dxyyz = dm[addr<LIJ>(1,2,1)*dm_stride];
+    T dxyzz = dm[addr<LIJ>(1,1,2)*dm_stride];
+    T dxzzz = dm[addr<LIJ>(1,0,3)*dm_stride];
+    T dyyyy = dm[addr<LIJ>(0,4,0)*dm_stride];
+    T dyyyz = dm[addr<LIJ>(0,3,1)*dm_stride];
+    T dyyzz = dm[addr<LIJ>(0,2,2)*dm_stride];
+    T dyzzz = dm[addr<LIJ>(0,1,3)*dm_stride];
+    T dzzzz = dm[addr<LIJ>(0,0,4)*dm_stride];
+    T trace2 = dyyzz + dxxzz + dxxyy + 3*(dzzzz + dyyyy + dxxxx);
+    moments[2] = x*qx + (y*qy + (z*qz + trace2));
 
-        T trace_xx = dxxzz + dxxyy + 6*dxxxx;
-        T trace_xy = dxyzz + 3*(dxyyy + dxxxy);
-        T trace_xz = dxyyz + 3*(dxzzz + dxxxz);
-        T trace_yy = dyyzz + dxxyy + 6*dyyyy;
-        T trace_yz = dxxyz + 3*(dyzzz + dyyyz);
-        T trace_zz = dyyzz + dxxzz + 6*dzzzz;
-        T cx = x*(x*dxxx + (y*dxxy + (z*dxxz + trace_xx)))
-             + (y*(y*dxyy + (z*dxyz + trace_xy)) + z*(z*dxzz + trace_xz));
-        T cy = y*(y*dyyy + (z*dyyz + trace_yy)) + z*(z*dyzz + trace_yz);
-        moments[3] = x*cx + (y*cy + z*(z*(z*dzzz + trace_zz)));
+    T trace_xx = dxxzz + dxxyy + 6*dxxxx;
+    T trace_xy = dxyzz + 3*(dxyyy + dxxxy);
+    T trace_xz = dxyyz + 3*(dxzzz + dxxxz);
+    T trace_yy = dyyzz + dxxyy + 6*dyyyy;
+    T trace_yz = dxxyz + 3*(dyzzz + dyyyz);
+    T trace_zz = dyyzz + dxxzz + 6*dzzzz;
+    T cx = x*(x*dxxx + (y*dxxy + (z*dxxz + trace_xx)))
+         + (y*(y*dxyy + (z*dxyz + trace_xy)) + z*(z*dxzz + trace_xz));
+    T cy = y*(y*dyyy + (z*dyyz + trace_yy)) + z*(z*dyzz + trace_yz);
+    moments[3] = x*cx + (y*cy + z*(z*(z*dzzz + trace_zz)));
 
-        T quartic_xx = x*(x*dxxxx + (y*dxxxy + z*dxxxz))
-                     + (y*(y*dxxyy + z*dxxyz) + z*(z*dxxzz));
-        T quartic_xy = y*(y*dxyyy + z*dxyyz) + z*(z*dxyzz);
-        T quartic_x = x*quartic_xx + (y*quartic_xy + z*(z*(z*dxzzz)));
-        T quartic_y = y*(y*(y*dyyyy + z*dyyyz) + z*(z*dyyzz)) + z*(z*(z*dyzzz));
-        moments[4] = x*quartic_x + (y*quartic_y + z*(z*(z*(z*dzzzz))));
+    T quartic_xx = x*(x*dxxxx + (y*dxxxy + z*dxxxz))
+                 + (y*(y*dxxyy + z*dxxyz) + z*(z*dxxzz));
+    T quartic_xy = y*(y*dxyyy + z*dxyyz) + z*(z*dxyzz);
+    T quartic_x = x*quartic_xx + (y*quartic_xy + z*(z*(z*dxzzz)));
+    T quartic_y = y*(y*(y*dyyyy + z*dyyyz) + z*(z*dyyzz)) + z*(z*(z*dyzzz));
+    moments[4] = x*quartic_x + (y*quartic_y + z*(z*(z*(z*dzzzz))));
+}
+
+// Keep the order-5 and order-6 polynomials unrolled for both precisions.
+template<int L, class T>
+__device__ static inline void dm_batch_radial_moments(T *m, const T *d, int s, T x, T y, T z)
+{
+    if constexpr (L <= 4) {
+        dm_radial_moments<L>(m, d, s, x, y, z);
+    }
+    else if constexpr (L == 5) {
+        m[0] = d[0*s];
+        m[1] = (x*(d[21*s]) + (y*(d[6*s]) + (z*(d[1*s]) + d[2*s] + d[11*s] + d[36*s])));
+        m[2] = (x*((x*(d[36*s]) + (y*(d[26*s]) + (z*(d[22*s]) + (d[23*s] + d[30*s] + 3*d[46*s]))))) + (y*((y*(d[11*s]) + (z*(d[7*s]) + (d[8*s] + d[40*s] + 3*d[15*s])))) + (z*((z*(d[2*s]) + (d[12*s] + d[37*s] + 3*d[3*s]))) + (d[13*s] + d[38*s] + d[43*s] + 3*(d[4*s] + d[18*s] + d[52*s])))));
+        m[3] = (x*((x*((x*(d[46*s]) + (y*(d[40*s]) + (z*(d[37*s]) + (d[38*s] + d[43*s] + 6*d[52*s]))))) + (y*((y*(d[30*s]) + (z*(d[27*s]) + (d[28*s] + 3*(d[33*s] + d[49*s]))))) + (z*((z*(d[23*s]) + (d[31*s] + 3*(d[24*s] + d[47*s])))) + (d[32*s] + 3*(d[25*s] + d[35*s] + d[48*s] + d[51*s]) + 15*d[55*s]))))) + (y*((y*((y*(d[15*s]) + (z*(d[12*s]) + (d[13*s] + d[43*s] + 6*d[18*s])))) + (z*((z*(d[8*s]) + (d[41*s] + 3*(d[9*s] + d[16*s])))) + (d[42*s] + 3*(d[10*s] + d[17*s] + d[45*s] + d[54*s]) + 15*d[20*s])))) + z*((z*((z*(d[3*s]) + (d[13*s] + d[38*s] + 6*d[4*s]))) + (d[44*s] + 3*(d[14*s] + d[19*s] + d[39*s] + d[53*s]) + 15*d[5*s])))));
+        m[4] = (x*((x*((x*((x*(d[52*s]) + (y*(d[49*s]) + (z*(d[47*s]) + (d[48*s] + d[51*s] + 10*d[55*s]))))) + (y*((y*(d[43*s]) + (z*(d[41*s]) + (d[42*s] + 3*d[45*s] + 6*d[54*s])))) + z*((z*(d[38*s]) + (d[44*s] + 3*d[39*s] + 6*d[53*s])))))) + (y*((y*((y*(d[33*s]) + (z*(d[31*s]) + (d[32*s] + 3*d[51*s] + 6*d[35*s])))) + z*((z*(d[28*s]) + 3*(d[29*s] + d[34*s] + d[50*s]))))) + z*(z*((z*(d[24*s]) + (d[32*s] + 3*d[48*s] + 6*d[25*s]))))))) + (y*((y*((y*((y*(d[18*s]) + (z*(d[16*s]) + (d[17*s] + d[45*s] + 10*d[20*s])))) + z*((z*(d[13*s]) + (d[44*s] + 3*d[14*s] + 6*d[19*s]))))) + z*(z*((z*(d[9*s]) + (d[42*s] + 3*d[17*s] + 6*d[10*s])))))) + z*(z*(z*((z*(d[4*s]) + (d[14*s] + d[39*s] + 10*d[5*s])))))));
+        m[5] = (x*((x*((x*((x*((x*(d[55*s]) + (y*(d[54*s]) + z*(d[53*s])))) + (y*((y*(d[51*s]) + z*(d[50*s]))) + z*(z*(d[48*s]))))) + (y*((y*((y*(d[45*s]) + z*(d[44*s]))) + z*(z*(d[42*s])))) + z*(z*(z*(d[39*s])))))) + (y*((y*((y*((y*(d[35*s]) + z*(d[34*s]))) + z*(z*(d[32*s])))) + z*(z*(z*(d[29*s]))))) + z*(z*(z*(z*(d[25*s]))))))) + (y*((y*((y*((y*((y*(d[20*s]) + z*(d[19*s]))) + z*(z*(d[17*s])))) + z*(z*(z*(d[14*s]))))) + z*(z*(z*(z*(d[10*s])))))) + z*(z*(z*(z*(z*(d[5*s])))))));
+    }
+    else if constexpr (L == 6) {
+        m[0] = d[0*s];
+        m[1] = (x*(d[28*s]) + (y*(d[7*s]) + (z*(d[1*s]) + d[2*s] + d[13*s] + d[49*s])));
+        m[2] = (x*((x*(d[49*s]) + (y*(d[34*s]) + (z*(d[29*s]) + (d[30*s] + d[39*s] + 3*d[64*s]))))) + (y*((y*(d[13*s]) + (z*(d[8*s]) + (d[9*s] + d[54*s] + 3*d[18*s])))) + (z*((z*(d[2*s]) + (d[14*s] + d[50*s] + 3*d[3*s]))) + (d[15*s] + d[51*s] + d[58*s] + 3*(d[4*s] + d[22*s] + d[74*s])))));
+        m[3] = (x*((x*((x*(d[64*s]) + (y*(d[54*s]) + (z*(d[50*s]) + (d[51*s] + d[58*s] + 6*d[74*s]))))) + (y*((y*(d[39*s]) + (z*(d[35*s]) + (d[36*s] + 3*(d[43*s] + d[68*s]))))) + (z*((z*(d[30*s]) + (d[40*s] + 3*(d[31*s] + d[65*s])))) + (d[41*s] + 3*(d[32*s] + d[46*s] + d[66*s] + d[71*s]) + 15*d[80*s]))))) + (y*((y*((y*(d[18*s]) + (z*(d[14*s]) + (d[15*s] + d[58*s] + 6*d[22*s])))) + (z*((z*(d[9*s]) + (d[55*s] + 3*(d[10*s] + d[19*s])))) + (d[56*s] + 3*(d[11*s] + d[20*s] + d[61*s] + d[77*s]) + 15*d[25*s])))) + (z*((z*((z*(d[3*s]) + (d[15*s] + d[51*s] + 6*d[4*s]))) + (d[59*s] + 3*(d[16*s] + d[23*s] + d[52*s] + d[75*s]) + 15*d[5*s]))) + (d[60*s] + 3*(d[17*s] + d[24*s] + d[53*s] + d[63*s] + d[76*s] + d[79*s]) + 15*(d[6*s] + d[27*s] + d[83*s])))));
+        m[4] = (x*((x*((x*((x*(d[74*s]) + (y*(d[68*s]) + (z*(d[65*s]) + (d[66*s] + d[71*s] + 10*d[80*s]))))) + (y*((y*(d[58*s]) + (z*(d[55*s]) + (d[56*s] + 3*d[61*s] + 6*d[77*s])))) + (z*((z*(d[51*s]) + (d[59*s] + 3*d[52*s] + 6*d[75*s]))) + (d[60*s] + 3*(d[53*s] + d[63*s]) + 6*(d[76*s] + d[79*s]) + 45*d[83*s]))))) + (y*((y*((y*(d[43*s]) + (z*(d[40*s]) + (d[41*s] + 3*d[71*s] + 6*d[46*s])))) + (z*((z*(d[36*s]) + 3*(d[37*s] + d[44*s] + d[69*s]))) + (3*(d[38*s] + d[45*s] + d[70*s]) + 9*d[73*s] + 15*(d[48*s] + d[82*s]))))) + z*((z*((z*(d[31*s]) + (d[41*s] + 3*d[66*s] + 6*d[32*s]))) + (3*(d[42*s] + d[47*s] + d[72*s]) + 9*d[67*s] + 15*(d[33*s] + d[81*s]))))))) + (y*((y*((y*((y*(d[22*s]) + (z*(d[19*s]) + (d[20*s] + d[61*s] + 10*d[25*s])))) + (z*((z*(d[15*s]) + (d[59*s] + 3*d[16*s] + 6*d[23*s]))) + (d[60*s] + 3*(d[17*s] + d[79*s]) + 6*(d[24*s] + d[63*s]) + 45*d[27*s])))) + z*((z*((z*(d[10*s]) + (d[56*s] + 3*d[20*s] + 6*d[11*s]))) + (3*(d[57*s] + d[62*s] + d[78*s]) + 9*d[21*s] + 15*(d[12*s] + d[26*s])))))) + z*(z*((z*((z*(d[4*s]) + (d[16*s] + d[52*s] + 10*d[5*s]))) + (d[60*s] + 3*(d[24*s] + d[76*s]) + 6*(d[17*s] + d[53*s]) + 45*d[6*s]))))));
+        m[5] = (x*((x*((x*((x*((x*(d[80*s]) + (y*(d[77*s]) + (z*(d[75*s]) + (d[76*s] + d[79*s] + 15*d[83*s]))))) + (y*((y*(d[71*s]) + (z*(d[69*s]) + (d[70*s] + 3*d[73*s] + 10*d[82*s])))) + z*((z*(d[66*s]) + (d[72*s] + 3*d[67*s] + 10*d[81*s])))))) + (y*((y*((y*(d[61*s]) + (z*(d[59*s]) + (d[60*s] + 6*(d[63*s] + d[79*s]))))) + z*((z*(d[56*s]) + (3*(d[57*s] + d[62*s]) + 6*d[78*s]))))) + z*(z*((z*(d[52*s]) + (d[60*s] + 6*(d[53*s] + d[76*s])))))))) + (y*((y*((y*((y*(d[46*s]) + (z*(d[44*s]) + (d[45*s] + 3*d[73*s] + 10*d[48*s])))) + z*((z*(d[41*s]) + (3*(d[42*s] + d[72*s]) + 6*d[47*s]))))) + z*(z*((z*(d[37*s]) + (3*(d[45*s] + d[70*s]) + 6*d[38*s])))))) + z*(z*(z*((z*(d[32*s]) + (d[42*s] + 3*d[67*s] + 10*d[33*s])))))))) + (y*((y*((y*((y*((y*(d[25*s]) + (z*(d[23*s]) + (d[24*s] + d[63*s] + 15*d[27*s])))) + z*((z*(d[20*s]) + (d[62*s] + 3*d[21*s] + 10*d[26*s]))))) + z*(z*((z*(d[16*s]) + (d[60*s] + 6*(d[17*s] + d[24*s]))))))) + z*(z*(z*((z*(d[11*s]) + (d[57*s] + 3*d[21*s] + 10*d[12*s]))))))) + z*(z*(z*(z*((z*(d[5*s]) + (d[17*s] + d[53*s] + 15*d[6*s]))))))));
+        m[6] = (x*((x*((x*((x*((x*((x*(d[83*s]) + (y*(d[82*s]) + z*(d[81*s])))) + (y*((y*(d[79*s]) + z*(d[78*s]))) + z*(z*(d[76*s]))))) + (y*((y*((y*(d[73*s]) + z*(d[72*s]))) + z*(z*(d[70*s])))) + z*(z*(z*(d[67*s])))))) + (y*((y*((y*((y*(d[63*s]) + z*(d[62*s]))) + z*(z*(d[60*s])))) + z*(z*(z*(d[57*s]))))) + z*(z*(z*(z*(d[53*s]))))))) + (y*((y*((y*((y*((y*(d[48*s]) + z*(d[47*s]))) + z*(z*(d[45*s])))) + z*(z*(z*(d[42*s]))))) + z*(z*(z*(z*(d[38*s])))))) + z*(z*(z*(z*(z*(d[33*s])))))))) + (y*((y*((y*((y*((y*((y*(d[27*s]) + z*(d[26*s]))) + z*(z*(d[24*s])))) + z*(z*(z*(d[21*s]))))) + z*(z*(z*(z*(d[17*s])))))) + z*(z*(z*(z*(z*(d[12*s]))))))) + z*(z*(z*(z*(z*(z*(d[6*s]))))))));
+    }
+}
+
+/**
+ * Compute the gradient part of p-shell moments once per pair for reuse across same-center
+ * auxiliary exponents.
+ *
+ * @param[out] g  Three rows of gradient coefficients for radial orders below L.
+ * @param[in]  d  Source Hermite coefficients.
+ * @param[in]  s  Source component stride in elements.
+ * @param[in]  x  Pair center minus auxiliary center along x.
+ * @param[in]  y  Pair center minus auxiliary center along y.
+ * @param[in]  z  Pair center minus auxiliary center along z.
+ */
+template<int L, class T>
+__device__ static inline void dm_p_grad_moments(T g[3][L > 0 ? L : 1], const T *d, int s, T x, T y, T z)
+{
+    if constexpr (L == 1) {
+        g[0][0] = d[3*s];
+        g[1][0] = d[2*s];
+        g[2][0] = d[1*s];
+    }
+    else if constexpr (L == 2) {
+        g[0][0] = d[6*s];
+        g[0][1] = (x*(2*d[9*s]) + (y*(d[8*s]) + z*(d[7*s])));
+        g[1][0] = d[3*s];
+        g[1][1] = (x*(d[8*s]) + (y*(2*d[5*s]) + z*(d[4*s])));
+        g[2][0] = d[1*s];
+        g[2][1] = (x*(d[7*s]) + (y*(d[4*s]) + z*(2*d[2*s])));
+    }
+    else if constexpr (L == 3) {
+        g[0][0] = d[10*s];
+        g[0][1] = (x*(2*d[16*s]) + (y*(d[13*s]) + (z*(d[11*s]) + (d[12*s] + d[15*s] + 3*d[19*s]))));
+        g[0][2] = (x*((x*(3*d[19*s]) + (y*(2*d[18*s]) + z*(2*d[17*s])))) + (y*((y*(d[15*s]) + z*(d[14*s]))) + z*(z*(d[12*s]))));
+        g[1][0] = d[4*s];
+        g[1][1] = (x*(d[13*s]) + (y*(2*d[7*s]) + (z*(d[5*s]) + (d[6*s] + d[18*s] + 3*d[9*s]))));
+        g[1][2] = (x*((x*(d[18*s]) + (y*(2*d[15*s]) + z*(d[14*s])))) + (y*((y*(3*d[9*s]) + z*(2*d[8*s]))) + z*(z*(d[6*s]))));
+        g[2][0] = d[1*s];
+        g[2][1] = (x*(d[11*s]) + (y*(d[5*s]) + (z*(2*d[2*s]) + (d[8*s] + d[17*s] + 3*d[3*s]))));
+        g[2][2] = (x*((x*(d[17*s]) + (y*(d[14*s]) + z*(2*d[12*s])))) + (y*((y*(d[8*s]) + z*(2*d[6*s]))) + z*(z*(3*d[3*s]))));
+    }
+    else if constexpr (L == 4) {
+        g[0][0] = d[15*s];
+        g[0][1] = (x*(2*d[25*s]) + (y*(d[19*s]) + (z*(d[16*s]) + (d[17*s] + d[22*s] + 3*d[31*s]))));
+        g[0][2] = (x*((x*(3*d[31*s]) + (y*(2*d[28*s]) + (z*(2*d[26*s]) + (2*(d[27*s] + d[30*s]) + 12*d[34*s]))))) + (y*((y*(d[22*s]) + (z*(d[20*s]) + (d[21*s] + 3*(d[24*s] + d[33*s]))))) + z*((z*(d[17*s]) + (d[23*s] + 3*(d[18*s] + d[32*s]))))));
+        g[0][3] = (x*((x*((x*(4*d[34*s]) + (y*(3*d[33*s]) + z*(3*d[32*s])))) + (y*((y*(2*d[30*s]) + z*(2*d[29*s]))) + z*(z*(2*d[27*s]))))) + (y*((y*((y*(d[24*s]) + z*(d[23*s]))) + z*(z*(d[21*s])))) + z*(z*(z*(d[18*s])))));
+        g[1][0] = d[5*s];
+        g[1][1] = (x*(d[19*s]) + (y*(2*d[9*s]) + (z*(d[6*s]) + (d[7*s] + d[28*s] + 3*d[12*s]))));
+        g[1][2] = (x*((x*(d[28*s]) + (y*(2*d[22*s]) + (z*(d[20*s]) + (d[21*s] + 3*(d[24*s] + d[33*s])))))) + (y*((y*(3*d[12*s]) + (z*(2*d[10*s]) + (2*(d[11*s] + d[30*s]) + 12*d[14*s])))) + z*((z*(d[7*s]) + (d[29*s] + 3*(d[8*s] + d[13*s]))))));
+        g[1][3] = (x*((x*((x*(d[33*s]) + (y*(2*d[30*s]) + z*(d[29*s])))) + (y*((y*(3*d[24*s]) + z*(2*d[23*s]))) + z*(z*(d[21*s]))))) + (y*((y*((y*(4*d[14*s]) + z*(3*d[13*s]))) + z*(z*(2*d[11*s])))) + z*(z*(z*(d[8*s])))));
+        g[2][0] = d[1*s];
+        g[2][1] = (x*(d[16*s]) + (y*(d[6*s]) + (z*(2*d[2*s]) + (d[10*s] + d[26*s] + 3*d[3*s]))));
+        g[2][2] = (x*((x*(d[26*s]) + (y*(d[20*s]) + (z*(2*d[17*s]) + (d[23*s] + 3*(d[18*s] + d[32*s])))))) + (y*((y*(d[10*s]) + (z*(2*d[7*s]) + (d[29*s] + 3*(d[8*s] + d[13*s]))))) + z*((z*(3*d[3*s]) + (2*(d[11*s] + d[27*s]) + 12*d[4*s])))));
+        g[2][3] = (x*((x*((x*(d[32*s]) + (y*(d[29*s]) + z*(2*d[27*s])))) + (y*((y*(d[23*s]) + z*(2*d[21*s]))) + z*(z*(3*d[18*s]))))) + (y*((y*((y*(d[13*s]) + z*(2*d[11*s]))) + z*(z*(3*d[8*s])))) + z*(z*(z*(4*d[4*s])))));
+    }
+    else if constexpr (L == 5) {
+        g[0][0] = d[21*s];
+        g[0][1] = (x*(2*d[36*s]) + (y*(d[26*s]) + (z*(d[22*s]) + (d[23*s] + d[30*s] + 3*d[46*s]))));
+        g[0][2] = (x*((x*(3*d[46*s]) + (y*(2*d[40*s]) + (z*(2*d[37*s]) + (2*(d[38*s] + d[43*s]) + 12*d[52*s]))))) + (y*((y*(d[30*s]) + (z*(d[27*s]) + (d[28*s] + 3*(d[33*s] + d[49*s]))))) + (z*((z*(d[23*s]) + (d[31*s] + 3*(d[24*s] + d[47*s])))) + (d[32*s] + 3*(d[25*s] + d[35*s] + d[48*s] + d[51*s]) + 15*d[55*s]))));
+        g[0][3] = (x*((x*((x*(4*d[52*s]) + (y*(3*d[49*s]) + (z*(3*d[47*s]) + (3*(d[48*s] + d[51*s]) + 30*d[55*s]))))) + (y*((y*(2*d[43*s]) + (z*(2*d[41*s]) + (2*d[42*s] + 6*d[45*s] + 12*d[54*s])))) + z*((z*(2*d[38*s]) + (2*d[44*s] + 6*d[39*s] + 12*d[53*s])))))) + (y*((y*((y*(d[33*s]) + (z*(d[31*s]) + (d[32*s] + 3*d[51*s] + 6*d[35*s])))) + z*((z*(d[28*s]) + (3*(d[29*s] + d[34*s] + d[50*s])))))) + z*(z*((z*(d[24*s]) + (d[32*s] + 3*d[48*s] + 6*d[25*s]))))));
+        g[0][4] = (x*((x*((x*((x*(5*d[55*s]) + (y*(4*d[54*s]) + z*(4*d[53*s])))) + (y*((y*(3*d[51*s]) + z*(3*d[50*s]))) + z*(z*(3*d[48*s]))))) + (y*((y*((y*(2*d[45*s]) + z*(2*d[44*s]))) + z*(z*(2*d[42*s])))) + z*(z*(z*(2*d[39*s])))))) + (y*((y*((y*((y*(d[35*s]) + z*(d[34*s]))) + z*(z*(d[32*s])))) + z*(z*(z*(d[29*s]))))) + z*(z*(z*(z*(d[25*s]))))));
+        g[1][0] = d[6*s];
+        g[1][1] = (x*(d[26*s]) + (y*(2*d[11*s]) + (z*(d[7*s]) + (d[8*s] + d[40*s] + 3*d[15*s]))));
+        g[1][2] = (x*((x*(d[40*s]) + (y*(2*d[30*s]) + (z*(d[27*s]) + (d[28*s] + 3*(d[33*s] + d[49*s])))))) + (y*((y*(3*d[15*s]) + (z*(2*d[12*s]) + (2*(d[13*s] + d[43*s]) + 12*d[18*s])))) + (z*((z*(d[8*s]) + (d[41*s] + 3*(d[9*s] + d[16*s])))) + (d[42*s] + 3*(d[10*s] + d[17*s] + d[45*s] + d[54*s]) + 15*d[20*s]))));
+        g[1][3] = (x*((x*((x*(d[49*s]) + (y*(2*d[43*s]) + (z*(d[41*s]) + (d[42*s] + 3*d[45*s] + 6*d[54*s]))))) + (y*((y*(3*d[33*s]) + (z*(2*d[31*s]) + (2*d[32*s] + 6*d[51*s] + 12*d[35*s])))) + z*((z*(d[28*s]) + (3*(d[29*s] + d[34*s] + d[50*s]))))))) + (y*((y*((y*(4*d[18*s]) + (z*(3*d[16*s]) + (3*(d[17*s] + d[45*s]) + 30*d[20*s])))) + z*((z*(2*d[13*s]) + (2*d[44*s] + 6*d[14*s] + 12*d[19*s]))))) + z*(z*((z*(d[9*s]) + (d[42*s] + 3*d[17*s] + 6*d[10*s]))))));
+        g[1][4] = (x*((x*((x*((x*(d[54*s]) + (y*(2*d[51*s]) + z*(d[50*s])))) + (y*((y*(3*d[45*s]) + z*(2*d[44*s]))) + z*(z*(d[42*s]))))) + (y*((y*((y*(4*d[35*s]) + z*(3*d[34*s]))) + z*(z*(2*d[32*s])))) + z*(z*(z*(d[29*s])))))) + (y*((y*((y*((y*(5*d[20*s]) + z*(4*d[19*s]))) + z*(z*(3*d[17*s])))) + z*(z*(z*(2*d[14*s]))))) + z*(z*(z*(z*(d[10*s]))))));
+        g[2][0] = d[1*s];
+        g[2][1] = (x*(d[22*s]) + (y*(d[7*s]) + (z*(2*d[2*s]) + (d[12*s] + d[37*s] + 3*d[3*s]))));
+        g[2][2] = (x*((x*(d[37*s]) + (y*(d[27*s]) + (z*(2*d[23*s]) + (d[31*s] + 3*(d[24*s] + d[47*s])))))) + (y*((y*(d[12*s]) + (z*(2*d[8*s]) + (d[41*s] + 3*(d[9*s] + d[16*s]))))) + (z*((z*(3*d[3*s]) + (2*(d[13*s] + d[38*s]) + 12*d[4*s]))) + (d[44*s] + 3*(d[14*s] + d[19*s] + d[39*s] + d[53*s]) + 15*d[5*s]))));
+        g[2][3] = (x*((x*((x*(d[47*s]) + (y*(d[41*s]) + (z*(2*d[38*s]) + (d[44*s] + 3*d[39*s] + 6*d[53*s]))))) + (y*((y*(d[31*s]) + (z*(2*d[28*s]) + (3*(d[29*s] + d[34*s] + d[50*s]))))) + z*((z*(3*d[24*s]) + (2*d[32*s] + 6*d[48*s] + 12*d[25*s])))))) + (y*((y*((y*(d[16*s]) + (z*(2*d[13*s]) + (d[44*s] + 3*d[14*s] + 6*d[19*s])))) + z*((z*(3*d[9*s]) + (2*d[42*s] + 6*d[17*s] + 12*d[10*s]))))) + z*(z*((z*(4*d[4*s]) + (3*(d[14*s] + d[39*s]) + 30*d[5*s]))))));
+        g[2][4] = (x*((x*((x*((x*(d[53*s]) + (y*(d[50*s]) + z*(2*d[48*s])))) + (y*((y*(d[44*s]) + z*(2*d[42*s]))) + z*(z*(3*d[39*s]))))) + (y*((y*((y*(d[34*s]) + z*(2*d[32*s]))) + z*(z*(3*d[29*s])))) + z*(z*(z*(4*d[25*s])))))) + (y*((y*((y*((y*(d[19*s]) + z*(2*d[17*s]))) + z*(z*(3*d[14*s])))) + z*(z*(z*(4*d[10*s]))))) + z*(z*(z*(z*(5*d[5*s]))))));
+    }
+    else if constexpr (L == 6) {
+        g[0][0] = d[28*s];
+        g[0][1] = (x*(2*d[49*s]) + (y*(d[34*s]) + (z*(d[29*s]) + (d[30*s] + d[39*s] + 3*d[64*s]))));
+        g[0][2] = (x*((x*(3*d[64*s]) + (y*(2*d[54*s]) + (z*(2*d[50*s]) + (2*(d[51*s] + d[58*s]) + 12*d[74*s]))))) + (y*((y*(d[39*s]) + (z*(d[35*s]) + (d[36*s] + 3*(d[43*s] + d[68*s]))))) + (z*((z*(d[30*s]) + (d[40*s] + 3*(d[31*s] + d[65*s])))) + (d[41*s] + 3*(d[32*s] + d[46*s] + d[66*s] + d[71*s]) + 15*d[80*s]))));
+        g[0][3] = (x*((x*((x*(4*d[74*s]) + (y*(3*d[68*s]) + (z*(3*d[65*s]) + (3*(d[66*s] + d[71*s]) + 30*d[80*s]))))) + (y*((y*(2*d[58*s]) + (z*(2*d[55*s]) + (2*d[56*s] + 6*d[61*s] + 12*d[77*s])))) + (z*((z*(2*d[51*s]) + (2*d[59*s] + 6*d[52*s] + 12*d[75*s]))) + (2*d[60*s] + 6*(d[53*s] + d[63*s]) + 12*(d[76*s] + d[79*s]) + 90*d[83*s]))))) + (y*((y*((y*(d[43*s]) + (z*(d[40*s]) + (d[41*s] + 3*d[71*s] + 6*d[46*s])))) + (z*((z*(d[36*s]) + (3*(d[37*s] + d[44*s] + d[69*s])))) + (3*(d[38*s] + d[45*s] + d[70*s]) + 9*d[73*s] + 15*(d[48*s] + d[82*s]))))) + z*((z*((z*(d[31*s]) + (d[41*s] + 3*d[66*s] + 6*d[32*s]))) + (3*(d[42*s] + d[47*s] + d[72*s]) + 9*d[67*s] + 15*(d[33*s] + d[81*s]))))));
+        g[0][4] = (x*((x*((x*((x*(5*d[80*s]) + (y*(4*d[77*s]) + (z*(4*d[75*s]) + (4*(d[76*s] + d[79*s]) + 60*d[83*s]))))) + (y*((y*(3*d[71*s]) + (z*(3*d[69*s]) + (3*d[70*s] + 9*d[73*s] + 30*d[82*s])))) + z*((z*(3*d[66*s]) + (3*d[72*s] + 9*d[67*s] + 30*d[81*s])))))) + (y*((y*((y*(2*d[61*s]) + (z*(2*d[59*s]) + (2*d[60*s] + 12*(d[63*s] + d[79*s]))))) + z*((z*(2*d[56*s]) + (6*(d[57*s] + d[62*s]) + 12*d[78*s]))))) + z*(z*((z*(2*d[52*s]) + (2*d[60*s] + 12*(d[53*s] + d[76*s])))))))) + (y*((y*((y*((y*(d[46*s]) + (z*(d[44*s]) + (d[45*s] + 3*d[73*s] + 10*d[48*s])))) + z*((z*(d[41*s]) + (3*(d[42*s] + d[72*s]) + 6*d[47*s]))))) + z*(z*((z*(d[37*s]) + (3*(d[45*s] + d[70*s]) + 6*d[38*s])))))) + z*(z*(z*((z*(d[32*s]) + (d[42*s] + 3*d[67*s] + 10*d[33*s])))))));
+        g[0][5] = (x*((x*((x*((x*((x*(6*d[83*s]) + (y*(5*d[82*s]) + z*(5*d[81*s])))) + (y*((y*(4*d[79*s]) + z*(4*d[78*s]))) + z*(z*(4*d[76*s]))))) + (y*((y*((y*(3*d[73*s]) + z*(3*d[72*s]))) + z*(z*(3*d[70*s])))) + z*(z*(z*(3*d[67*s])))))) + (y*((y*((y*((y*(2*d[63*s]) + z*(2*d[62*s]))) + z*(z*(2*d[60*s])))) + z*(z*(z*(2*d[57*s]))))) + z*(z*(z*(z*(2*d[53*s]))))))) + (y*((y*((y*((y*((y*(d[48*s]) + z*(d[47*s]))) + z*(z*(d[45*s])))) + z*(z*(z*(d[42*s]))))) + z*(z*(z*(z*(d[38*s])))))) + z*(z*(z*(z*(z*(d[33*s])))))));
+        g[1][0] = d[7*s];
+        g[1][1] = (x*(d[34*s]) + (y*(2*d[13*s]) + (z*(d[8*s]) + (d[9*s] + d[54*s] + 3*d[18*s]))));
+        g[1][2] = (x*((x*(d[54*s]) + (y*(2*d[39*s]) + (z*(d[35*s]) + (d[36*s] + 3*(d[43*s] + d[68*s])))))) + (y*((y*(3*d[18*s]) + (z*(2*d[14*s]) + (2*(d[15*s] + d[58*s]) + 12*d[22*s])))) + (z*((z*(d[9*s]) + (d[55*s] + 3*(d[10*s] + d[19*s])))) + (d[56*s] + 3*(d[11*s] + d[20*s] + d[61*s] + d[77*s]) + 15*d[25*s]))));
+        g[1][3] = (x*((x*((x*(d[68*s]) + (y*(2*d[58*s]) + (z*(d[55*s]) + (d[56*s] + 3*d[61*s] + 6*d[77*s]))))) + (y*((y*(3*d[43*s]) + (z*(2*d[40*s]) + (2*d[41*s] + 6*d[71*s] + 12*d[46*s])))) + (z*((z*(d[36*s]) + (3*(d[37*s] + d[44*s] + d[69*s])))) + (3*(d[38*s] + d[45*s] + d[70*s]) + 9*d[73*s] + 15*(d[48*s] + d[82*s])))))) + (y*((y*((y*(4*d[22*s]) + (z*(3*d[19*s]) + (3*(d[20*s] + d[61*s]) + 30*d[25*s])))) + (z*((z*(2*d[15*s]) + (2*d[59*s] + 6*d[16*s] + 12*d[23*s]))) + (2*d[60*s] + 6*(d[17*s] + d[79*s]) + 12*(d[24*s] + d[63*s]) + 90*d[27*s])))) + z*((z*((z*(d[10*s]) + (d[56*s] + 3*d[20*s] + 6*d[11*s]))) + (3*(d[57*s] + d[62*s] + d[78*s]) + 9*d[21*s] + 15*(d[12*s] + d[26*s]))))));
+        g[1][4] = (x*((x*((x*((x*(d[77*s]) + (y*(2*d[71*s]) + (z*(d[69*s]) + (d[70*s] + 3*d[73*s] + 10*d[82*s]))))) + (y*((y*(3*d[61*s]) + (z*(2*d[59*s]) + (2*d[60*s] + 12*(d[63*s] + d[79*s]))))) + z*((z*(d[56*s]) + (3*(d[57*s] + d[62*s]) + 6*d[78*s])))))) + (y*((y*((y*(4*d[46*s]) + (z*(3*d[44*s]) + (3*d[45*s] + 9*d[73*s] + 30*d[48*s])))) + z*((z*(2*d[41*s]) + (6*(d[42*s] + d[72*s]) + 12*d[47*s]))))) + z*(z*((z*(d[37*s]) + (3*(d[45*s] + d[70*s]) + 6*d[38*s]))))))) + (y*((y*((y*((y*(5*d[25*s]) + (z*(4*d[23*s]) + (4*(d[24*s] + d[63*s]) + 60*d[27*s])))) + z*((z*(3*d[20*s]) + (3*d[62*s] + 9*d[21*s] + 30*d[26*s]))))) + z*(z*((z*(2*d[16*s]) + (2*d[60*s] + 12*(d[17*s] + d[24*s]))))))) + z*(z*(z*((z*(d[11*s]) + (d[57*s] + 3*d[21*s] + 10*d[12*s])))))));
+        g[1][5] = (x*((x*((x*((x*((x*(d[82*s]) + (y*(2*d[79*s]) + z*(d[78*s])))) + (y*((y*(3*d[73*s]) + z*(2*d[72*s]))) + z*(z*(d[70*s]))))) + (y*((y*((y*(4*d[63*s]) + z*(3*d[62*s]))) + z*(z*(2*d[60*s])))) + z*(z*(z*(d[57*s])))))) + (y*((y*((y*((y*(5*d[48*s]) + z*(4*d[47*s]))) + z*(z*(3*d[45*s])))) + z*(z*(z*(2*d[42*s]))))) + z*(z*(z*(z*(d[38*s]))))))) + (y*((y*((y*((y*((y*(6*d[27*s]) + z*(5*d[26*s]))) + z*(z*(4*d[24*s])))) + z*(z*(z*(3*d[21*s]))))) + z*(z*(z*(z*(2*d[17*s])))))) + z*(z*(z*(z*(z*(d[12*s])))))));
+        g[2][0] = d[1*s];
+        g[2][1] = (x*(d[29*s]) + (y*(d[8*s]) + (z*(2*d[2*s]) + (d[14*s] + d[50*s] + 3*d[3*s]))));
+        g[2][2] = (x*((x*(d[50*s]) + (y*(d[35*s]) + (z*(2*d[30*s]) + (d[40*s] + 3*(d[31*s] + d[65*s])))))) + (y*((y*(d[14*s]) + (z*(2*d[9*s]) + (d[55*s] + 3*(d[10*s] + d[19*s]))))) + (z*((z*(3*d[3*s]) + (2*(d[15*s] + d[51*s]) + 12*d[4*s]))) + (d[59*s] + 3*(d[16*s] + d[23*s] + d[52*s] + d[75*s]) + 15*d[5*s]))));
+        g[2][3] = (x*((x*((x*(d[65*s]) + (y*(d[55*s]) + (z*(2*d[51*s]) + (d[59*s] + 3*d[52*s] + 6*d[75*s]))))) + (y*((y*(d[40*s]) + (z*(2*d[36*s]) + (3*(d[37*s] + d[44*s] + d[69*s]))))) + (z*((z*(3*d[31*s]) + (2*d[41*s] + 6*d[66*s] + 12*d[32*s]))) + (3*(d[42*s] + d[47*s] + d[72*s]) + 9*d[67*s] + 15*(d[33*s] + d[81*s])))))) + (y*((y*((y*(d[19*s]) + (z*(2*d[15*s]) + (d[59*s] + 3*d[16*s] + 6*d[23*s])))) + (z*((z*(3*d[10*s]) + (2*d[56*s] + 6*d[20*s] + 12*d[11*s]))) + (3*(d[57*s] + d[62*s] + d[78*s]) + 9*d[21*s] + 15*(d[12*s] + d[26*s]))))) + z*((z*((z*(4*d[4*s]) + (3*(d[16*s] + d[52*s]) + 30*d[5*s]))) + (2*d[60*s] + 6*(d[24*s] + d[76*s]) + 12*(d[17*s] + d[53*s]) + 90*d[6*s])))));
+        g[2][4] = (x*((x*((x*((x*(d[75*s]) + (y*(d[69*s]) + (z*(2*d[66*s]) + (d[72*s] + 3*d[67*s] + 10*d[81*s]))))) + (y*((y*(d[59*s]) + (z*(2*d[56*s]) + (3*(d[57*s] + d[62*s]) + 6*d[78*s])))) + z*((z*(3*d[52*s]) + (2*d[60*s] + 12*(d[53*s] + d[76*s]))))))) + (y*((y*((y*(d[44*s]) + (z*(2*d[41*s]) + (3*(d[42*s] + d[72*s]) + 6*d[47*s])))) + z*((z*(3*d[37*s]) + (6*(d[45*s] + d[70*s]) + 12*d[38*s]))))) + z*(z*((z*(4*d[32*s]) + (3*d[42*s] + 9*d[67*s] + 30*d[33*s]))))))) + (y*((y*((y*((y*(d[23*s]) + (z*(2*d[20*s]) + (d[62*s] + 3*d[21*s] + 10*d[26*s])))) + z*((z*(3*d[16*s]) + (2*d[60*s] + 12*(d[17*s] + d[24*s])))))) + z*(z*((z*(4*d[11*s]) + (3*d[57*s] + 9*d[21*s] + 30*d[12*s])))))) + z*(z*(z*((z*(5*d[5*s]) + (4*(d[17*s] + d[53*s]) + 60*d[6*s])))))));
+        g[2][5] = (x*((x*((x*((x*((x*(d[81*s]) + (y*(d[78*s]) + z*(2*d[76*s])))) + (y*((y*(d[72*s]) + z*(2*d[70*s]))) + z*(z*(3*d[67*s]))))) + (y*((y*((y*(d[62*s]) + z*(2*d[60*s]))) + z*(z*(3*d[57*s])))) + z*(z*(z*(4*d[53*s])))))) + (y*((y*((y*((y*(d[47*s]) + z*(2*d[45*s]))) + z*(z*(3*d[42*s])))) + z*(z*(z*(4*d[38*s]))))) + z*(z*(z*(z*(5*d[33*s]))))))) + (y*((y*((y*((y*((y*(d[26*s]) + z*(2*d[24*s]))) + z*(z*(3*d[21*s])))) + z*(z*(z*(4*d[17*s]))))) + z*(z*(z*(z*(5*d[12*s])))))) + z*(z*(z*(z*(z*(6*d[6*s])))))));
+    }
+}
+
+// For p shells the derivative along axis j changes m[n] to r[j]*m[n]+g[j][n]
+// and shifts the radial order from n to n+1. The highest order has no gradient.
+template<int LIJ, int LK, class T>
+__device__ static inline void dm_sp_moments(T moments[][LIJ+1], const T *dm,
+                                           int stride, T x, T y, T z)
+{
+    if constexpr (LIJ == 0 && LK == 1) {
+        moments[0][0] = x * dm[0];
+        moments[1][0] = y * dm[0];
+        moments[2][0] = z * dm[0];
+    } else if constexpr (LK == 0) {
+        dm_batch_radial_moments<LIJ>(moments[0], dm, stride, x, y, z);
     } else {
+        T m[LIJ+1], g[3][LIJ];
+        dm_batch_radial_moments<LIJ>(m, dm, stride, x, y, z);
+        dm_p_grad_moments<LIJ>(g, dm, stride, x, y, z);
+        T xyz[3] = {x, y, z};
 #pragma unroll
-        for (int n = 0; n <= LIJ; ++n) moments[n] = T(0);
-        T hx[LIJ + 1][LIJ / 2 + 1] = {};
-        T hy[LIJ + 1][LIJ / 2 + 1] = {};
-        T hz[LIJ + 1][LIJ / 2 + 1] = {};
-        hermite_coefficients<LIJ>(hx, x);
-        hermite_coefficients<LIJ>(hy, y);
-        hermite_coefficients<LIJ>(hz, z);
-
-        // Contract z first (contiguous Hermite indices), then y and x.
-        // A term with a, b, c pairings contributes to order t+u+v-a-b-c.
-        int idx = 0;
-#pragma unroll 1
-        for (int t = 0; t <= LIJ; ++t) {
-            T my[LIJ + 1] = {};
-#pragma unroll 1
-            for (int u = 0; u <= LIJ - t; ++u) {
-                T mz[LIJ + 1] = {};
-                int vmax = LIJ - t - u;
-                for (int v = 0; v <= vmax; ++v, ++idx) {
-                    T dv = dm[idx * dm_stride];
-                    for (int c = 0; c <= v / 2; ++c) mz[v - c] += dv * hz[v][c];
-                }
-                for (int b = 0; b <= u / 2; ++b) {
-                    T cy = hy[u][b];
-                    int ub = u - b;
-                    for (int qz = 0; qz <= vmax; ++qz) my[ub + qz] += cy * mz[qz];
-                }
-            }
-            for (int a = 0; a <= t / 2; ++a) {
-                T cx = hx[t][a];
-                int ta = t - a;
-                for (int qyz = 0; qyz <= LIJ - t; ++qyz) moments[ta + qyz] += cx * my[qyz];
+        for (int ax = 0; ax < 3; ++ax) {
+#pragma unroll
+            for (int n = 0; n <= LIJ; ++n) {
+                T v = xyz[ax] * m[n];
+                if (n < LIJ) v = v + g[ax][n];
+                if constexpr (std::is_same_v<T, ffloat>) v = exact_add(v.hi, v.lo);
+                moments[ax][n] = v;
             }
         }
     }
@@ -444,7 +537,7 @@ def get_E_tensor(l):
  * @param[in]  ai   Auxiliary primitive exponent.
  */
 template <int L> __device__ static inline
-void dot_Et_3c(double *out, const double *Rt, double ai)
+void hermite_to_aux_cart(double *out, const double *Rt, double ai)
 {
     double aa[L+1];
     aa[0] = .5 / ai;
@@ -554,7 +647,7 @@ void dot_Et_3c(double *out, const double *Rt, double ai)
  * @param[in]  ai   Auxiliary primitive exponent.
  */
 template <int L> __device__ static inline
-void dot_Et_top_3c(double *out, const double *Rt, double ai)
+void hermite_to_aux_cart_for_spherical(double *out, const double *Rt, double ai)
 {
     double aL = 1.0, a1 = .5 / ai;
 #pragma unroll

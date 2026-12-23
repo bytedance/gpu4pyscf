@@ -662,23 +662,13 @@ def get_j(dfobj, dm, hermi=1):
 
     j2c, tag = dfobj._cd_j2c
     if tag == 'cd':
-        if len(j2c) >= 3000:
-            # j2c is C-contiguous lower triangular; above L2 capacity, solving
-            # against already-F-contiguous j2c.T avoids copying j2c per call.
-            j2c_t = j2c.T
-            if rhoj.ndim == 1:
-                rhoj = solve_triangular(j2c_t, rhoj, trans='T', lower=False, overwrite_b=True)
-                rhoj = solve_triangular(j2c_t, rhoj, lower=False, overwrite_b=True)
-            else:
-                rhoj = solve_triangular(j2c_t, rhoj.T, trans='T', lower=False, overwrite_b=True)
-                rhoj = solve_triangular(j2c_t, rhoj, lower=False, overwrite_b=True).T
-        elif rhoj.ndim == 1:
-            # 1-d: .T is a no-op, but dpnp deprecates .T on non-2D arrays
-            rhoj = solve_triangular(j2c, rhoj, lower=True, overwrite_b=True)
-            rhoj = solve_triangular(j2c.T, rhoj, lower=False, overwrite_b=True)
-        else:
-            rhoj = solve_triangular(j2c, rhoj.T, lower=True, overwrite_b=True)
-            rhoj = solve_triangular(j2c.T, rhoj, lower=False, overwrite_b=True).T
+        # Use the Fortran-contiguous view of the lower Cholesky factor to
+        # solve L and L.T without copying the metric.
+        j2c_t = j2c.T
+        rhs = rhoj if rhoj.ndim == 1 else rhoj.T
+        rhs = solve_triangular(j2c_t, rhs, trans='T', lower=False, overwrite_b=True)
+        rhs = solve_triangular(j2c_t, rhs, lower=False, overwrite_b=True)
+        rhoj = rhs if rhs.ndim == 1 else rhs.T
     else:
         rhoj = rhoj.dot(j2c).dot(j2c.T)
 
