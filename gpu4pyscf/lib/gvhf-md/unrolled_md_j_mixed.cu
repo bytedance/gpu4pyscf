@@ -699,8 +699,6 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
  *
  * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
  * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
- * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
- * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
  * @param[in]     dm32       Hermite density stored as interleaved high and low FP32 words.
  * @param[in]     wi         [ij tiles,3] Target and cumulative FP32 and ffloat source bounds.
  * @param[in]     wk         [kl tiles,3] Same columns as wi for the kl bucket.
@@ -712,7 +710,6 @@ __global__ __maxnreg__(register_limit(LIJ, LKL, false)) static
 __global__ static
 #endif
 void md_j_ffloat_fallback_kernel(MDMatrix jk, MDBoundsInfo bounds,
-                          float *q_cond_ij, float *q_cond_kl,
                           const float *dm32, const float *wi, const float *wk)
 {
     setup_context();
@@ -728,36 +725,46 @@ void md_j_ffloat_fallback_kernel(MDMatrix jk, MDBoundsInfo bounds,
     if (kl0 >= bounds.npairs_kl) return;
     bool same = LIJ == LKL && bounds.pair_ij_mapping == bounds.pair_kl_mapping;
     if (same && ij0 < kl0) return;
-    if (!bounds.q_tile_ij_max && q_cond_ij[ij0] + q_cond_kl[kl0] < bounds.cutoff) {
-        return;
-    }
     constexpr bool enable_ffloat = supports_ffloat<LIJ, LKL>;
     using Mask = std::conditional_t<(TILEY <= WARP_SIZE), lane_mask_t, uint64_t>;
-    Mask active = 0, ffloat_mask = 0;
+    // Morton order makes the first pair an unsafe bound for the block.
+    // Skip the q/qd loads when every candidate belongs to the FP32 grid.
+    const float *ijp = wi + blockIdx_x * 3;
+    Mask pending = 0;
 #pragma unroll
     for (int off = 0; off < TILEY; off += WARP_SIZE) {
         int batch = off + tid % WARP_SIZE;
         int start = kl0 + batch * N;
         bool keep = batch < TILEY && start < bounds.npairs_kl && !(same && ij0 < start);
-        bool use_fp32 = false, use_ff = false;
         if (keep) {
-            float qij = bounds.q_tile_ij_max ? bounds.q_tile_ij_max[blockIdx_x] : q_cond_ij[ij0];
-            float qkl = bounds.q_tile_kl_max ? bounds.q_tile_kl_max[kl_block * TILEY + batch] : q_cond_kl[start];
-            float a = bounds.qd_ij_max[blockIdx_x] + qkl;
-            float b = bounds.qd_kl_max[kl_block * TILEY + batch] + qij;
-            keep = !(a < bounds.cutoff && b < bounds.cutoff);
-            const float *ijp = wi + blockIdx_x * 3;
             const float *klp = wk + (kl_block * TILEY + batch) * 3;
-            use_fp32 = ijp[0] * klp[1] < 1.f && klp[0] * ijp[1] < 1.f;
+            keep = !(ijp[0] * klp[1] < 1.f && klp[0] * ijp[1] < 1.f);
+        }
+        pending |= (Mask)__ballot_sync(~lane_mask_t(0), keep) << off;
+    }
+    if (!pending) return;
+
+    float qij = bounds.q_tile_ij_max[blockIdx_x];
+    float qdij = bounds.qd_ij_max[blockIdx_x];
+    Mask active = 0, ffloat_mask = 0;
+#pragma unroll
+    for (int off = 0; off < TILEY; off += WARP_SIZE) {
+        int batch = off + tid % WARP_SIZE;
+        int tile = kl_block * TILEY + batch;
+        bool keep = pending & (Mask(1) << batch);
+        bool use_ff = false;
+        if (keep) {
+            float a = qdij + bounds.q_tile_kl_max[tile];
+            float b = bounds.qd_kl_max[tile] + qij;
+            keep = !(a < bounds.cutoff && b < bounds.cutoff);
             if constexpr (enable_ffloat) {
+                const float *klp = wk + tile * 3;
                 use_ff = ijp[0] * klp[2] < 1.f && klp[0] * ijp[2] < 1.f;
             }
         }
         if (enable_ffloat)
             ffloat_mask |= (Mask)__ballot_sync(~lane_mask_t(0), use_ff) << off;
-        keep &= !use_fp32;
-        lane_mask_t mask = __ballot_sync(~lane_mask_t(0), keep);
-        active |= (Mask)mask << off;
+        active |= (Mask)__ballot_sync(~lane_mask_t(0), keep) << off;
     }
     if (!active) return;
 
@@ -934,7 +941,7 @@ static int launch_md_j(MDMatrix *jk, MDBoundsInfo *bounds,
     constexpr int bytes = std::max(cache + ij_trace + kl_trace, reduction) * sizeof(double);
     auto fallback_blocks = md_j_grid((bounds->npairs_ij + N - 1) / N, (bounds->npairs_kl + kl - 1) / kl);
     LAUNCH_KERNEL((md_j_ffloat_fallback_kernel<LIJ, LKL, TILEY>), fallback_blocks, threads, bytes, stream,
-                  *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk);
+                  *jk, *bounds, dm32, wi, wk);
 
 
     // FP32 uses its own kl batch width. Keep Dkl and padded Jkl across
@@ -1004,14 +1011,14 @@ int md_j_mixed_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
     LAUNCH(1, 0, 23);
     LAUNCH(1, 1, 10);
     LAUNCH(2, 0, 16);
-    LAUNCH(2, 1, 20);
-    LAUNCH(2, 2, 11);
-    LAUNCH(3, 0, 30);
-    LAUNCH(3, 1, 20);
+    LAUNCH(2, 1, 30);
+    LAUNCH(2, 2, 14);
+    LAUNCH(3, 0, 46);
+    LAUNCH(3, 1, 24);
     LAUNCH(3, 2, 11);
     LAUNCH(3, 3, 4);
     LAUNCH(3, 4, 1);
-    LAUNCH(4, 0, 30);
+    LAUNCH(4, 0, 36);
     LAUNCH(4, 1, 18);
     LAUNCH(4, 2, 4);
     LAUNCH(4, 3, 4);
