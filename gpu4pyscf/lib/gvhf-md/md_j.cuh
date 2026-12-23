@@ -144,7 +144,7 @@ int md_use_ffloat();
 
 #ifdef USE_SYCL
 #include "md_indices.cu"
-#elif defined(__CUDACC_RDC__) || defined(__HIPCC__)
+#else
 extern DEVICE_CONST int Rt2_idx_offsets[];
 extern DEVICE_CONST uint16_t Rt2_ij_kl[];
 extern DEVICE_CONST uint16_t Rt2_kl_ij[];
