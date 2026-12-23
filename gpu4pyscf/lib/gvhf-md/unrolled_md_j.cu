@@ -1,19 +1,23 @@
 #include "gvhf-md/unrolled_md_j.cuh"
 
-// Multi-tile 1-DM FP64 MD kernel (omega == 0 only, M < 10):
-// - H28: Rp (px, py, pz, pp2) kept in registers on low/mid-L kernels, Rq loaded via double2 LDS.128
-// - H30: Pair weights w_ij = pi^(3/2)*p3_ij and w_kl = pi^(3/2)*p3_kl factored into dm and vj
-// - H31: Independent one-way directional tile gating (sh_vkl_mask / sh_vij_mask) across all pairs
+/**
+ * Accumulate both directions of a screened quartet tile. Keep the kl density and partial J in
+ * shared memory while successive ij tiles reuse them.
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     rt_tilex   Number of 16-pair ij tiles sharing one kl batch.
+ */
 template<int LIJ, int LKL, int TILEY>
 #if CUDA_VERSION >= 12040
 __global__ __maxnreg__(((LIJ <= 2 && LKL <= 2) || (LIJ == 3 && LKL == 0)) ? 128 : 255) static
 #else
 __global__ static
 #endif
-void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
-                          float *q_cond_ij, float *q_cond_kl,
-                          const float *wi, const float *wk,
-                          const double *gi, const double *gk, int rt_tilex)
+void md_j_unrolled_kernel(MDMatrix jk, MDBoundsInfo bounds,
+                          float *q_cond_ij, float *q_cond_kl, int rt_tilex)
 {
     static_assert(TILEY <= 32, "TILEY must fit in 32-bit ballot mask");
     static_assert(LIJ + LKL < 10, "md_j_unrolled_kernel supports M < 10");
@@ -51,9 +55,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     uint32_t *sh_ctrl = sh_vij_mask + 32;                                 // [0]=row_mask, [1]=union_kl, [2]=union_vkl
     float *sh_q_kl = reinterpret_cast<float *>(meta_base + 50);           // 32 floats
     float *sh_qd_kl = sh_q_kl + 32;                                       // 32 floats
-    float *sh_wk0 = sh_qd_kl + 32;                                        // 32 floats
-    float *sh_wk1 = sh_wk0 + 32;                                          // 32 floats (ends at meta_base + 114)
-    double *scratch = meta_base + 120;
+    double *scratch = meta_base + 88;
 
     if (tid < 96) sh_kl_mask[tid] = 0u;
     if (tid < 4) sh_ctrl[tid] = 0u;
@@ -62,10 +64,6 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         bool v = start < bounds.npairs_kl;
         sh_q_kl[tid] = v ? (bounds.q_tile_kl_max ? bounds.q_tile_kl_max[kl_block * TILEY + tid] : q_cond_kl[start]) : -700.f;
         sh_qd_kl[tid] = v ? bounds.qd_kl_max[kl_block * TILEY + tid] : -700.f;
-        if (wi) {
-            sh_wk0[tid] = v ? wk[(kl_block * TILEY + tid) * 3 + 0] : 0.f;
-            sh_wk1[tid] = v ? wk[(kl_block * TILEY + tid) * 3 + 1] : 0.f;
-        }
     }
     __syncthreads();
 
@@ -82,8 +80,6 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             if (ij_start >= bounds.npairs_ij) break;
             float qij = bounds.q_tile_ij_max ? bounds.q_tile_ij_max[tile_ij] : q_cond_ij[ij_start];
             float qdij = bounds.qd_ij_max[tile_ij];
-            float wi0 = wi ? wi[tile_ij * 3 + 0] : 0.f;
-            float wi1 = wi ? wi[tile_ij * 3 + 1] : 0.f;
             int kl_start = kl0 + lane * N;
             bool keep = (lane < TILEY) && (kl_start < bounds.npairs_kl) && !(same && ij_start < kl_start);
             bool kv = false, iv = false;
@@ -91,9 +87,6 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 float a = qdij + sh_q_kl[lane];
                 float b = sh_qd_kl[lane] + qij;
                 keep = !(a < bounds.cutoff && b < bounds.cutoff);
-                if (keep && wi) {
-                    if (wi0 * sh_wk1[lane] < 1.f && sh_wk0[lane] * wi1 < 1.f) keep = false;
-                }
                 if (keep) {
                     kv = (a >= dir_cut);
                     iv = (b >= dir_cut);
@@ -129,28 +122,11 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         if (union_kl & (1u << (i / N))) {
             int idx_kl = kl0 + i;
             bool valid_kl = idx_kl < bounds.npairs_kl;
-            double v0, v1, v2, v3, v4;
-            if (bounds.pdata_kl) {
-                if (valid_kl) {
-                    v0 = bounds.pdata_kl[(size_t)0 * bounds.npairs_kl + idx_kl];
-                    v1 = bounds.pdata_kl[(size_t)1 * bounds.npairs_kl + idx_kl];
-                    v2 = bounds.pdata_kl[(size_t)2 * bounds.npairs_kl + idx_kl];
-                    v3 = bounds.pdata_kl[(size_t)3 * bounds.npairs_kl + idx_kl];
-                    v4 = bounds.pdata_kl[(size_t)4 * bounds.npairs_kl + idx_kl];
-                } else {
-                    v0 = v1 = v2 = 1e4; v3 = 1.; v4 = 0.;
-                }
-            } else if (gk) {
-                const double *src = gk + idx_kl / 16 * 80 + idx_kl % 16;
-                v0 = src[0]; v1 = src[16]; v2 = src[32]; v3 = src[48]; v4 = valid_kl ? src[64] : 0.;
-            } else {
-                double tmp[5];
-                cache_pair_data(tmp, 1, envs, bounds.pair_kl_mapping, idx_kl, bounds.npairs_kl);
-                v0 = tmp[0]; v1 = tmp[1]; v2 = tmp[2]; v3 = tmp[3]; v4 = valid_kl ? tmp[4] : 0.;
-            }
-            Rq2[2 * i + 0] = make_double2(v0, v1);
-            Rq2[2 * i + 1] = make_double2(v2, v3);
-            double w_kl = valid_kl ? (MD_PI_32 * v4) : 0.;
+            double v[5];
+            cache_pair_data(v, 1, bounds.pdata_kl, bounds.npairs_kl, idx_kl, 1e4);
+            Rq2[2 * i + 0] = make_double2(v[0], v[1]);
+            Rq2[2 * i + 1] = make_double2(v[2], v[3]);
+            double w_kl = MD_PI_32 * v[4];
             sh_w_kl[i] = w_kl;
             int kl_loc = kl_base + (valid_kl ? idx_kl : kl0);
 #pragma unroll
@@ -183,24 +159,7 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         double *dij_sh = tr_i + (traces && LIJ == 3 ? 3 * N : 0);
 
         if (ty == 0) {
-            if (bounds.pdata_ij) {
-                if (valid_ij) {
-#pragma unroll
-                    for (int s = 0; s < 5; ++s) Rp[tx + s * N] = bounds.pdata_ij[(size_t)s * bounds.npairs_ij + task_ij];
-                } else {
-                    Rp[tx] = Rp[tx + N] = Rp[tx + 2 * N] = 1e4;
-                    Rp[tx + 3 * N] = 1.;
-                    Rp[tx + 4 * N] = 0.;
-                }
-            } else if (gi) {
-                const double *src = gi + task_ij / 16 * 80 + task_ij % 16;
-#pragma unroll
-                for (int s = 0; s < 5; ++s) Rp[tx + s * N] = src[s * 16];
-                if (!valid_ij) Rp[tx + 4 * N] = 0.;
-            } else {
-                cache_pair_data(Rp + tx, N, envs, bounds.pair_ij_mapping, task_ij, bounds.npairs_ij);
-                if (!valid_ij) Rp[tx + 4 * N] = 0.;
-            }
+            cache_pair_data(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij, 1e4);
             Rp[tx + 4 * N] *= MD_PI_32;
         }
         __syncthreads();
@@ -292,24 +251,45 @@ void md_j_unrolled_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     }
 }
 
+/**
+ * A 16 x 16 block holds TILEY kl tiles while it visits rt_tilex ij tiles in sequence. Reusing Dkl
+ * and accumulating Jkl across those visits saves global loads and leaves at most one atomic add
+ * per kl component per block.
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     stream     CUDA stream for asynchronous launches.
+ * @return One to tell the dispatcher that this task was submitted.
+ */
 template<int LIJ, int LKL, int TILEY>
-static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                       float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
-                       const float *wi, const float *wk,
-                       const double *gi, const double *gk)
+static int launch_md_j(MDMatrix *jk, MDBoundsInfo *bounds,
+                       float *q_cond_ij, float *q_cond_kl, cudaStream_t stream)
 {
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int kl = TILEY * N;
     constexpr int vj_stride = kl + 1;
     constexpr bool traces = LIJ >= 3 && LIJ <= 4 && LKL >= 2;
+    // Count doubles in md_j_unrolled_kernel. The kl geometry and weight,
+    // Dkl, padded Jkl and optional cubic traces survive all ij visits.
+    // The 88 metadata slots hold 3 x 32 masks and 4 control words (50
+    // doubles), two 32-float bound arrays (32 doubles) and 6 padding slots.
     constexpr int persist = 5 * kl + nf3(LKL) * kl + nf3(LKL) * vj_stride
-                          + (traces && LKL == 3 ? 3 * kl : 0) + 120;
+                          + (traces && LKL == 3 ? 3 * kl : 0) + 88;
+    // Once contraction finishes, reduce_ij<LIJ, 4> can overwrite the ij
+    // staging area. For LIJ <= 1 the kernel keeps Dij in registers.
     constexpr int stage_ij = 5 * N + (traces && LIJ == 3 ? 3 * N : 0) + (LIJ <= 1 ? 0 : nf3(LIJ) * N);
     constexpr int red_ij = (ij_reduction_width[LIJ] <= 4 ? ij_reduction_width[LIJ] : 4) * N * N;
     constexpr int scratch = stage_ij > red_ij ? stage_ij : red_ij;
     constexpr int bytes = (persist + scratch) * sizeof(double);
     static_assert(bytes <= 48 * 1024, "FP64 unrolled kernel exceeds 48KB default shared memory");
 
+    // More ij reuse leaves fewer independent blocks. Start at the cap or
+    // the available ij tile count, whichever is smaller, and halve until
+    // the grid has about 864 blocks (8 per SM on the 108-SM A100 used for
+    // tuning) or only one ij tile per block remains. For identical pair
+    // lists, exchange symmetry leaves roughly half the grid before screening.
     auto pick_tx = [&](int max_t) {
         if (!bounds->q_tile_ij_max || max_t <= 1) return 1;
         int ntiles_ij = (bounds->npairs_ij + 15) >> 4;
@@ -324,31 +304,43 @@ static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
         }
         return tx < 1 ? 1 : tx;
     };
+    // The 32-bit row mask caps reuse at 32. Smaller caps limit serial
+    // work per block for narrow kl batches and high ij orders.
+    // First matching condition                  ij tile cap
+    // No q_tile_ij_max or TILEY == 1                 1
+    // TILEY <= 4 or LIJ >= 5                         8
+    // Otherwise                                     32
     constexpr int max_tx = (TILEY == 1) ? 1 : ((TILEY <= 4 || LIJ >= 5) ? 8 : 32);
     int rt_tilex = pick_tx(max_tx);
     int bsize_ij = rt_tilex * N;
     auto blocks = md_j_grid((bounds->npairs_ij + bsize_ij - 1) / bsize_ij, (bounds->npairs_kl + kl - 1) / kl);
     auto threads = make_block(N, N);
     LAUNCH_KERNEL((md_j_unrolled_kernel<LIJ, LKL, TILEY>), blocks, threads, bytes, stream,
-                  *envs, *jk, *bounds, q_cond_ij, q_cond_kl, wi, wk, gi, gk, rt_tilex);
+                  *jk, *bounds, q_cond_ij, q_cond_kl, rt_tilex);
     return 1;
 }
 
-int md_j_unrolled_sep(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                      float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
-                      const float *wi = nullptr, const float *wk = nullptr,
-                      const double *gi = nullptr, const double *gk = nullptr);
+int md_j_unrolled_sep(MDMatrix *jk, MDBoundsInfo *bounds,
+                      float *q_cond_ij, float *q_cond_kl, cudaStream_t stream);
 
-int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
-                  const float *wi, const float *wk,
-                  const double *gi, const double *gk)
+/**
+ * Try the separable FP64 specializations first, then the conventional unrolled contractions for
+ * the remaining supported orders.
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     stream     CUDA stream for asynchronous launches.
+ * @return One when a specialization was dispatched, zero to use the general kernel.
+ */
+int md_j_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
+                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream)
 {
-    if (jk->omega != 0) return 0;
-    if (md_j_unrolled_sep(envs, jk, bounds, q_cond_ij, q_cond_kl, stream, wi, wk, gi, gk)) {
+    if (md_j_unrolled_sep(jk, bounds, q_cond_ij, q_cond_kl, stream)) {
         return 1;
     }
-#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(envs, jk, bounds, q_cond_ij, q_cond_kl, stream, wi, wk, gi, gk)
+#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(jk, bounds, q_cond_ij, q_cond_kl, stream)
     switch (bounds->lij*11 + bounds->lkl) {
     LAUNCH(0, 0, 30);
     LAUNCH(1, 0, 23);

@@ -642,16 +642,22 @@ def test_contract_Et():
     nao = opt.sorted_mol.nao
     dm = np.random.default_rng(10).random((3, nao, nao)) - .5
     dm = cp.asarray(dm @ dm.transpose(0, 2, 1))
-    pairs = opt._flat_pairs[0]
-    groups = opt._pair_offsets
-    ref = j_engine._Et_dot_dm_cpu(opt.sorted_mol, dm, pairs, opt.pair_loc, groups)
+    pairs = opt._1dm_all_pairs
+    ish, jsh = np.divmod(pairs.get(), opt.sorted_mol.nbas)
+    angular = opt.sorted_mol._bas[:,pyscf.gto.ANG_OF]
+    lij = angular[ish] + angular[jsh]
+    groups = cp.asarray(np.flatnonzero(np.r_[True, np.diff(lij) != 0, True]), dtype=cp.int32)
+    low_pairs = np.count_nonzero(lij <= 2)
+    sizes = (lij+1)*(lij+2)*(lij+3)//6
+    pair_loc = cp.asarray(np.cumsum(np.r_[0, sizes], dtype=np.int32))
+    ref = j_engine._Et_dot_dm_cpu(opt.sorted_mol, dm, pairs, pair_loc, groups)
     dm_xyz = cp.empty_like(ref)
-    j_engine._Et_dot_dm(dm_xyz, dm, opt.rys_envs, pairs, opt.pair_loc, opt._low_pairs, groups)
+    j_engine._Et_dot_dm(dm_xyz, dm, opt.rys_envs, pairs, pair_loc, low_pairs, groups)
     assert abs(dm_xyz - ref).max().get() < 1e-12
 
-    ref = j_engine._jengine_dot_Et_cpu(opt.sorted_mol, dm_xyz, pairs, opt.pair_loc, groups)
+    ref = j_engine._jengine_dot_Et_cpu(opt.sorted_mol, dm_xyz, pairs, pair_loc, groups)
     vj = cp.zeros_like(dm)
-    j_engine._jengine_dot_Et(vj, dm_xyz, opt.rys_envs, pairs, opt.pair_loc, opt._low_pairs, groups)
+    j_engine._jengine_dot_Et(vj, dm_xyz, opt.rys_envs, pairs, pair_loc, low_pairs, groups)
     assert abs(vj - ref).max().get() < 1e-12
 
 @pytest.mark.parametrize('mixed', [False, True])
@@ -671,6 +677,16 @@ def test_contract_pair_batches(mixed):
         mol, auxmol, aux, int3c2e_opt=opt, mixed_precision=mixed)
     assert abs(rho.get() - np.einsum('ijP,ji->P', eri, dm)).max() < 1e-11
     assert abs(vj.get() - np.einsum('ijP,P->ij', eri, aux)).max() < 1e-11
+
+def test_contract_auxvec_split_atom():
+    from gpu4pyscf.df import j_engine_3c2e
+    mol = pyscf.M(atom='He 0 0 0; He 1 0 2', basis=[[0, [1., 1.]], [3, [.8, 1.]]])
+    # One more f shell than fits in a single shared-memory stage.
+    auxmol = pyscf.M(atom=mol.atom, basis=[[3, [a, 1.]] for a in np.geomspace(.1, 10., 33)])
+    aux = np.random.default_rng(10).random(auxmol.nao) - .5
+    vj = j_engine_3c2e.contract_int3c2e_auxvec(mol, auxmol, aux, mixed_precision=False)
+    ref = np.einsum('ijP,P->ij', incore.aux_e2(mol, auxmol), aux)
+    assert abs(vj.get() - ref).max() < 1e-11
 
 def test_contract_auxvec_g_shell_nuclear_attraction():
     from gpu4pyscf.df import j_engine_3c2e

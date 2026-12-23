@@ -1,18 +1,25 @@
 #include "gvhf-md/md_j_1dm_sep.cuh"
 
-// Zero-spill 1D-Hermite separable FP64 kernels for high-L s,p,d,f pairs with M < 10:
-// covers (5,2), (5,3), (5,4), (6,2), (6,3) (omega == 0 only),
-// with H30 pair weight factoring, H20/H33 __ldg Boys loads, and H31 directional Pass 1/Pass 2 gating.
+/**
+ * At M = LIJ + LKL = 9, the full Hermite tensor would require nf3(9) = 220 doubles per thread.
+ * contract_slice_f64 applies the x and y recurrences to the Boys values, then contracts each
+ * R[P,Q,:] before advancing Q. Separate passes for Jkl and Jij trade repeated recurrence work for
+ * fewer live accumulators. Each thread handles one ij pair and one kl pair at a time.
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     rt_tilex   Number of 16-pair ij tiles sharing one kl batch.
+ */
 template<int LIJ, int LKL, int TILEY>
 #if CUDA_VERSION >= 12040
 __global__ __maxnreg__(255) static
 #else
 __global__ static
 #endif
-void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
-                         float *q_cond_ij, float *q_cond_kl,
-                         const float *wi, const float *wk,
-                         const double *gi, const double *gk, int rt_tilex)
+void md_j_sep_f64_kernel(MDMatrix jk, MDBoundsInfo bounds,
+                         float *q_cond_ij, float *q_cond_kl, int rt_tilex)
 {
     static_assert(TILEY <= 32, "TILEY must fit in 32-bit ballot mask");
     static_assert(LIJ + LKL < 10, "md_j_sep_f64_kernel supports M < 10");
@@ -49,9 +56,7 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     uint32_t *sh_ctrl = sh_vij_mask + 32;
     float *sh_q_kl = reinterpret_cast<float *>(meta_base + 50);
     float *sh_qd_kl = sh_q_kl + 32;
-    float *sh_wk0 = sh_qd_kl + 32;
-    float *sh_wk1 = sh_wk0 + 32;
-    double *Rp = meta_base + 120;
+    double *Rp = meta_base + 88;
     double *scratch = Rp + 5 * N;
 
     if (tid < 96) sh_kl_mask[tid] = 0u;
@@ -61,13 +66,17 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         bool v = start < bounds.npairs_kl;
         sh_q_kl[tid] = v ? (bounds.q_tile_kl_max ? bounds.q_tile_kl_max[kl_block * TILEY + tid] : q_cond_kl[start]) : -700.f;
         sh_qd_kl[tid] = v ? bounds.qd_kl_max[kl_block * TILEY + tid] : -700.f;
-        if (wi) {
-            sh_wk0[tid] = v ? wk[(kl_block * TILEY + tid) * 3 + 0] : 0.f;
-            sh_wk1[tid] = v ? wk[(kl_block * TILEY + tid) * 3 + 1] : 0.f;
-        }
     }
     __syncthreads();
 
+    // A tile survives if either log bound reaches cutoff. For surviving
+    // tiles, keep the weaker direction within 1.5 log units of cutoff
+    // (about 0.22 times the linear threshold). Without tile maxima both
+    // directions run. Bit b in each row selects kl batch b for that ij tile.
+    //
+    // Bound                  Mask          Contraction
+    // a = qd_ij + q_kl       sh_vkl_mask   Dij -> Jkl
+    // b = qd_kl + q_ij       sh_vij_mask   Dkl -> Jij
     float dir_cut = bounds.q_tile_ij_max ? (bounds.cutoff - 1.5f) : -1e30f;
     {
         int warp = tid / WARP_SIZE;
@@ -81,8 +90,6 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
             if (ij_start >= bounds.npairs_ij) break;
             float qij = bounds.q_tile_ij_max ? bounds.q_tile_ij_max[tile_ij] : q_cond_ij[ij_start];
             float qdij = bounds.qd_ij_max[tile_ij];
-            float wi0 = wi ? wi[tile_ij * 3 + 0] : 0.f;
-            float wi1 = wi ? wi[tile_ij * 3 + 1] : 0.f;
             int kl_start = kl0 + lane * N;
             bool keep = (lane < TILEY) && (kl_start < bounds.npairs_kl) && !(same && ij_start < kl_start);
             bool kv = false, iv = false;
@@ -90,9 +97,6 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 float a = qdij + sh_q_kl[lane];
                 float b = sh_qd_kl[lane] + qij;
                 keep = !(a < bounds.cutoff && b < bounds.cutoff);
-                if (keep && wi) {
-                    if (wi0 * sh_wk1[lane] < 1.f && sh_wk0[lane] * wi1 < 1.f) keep = false;
-                }
                 if (keep) {
                     kv = (a >= dir_cut);
                     iv = (b >= dir_cut);
@@ -123,33 +127,19 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     uint32_t union_kl = sh_ctrl[1];
     uint32_t union_vkl = sh_ctrl[2];
 
+    // Stage kl data once for all active ij rows. Differentiating Pij - Pkl
+    // gives a minus sign per kl derivative. Apply this phase to Dkl here
+    // for pass 2 and to Jkl in pass1_slice_sep1d_f64 for pass 1.
     int kl_base = bounds.pair_kl_loc[0];
     for (int i = tid; i < KL; i += N * N) {
         if (union_kl & (1u << (i / N))) {
             int idx_kl = kl0 + i;
             bool valid_kl = idx_kl < bounds.npairs_kl;
-            double v0, v1, v2, v3, v4;
-            if (bounds.pdata_kl) {
-                if (valid_kl) {
-                    v0 = bounds.pdata_kl[(size_t)0 * bounds.npairs_kl + idx_kl];
-                    v1 = bounds.pdata_kl[(size_t)1 * bounds.npairs_kl + idx_kl];
-                    v2 = bounds.pdata_kl[(size_t)2 * bounds.npairs_kl + idx_kl];
-                    v3 = bounds.pdata_kl[(size_t)3 * bounds.npairs_kl + idx_kl];
-                    v4 = bounds.pdata_kl[(size_t)4 * bounds.npairs_kl + idx_kl];
-                } else {
-                    v0 = v1 = v2 = 1e4; v3 = 1.; v4 = 0.;
-                }
-            } else if (gk) {
-                const double *src = gk + idx_kl / 16 * 80 + idx_kl % 16;
-                v0 = src[0]; v1 = src[16]; v2 = src[32]; v3 = src[48]; v4 = valid_kl ? src[64] : 0.;
-            } else {
-                double tmp[5];
-                cache_pair_data(tmp, 1, envs, bounds.pair_kl_mapping, idx_kl, bounds.npairs_kl);
-                v0 = tmp[0]; v1 = tmp[1]; v2 = tmp[2]; v3 = tmp[3]; v4 = valid_kl ? tmp[4] : 0.;
-            }
-            Rq2[2 * i + 0] = make_double2(v0, v1);
-            Rq2[2 * i + 1] = make_double2(v2, v3);
-            double w_kl = valid_kl ? (MD_PI_32 * v4) : 0.;
+            double v[5];
+            cache_pair_data(v, 1, bounds.pdata_kl, bounds.npairs_kl, idx_kl, 1e4);
+            Rq2[2 * i + 0] = make_double2(v[0], v[1]);
+            Rq2[2 * i + 1] = make_double2(v[2], v[3]);
+            double w_kl = MD_PI_32 * v[4];
             sh_w_kl[i] = w_kl;
             int kl_loc = kl_base + (valid_kl ? idx_kl : kl0);
 #pragma unroll
@@ -174,24 +164,7 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         uint32_t vij_m_ti = sh_vij_mask[ti];
 
         if (ty == 0) {
-            if (bounds.pdata_ij) {
-                if (valid_ij) {
-#pragma unroll
-                    for (int s = 0; s < 5; ++s) Rp[tx + s * N] = bounds.pdata_ij[(size_t)s * bounds.npairs_ij + task_ij];
-                } else {
-                    Rp[tx] = Rp[tx + N] = Rp[tx + 2 * N] = 1e4;
-                    Rp[tx + 3 * N] = 1.;
-                    Rp[tx + 4 * N] = 0.;
-                }
-            } else if (gi) {
-                const double *src = gi + task_ij / 16 * 80 + task_ij % 16;
-#pragma unroll
-                for (int s = 0; s < 5; ++s) Rp[tx + s * N] = src[s * 16];
-                if (!valid_ij) Rp[tx + 4 * N] = 0.;
-            } else {
-                cache_pair_data(Rp + tx, N, envs, bounds.pair_ij_mapping, task_ij, bounds.npairs_ij);
-                if (!valid_ij) Rp[tx + 4 * N] = 0.;
-            }
+            cache_pair_data(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij, 1e4);
             Rp[tx + 4 * N] *= MD_PI_32;
         }
         __syncthreads();
@@ -205,6 +178,9 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
         }
         __syncthreads();
 
+        // Pass 1 reduces Dij -> Jkl into shared memory across ij rows.
+        // For LKL=4, split the 35 outputs by x order (0, 1, 2..4) to limit
+        // register pressure. All three slices reuse the same Boys values.
         {
             uint32_t active = vkl_m_ti;
 #pragma unroll 1
@@ -224,59 +200,68 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
                 double z = Rp[tx + 2 * N] - q23.x;
                 double f[M + 1];
                 boys_unrolled_wscaled<M>(jk.boys, f, Rp[tx + 3 * N], q23.y, x * x + y * y + z * z, sym_fac);
-                if constexpr (LKL == 2) {
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 2, 0, 2,  0, 10>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                } else if constexpr (LKL == 3) {
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 3, 0, 3,  0, 20>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                } else if constexpr (LKL == 4) {
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 4, 0, 0,  0, 15>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
-                    md_sep1d::pass1_slice_sep1d_f64<LIJ, 4, 1, 4, 15, 20>(vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
+                if constexpr (LKL == 4) {
+                    md_sep1d::pass1_slice_sep1d_f64<LIJ, LKL, 0, 15>(
+                        vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
+                    md_sep1d::pass1_slice_sep1d_f64<LIJ, LKL, 15, 10>(
+                        vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
+                    md_sep1d::pass1_slice_sep1d_f64<LIJ, LKL, 25, 10>(
+                        vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
+                } else {
+                    md_sep1d::pass1_slice_sep1d_f64<LIJ, LKL, 0, nf3(LKL)>(
+                        vj_kl_sh, j, VJ_STRIDE, dij_sh + tx, N, f, x, y, z, tx);
                 }
             }
         }
         __syncthreads();
 
-#define RUN_PASS2_F64(T_MIN_S, T_MAX_S, I_START_S, I_LEN_S) do { \
-            double vij[I_LEN_S] = {}; \
-            uint32_t active = vij_m_ti; \
-            _Pragma("unroll 1") \
-            for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1) { \
-                if (!(active & 1u)) continue; \
-                int task_kl = kl0 + batch * N + ty; \
-                int j = batch * N + ty; \
-                double2 q01 = Rq2[2 * j + 0]; \
-                double2 q23 = Rq2[2 * j + 1]; \
-                double sym_fac = (valid_ij && task_kl < bounds.npairs_kl) ? 1.0 : 0.0; \
-                if (same) { \
-                    if (task_ij == task_kl) sym_fac *= .5; \
-                    else if (task_ij < task_kl) sym_fac = 0.; \
-                } \
-                double x = Rp[tx] - q01.x; \
-                double y = Rp[tx + N] - q01.y; \
-                double z = Rp[tx + 2 * N] - q23.x; \
-                double f[M + 1]; \
-                boys_unrolled_wscaled<M>(jk.boys, f, Rp[tx + 3 * N], q23.y, x * x + y * y + z * z, sym_fac); \
-                md_sep1d::pass2_slice_sep1d_f64<LIJ, LKL, T_MIN_S, T_MAX_S, I_START_S, I_LEN_S>( \
-                    vij, dkl_sh + j, KL, f, x, y, z); \
-            } \
-            double w_ij_s = Rp[tx + 4 * N]; \
-            _Pragma("unroll") \
-            for (int c = 0; c < I_LEN_S; ++c) vij[c] *= w_ij_s; \
-            md_sep1d::flush_vij_slice_f64<I_LEN_S>(jk, bounds, scratch, vij, ij0, I_START_S, tx, ty, vij_m_ti != 0u); \
-        } while (0)
-
-        if constexpr (LIJ == 5) {
-            RUN_PASS2_F64(0, 0,  0, 21);
-            RUN_PASS2_F64(1, 1, 21, 15);
-            RUN_PASS2_F64(2, 5, 36, 20);
-        } else if constexpr (LIJ == 6) {
-            RUN_PASS2_F64(0, 0,  0, 13);
-            RUN_PASS2_F64(0, 0, 13, 15);
-            RUN_PASS2_F64(1, 1, 28, 21);
-            RUN_PASS2_F64(2, 2, 49, 15);
-            RUN_PASS2_F64(3, 6, 64, 20);
-        }
-#undef RUN_PASS2_F64
+        // Pass 2 accumulates Dkl -> Jij over all active kl batches for one
+        // output slice at a time. Each slice recomputes the Boys values.
+        // static_for makes the slice length and output offsets compile-time
+        // constants so vij can be held in registers.
+        //
+        // md_j_unrolled_sep instantiates only LIJ=5 and 6. At fixed x order
+        // t there are (LIJ-t+1)*(LIJ-t+2)/2 possible (u,v) components.
+        // The cuts are exclusive end offsets after the initial zero. Limit
+        // each slice to 21 doubles, splitting the 28 terms at t=0 for LIJ=6.
+        //
+        // LIJ   t in successive slices     Slice lengths        Total
+        //   5   0, 1, 2..5                 21,15,20                56
+        //   6   0, 0, 1, 2, 3..6           13,15,21,15,20          84
+        constexpr int cuts5[] = {0, 21, 36, 56};
+        constexpr int cuts6[] = {0, 13, 28, 49, 64, 84};
+        md_sep1d::static_for<0, LIJ == 5 ? 3 : 5>([&](auto slice) {
+            constexpr int i = decltype(slice)::value;
+            constexpr int start = LIJ == 5 ? cuts5[i] : cuts6[i];
+            constexpr int end = LIJ == 5 ? cuts5[i+1] : cuts6[i+1];
+            constexpr int len = end - start;
+            double vij[len] = {};
+            uint32_t active = vij_m_ti;
+#pragma unroll 1
+            for (int batch = 0; batch < TILEY && active; ++batch, active >>= 1) {
+                if (!(active & 1u)) continue;
+                int task_kl = kl0 + batch * N + ty;
+                int j = batch * N + ty;
+                double2 q01 = Rq2[2 * j + 0];
+                double2 q23 = Rq2[2 * j + 1];
+                double sym_fac = (valid_ij && task_kl < bounds.npairs_kl) ? 1.0 : 0.0;
+                if (same) {
+                    if (task_ij == task_kl) sym_fac *= .5;
+                    else if (task_ij < task_kl) sym_fac = 0.;
+                }
+                double x = Rp[tx] - q01.x;
+                double y = Rp[tx + N] - q01.y;
+                double z = Rp[tx + 2 * N] - q23.x;
+                double f[M + 1];
+                boys_unrolled_wscaled<M>(jk.boys, f, Rp[tx + 3 * N], q23.y, x * x + y * y + z * z, sym_fac);
+                md_sep1d::contract_slice_f64<LKL, LIJ, start>(
+                    vij, dkl_sh + j, KL, f, x, y, z);
+            }
+            double w_ij = Rp[tx + 4 * N];
+#pragma unroll
+            for (int c = 0; c < len; ++c) vij[c] *= w_ij;
+            md_sep1d::flush_vij_slice_f64<len>(jk, bounds, scratch, vij, ij0, start, tx, ty, vij_m_ti != 0u);
+        });
         __syncthreads();
     }
 
@@ -295,20 +280,39 @@ void md_j_sep_f64_kernel(RysIntEnvVars envs, MDMatrix jk, MDBoundsInfo bounds,
     }
 }
 
+/**
+ * Launch the two-pass FP64 kernel for one high-order bucket pair. The input staging area becomes
+ * reduction scratch after the first pass.
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     stream     CUDA stream for asynchronous launches.
+ * @return One to tell the dispatcher that this task was submitted.
+ */
 template<int LIJ, int LKL, int TILEY>
-static int launch_md_j_sep(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                           float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
-                           const float *wi, const float *wk,
-                           const double *gi, const double *gk)
+static int launch_md_j_sep(MDMatrix *jk, MDBoundsInfo *bounds,
+                           float *q_cond_ij, float *q_cond_kl, cudaStream_t stream)
 {
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int kl = TILEY * N;
     constexpr int vj_stride = kl + 1;
-    constexpr int persist = 5 * kl + nf3(LKL) * kl + nf3(LKL) * vj_stride + 120 + 5 * N;
+    // Shared memory in doubles. Keep kl geometry and weight (5 per pair),
+    // Dkl and padded Jkl across ij rows. Rp (5 per ij pair) must survive
+    // both passes. The 88 metadata slots include 3*32 mask words and 4
+    // control words (50 doubles), 2*32 float bounds (32 doubles) and 6 padding.
+    constexpr int persist = 5 * kl + nf3(LKL) * kl + nf3(LKL) * vj_stride + 88 + 5 * N;
+    // The barrier after pass 1 releases Dij (nf3(LIJ) components for N
+    // pairs). flush_vij_slice_f64 reuses that space to transpose up to
+    // four N x N planes per reduction, so only the larger allocation is needed.
     constexpr int scratch = (nf3(LIJ) * N > 4 * N * N) ? (nf3(LIJ) * N) : (4 * N * N);
     constexpr int bytes = (persist + scratch) * sizeof(double);
     static_assert(bytes <= 48 * 1024, "FP64 sep kernel exceeds 48KB default shared memory");
 
+    // Reuse kl data for up to eight 16-pair ij tiles. As in launch_md_j,
+    // halve reuse on small grids to target 864 blocks (8 per SM on the
+    // 108-SM A100 used for tuning). Without tile maxima use one ij tile.
     int rt_tilex = 1;
     if (bounds->q_tile_ij_max) {
         int ntiles_ij = (bounds->npairs_ij + 15) >> 4;
@@ -327,17 +331,26 @@ static int launch_md_j_sep(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *boun
     auto blocks = md_j_grid((bounds->npairs_ij + bsize_ij - 1) / bsize_ij, (bounds->npairs_kl + kl - 1) / kl);
     auto threads = make_block(N, N);
     LAUNCH_KERNEL((md_j_sep_f64_kernel<LIJ, LKL, TILEY>), blocks, threads, bytes, stream,
-                  *envs, *jk, *bounds, q_cond_ij, q_cond_kl, wi, wk, gi, gk, rt_tilex);
+                  *jk, *bounds, q_cond_ij, q_cond_kl, rt_tilex);
     return 1;
 }
 
-int md_j_unrolled_sep(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                      float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
-                      const float *wi, const float *wk,
-                      const double *gi, const double *gk)
+/**
+ * Handle the high-order Coulomb cases that use separable Hermite slices. Other cases continue
+ * through md_j_unrolled.
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     stream     CUDA stream for asynchronous launches.
+ * @return One when dispatched, zero to continue FP64 dispatch.
+ */
+int md_j_unrolled_sep(MDMatrix *jk, MDBoundsInfo *bounds,
+                      float *q_cond_ij, float *q_cond_kl, cudaStream_t stream)
 {
     if (jk->omega != 0) return 0;
-#define LAUNCH_SEP(I, K, T) case I*11+K: return launch_md_j_sep<I, K, T>(envs, jk, bounds, q_cond_ij, q_cond_kl, stream, wi, wk, gi, gk)
+#define LAUNCH_SEP(I, K, T) case I*11+K: return launch_md_j_sep<I, K, T>(jk, bounds, q_cond_ij, q_cond_kl, stream)
     switch (bounds->lij * 11 + bounds->lkl) {
     LAUNCH_SEP(5, 2, 4);
     LAUNCH_SEP(5, 3, 4);

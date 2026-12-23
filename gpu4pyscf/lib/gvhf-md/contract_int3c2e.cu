@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include "warp_size.h"
-#include "gvhf-md/boys_mixed.cuh"
+#include "gvhf-md/hermite_3c2e.cuh"
 
 #define RT2_MAX         9
 #define THREADS         128
@@ -35,6 +35,20 @@
 #define WARP_FULL_MASK 0xffffffffU
 #endif
 
+/**
+ * Advance the non-scalar Hermite components by one recurrence level. All lanes finish reading the
+ * previous level before they overwrite shared storage.
+ *
+ * @param[in,out] Rt             Shared recurrence for one pair. The caller supplies the scalar
+ *                               term.
+ * @param[in]     rx             Pair center minus auxiliary center along x.
+ * @param[in]     ry             Pair center minus auxiliary center along y.
+ * @param[in]     rz             Pair center minus auxiliary center along z.
+ * @param[in]     l              Highest total degree generated in this step.
+ * @param[in]     nsq_per_block  Spacing of successive Rt components in doubles.
+ * @param[in]     gout_id        First non-scalar component assigned to this lane, zero based.
+ * @param[in]     gout_stride    Number of lanes sharing one recurrence.
+ */
 template <int RT_SIZE> __device__ inline
 void iter_Rt_n(double *Rt, double rx, double ry, double rz, int l,
                int nsq_per_block, int gout_id, int gout_stride)
@@ -68,150 +82,17 @@ void iter_Rt_n(double *Rt, double rx, double ry, double rz, int l,
     }
 }
 
-/*
-Et_base is generated using the recursion
-def get_E_tensor(l):
-    Et = np.zeros((l+1, l+1))
-    pow_a = np.zeros((l+1, l+1), dtype=int)
-    Et[0,0] = 1
-    for i in range(1, l+1):
-        Et[i,0] = Et[i-1,1]
-        pow_a[i,0] = pow_a[i-1,1]
-        for t in range(1, l+1):
-            Et[i,t] = i/(2*t)*Et[i-1,t-1]
-            pow_a[i,t] = pow_a[i-1,t-1] + 1
-
-    for i, (ix, iy, iz) in enumerate((ix, iy, l-ix-iy) for ix in reversed(range(l+1)) for iy in reversed(range(l+1-ix))):
-        for n, (t, u, v) in enumerate((t, u, v) for t in range(l+1) for u in range(l+1-t) for v in range(l+1-t-u)):
-            if Et[ix,t] * Et[iy,u] * Et[iz,v] != 0:
-                a_idx = pow_a[ix,t] + pow_a[iy,u] + pow_a[iz,v] - 1
-                if a_idx >= 0:
-                    print(f'out[{i}] += Rt[{n}] * aa[{a_idx}] * {Et[ix,t] * Et[iy,u] * Et[iz,v]};')
-                else:
-                    print(f'out[{i}] += Rt[{n}] * {Et[ix,t] * Et[iy,u] * Et[iz,v]};')
+/**
+ * Accumulate the allowed auxiliary degrees for one orbital Hermite component.
+ *
+ * @param[in,out] out            Partial result for component i.
+ * @param[in]     Rt             Interleaved Hermite integrals for the current pair.
+ * @param[in]     auxvec         Auxiliary Hermite coefficients with derivative phase applied.
+ * @param[in]     p1_ij          Table mapping auxiliary and ij indices to a combined Rt index.
+ * @param[in]     nf3ij          Hermite component count for one orbital pair.
+ * @param[in]     i              Orbital Hermite component index.
+ * @param[in]     nsp_per_block  Rt component stride in doubles.
  */
-template <int L> __device__ inline
-void _dot_Et(double *out, double *Rt, double ai)
-{
-    double aa[L+1];
-    aa[0] = .5 / ai;
-#pragma unroll
-    for (int n = 1; n < L; n++) {
-        aa[n] = aa[n-1] * aa[0];
-    }
-    if constexpr (L == 0) {
-        out[0] = Rt[0];
-    } else if constexpr (L == 1) {
-        out[0] = Rt[3] * aa[0];
-        out[1] = Rt[2] * aa[0];
-        out[2] = Rt[1] * aa[0];
-    } else if constexpr (L == 2) {
-        out[0] = Rt[0] * aa[0] + Rt[9] * aa[1];
-        out[1] = Rt[8] * aa[1];
-        out[2] = Rt[7] * aa[1];
-        out[3] = Rt[0] * aa[0] + Rt[5] * aa[1];
-        out[4] = Rt[4] * aa[1];
-        out[5] = Rt[0] * aa[0] + Rt[2] * aa[1];
-    } else if constexpr (L == 3) {
-        out[0] = Rt[10] * aa[1] * 3 + Rt[19] * aa[2];
-        out[1] = Rt[4] * aa[1] + Rt[18] * aa[2];
-        out[2] = Rt[1] * aa[1] + Rt[17] * aa[2];
-        out[3] = Rt[10] * aa[1] + Rt[15] * aa[2];
-        out[4] = Rt[14] * aa[2];
-        out[5] = Rt[10] * aa[1] + Rt[12] * aa[2];
-        out[6] = Rt[4] * aa[1] * 3 + Rt[9] * aa[2];
-        out[7] = Rt[1] * aa[1] + Rt[8] * aa[2];
-        out[8] = Rt[4] * aa[1] + Rt[6] * aa[2];
-        out[9] = Rt[1] * aa[1] * 3 + Rt[3] * aa[2];
-    } else if constexpr (L == 4) {
-        out[0] = Rt[0] * aa[1] * 3 + Rt[25] * aa[2] * 6 + Rt[34] * aa[3];
-        out[1] = Rt[19] * aa[2] * 3 + Rt[33] * aa[3];
-        out[2] = Rt[16] * aa[2] * 3 + Rt[32] * aa[3];
-        out[3] = Rt[0] * aa[1] + Rt[9] * aa[2] + Rt[25] * aa[2] + Rt[30] * aa[3];
-        out[4] = Rt[6] * aa[2] + Rt[29] * aa[3];
-        out[5] = Rt[0] * aa[1] + Rt[2] * aa[2] + Rt[25] * aa[2] + Rt[27] * aa[3];
-        out[6] = Rt[19] * aa[2] * 3 + Rt[24] * aa[3];
-        out[7] = Rt[16] * aa[2] + Rt[23] * aa[3];
-        out[8] = Rt[19] * aa[2] + Rt[21] * aa[3];
-        out[9] = Rt[16] * aa[2] * 3 + Rt[18] * aa[3];
-        out[10] = Rt[0] * aa[1] * 3 + Rt[9] * aa[2] * 6 + Rt[14] * aa[3];
-        out[11] = Rt[6] * aa[2] * 3 + Rt[13] * aa[3];
-        out[12] = Rt[0] * aa[1] + Rt[2] * aa[2] + Rt[9] * aa[2] + Rt[11] * aa[3];
-        out[13] = Rt[6] * aa[2] * 3 + Rt[8] * aa[3];
-        out[14] = Rt[0] * aa[1] * 3 + Rt[2] * aa[2] * 6 + Rt[4] * aa[3];
-    } else if constexpr (L == 5) {
-        out[0] = Rt[21] * aa[2] * 15 + Rt[46] * aa[3] * 10 + Rt[55] * aa[4];
-        out[1] = Rt[6] * aa[2] * 3 + Rt[40] * aa[3] * 6 + Rt[54] * aa[4];
-        out[2] = Rt[1] * aa[2] * 3 + Rt[37] * aa[3] * 6 + Rt[53] * aa[4];
-        out[3] = Rt[21] * aa[2] * 3 + Rt[30] * aa[3] * 3 + Rt[46] * aa[3] + Rt[51] * aa[4];
-        out[4] = Rt[27] * aa[3] * 3 + Rt[50] * aa[4];
-        out[5] = Rt[21] * aa[2] * 3 + Rt[23] * aa[3] * 3 + Rt[46] * aa[3] + Rt[48] * aa[4];
-        out[6] = Rt[6] * aa[2] * 3 + Rt[15] * aa[3] + Rt[40] * aa[3] * 3 + Rt[45] * aa[4];
-        out[7] = Rt[1] * aa[2] + Rt[12] * aa[3] + Rt[37] * aa[3] + Rt[44] * aa[4];
-        out[8] = Rt[6] * aa[2] + Rt[8] * aa[3] + Rt[40] * aa[3] + Rt[42] * aa[4];
-        out[9] = Rt[1] * aa[2] * 3 + Rt[3] * aa[3] + Rt[37] * aa[3] * 3 + Rt[39] * aa[4];
-        out[10] = Rt[21] * aa[2] * 3 + Rt[30] * aa[3] * 6 + Rt[35] * aa[4];
-        out[11] = Rt[27] * aa[3] * 3 + Rt[34] * aa[4];
-        out[12] = Rt[21] * aa[2] + Rt[23] * aa[3] + Rt[30] * aa[3] + Rt[32] * aa[4];
-        out[13] = Rt[27] * aa[3] * 3 + Rt[29] * aa[4];
-        out[14] = Rt[21] * aa[2] * 3 + Rt[23] * aa[3] * 6 + Rt[25] * aa[4];
-        out[15] = Rt[6] * aa[2] * 15 + Rt[15] * aa[3] * 10 + Rt[20] * aa[4];
-        out[16] = Rt[1] * aa[2] * 3 + Rt[12] * aa[3] * 6 + Rt[19] * aa[4];
-        out[17] = Rt[6] * aa[2] * 3 + Rt[8] * aa[3] * 3 + Rt[15] * aa[3] + Rt[17] * aa[4];
-        out[18] = Rt[1] * aa[2] * 3 + Rt[3] * aa[3] + Rt[12] * aa[3] * 3 + Rt[14] * aa[4];
-        out[19] = Rt[6] * aa[2] * 3 + Rt[8] * aa[3] * 6 + Rt[10] * aa[4];
-        out[20] = Rt[1] * aa[2] * 15 + Rt[3] * aa[3] * 10 + Rt[5] * aa[4];
-    } else if constexpr (L == 6) {
-        out[0] = Rt[0] * aa[2] * 15 + Rt[49] * aa[3] * 45 + Rt[74] * aa[4] * 15 + Rt[83] * aa[5];
-        out[1] = Rt[34] * aa[3] * 15 + Rt[68] * aa[4] * 10 + Rt[82] * aa[5];
-        out[2] = Rt[29] * aa[3] * 15 + Rt[65] * aa[4] * 10 + Rt[81] * aa[5];
-        out[3] = Rt[0] * aa[2] * 3 + Rt[13] * aa[3] * 3 + Rt[49] * aa[3] * 6 + Rt[58] * aa[4] * 6 + Rt[74] * aa[4] + Rt[79] * aa[5];
-        out[4] = Rt[8] * aa[3] * 3 + Rt[55] * aa[4] * 6 + Rt[78] * aa[5];
-        out[5] = Rt[0] * aa[2] * 3 + Rt[2] * aa[3] * 3 + Rt[49] * aa[3] * 6 + Rt[51] * aa[4] * 6 + Rt[74] * aa[4] + Rt[76] * aa[5];
-        out[6] = Rt[34] * aa[3] * 9 + Rt[43] * aa[4] * 3 + Rt[68] * aa[4] * 3 + Rt[73] * aa[5];
-        out[7] = Rt[29] * aa[3] * 3 + Rt[40] * aa[4] * 3 + Rt[65] * aa[4] + Rt[72] * aa[5];
-        out[8] = Rt[34] * aa[3] * 3 + Rt[36] * aa[4] * 3 + Rt[68] * aa[4] + Rt[70] * aa[5];
-        out[9] = Rt[29] * aa[3] * 9 + Rt[31] * aa[4] * 3 + Rt[65] * aa[4] * 3 + Rt[67] * aa[5];
-        out[10] = Rt[0] * aa[2] * 3 + Rt[13] * aa[3] * 6 + Rt[22] * aa[4] + Rt[49] * aa[3] * 3 + Rt[58] * aa[4] * 6 + Rt[63] * aa[5];
-        out[11] = Rt[8] * aa[3] * 3 + Rt[19] * aa[4] + Rt[55] * aa[4] * 3 + Rt[62] * aa[5];
-        out[12] = Rt[0] * aa[2] + Rt[2] * aa[3] + Rt[13] * aa[3] + Rt[15] * aa[4] + Rt[49] * aa[3] + Rt[51] * aa[4] + Rt[58] * aa[4] + Rt[60] * aa[5];
-        out[13] = Rt[8] * aa[3] * 3 + Rt[10] * aa[4] + Rt[55] * aa[4] * 3 + Rt[57] * aa[5];
-        out[14] = Rt[0] * aa[2] * 3 + Rt[2] * aa[3] * 6 + Rt[4] * aa[4] + Rt[49] * aa[3] * 3 + Rt[51] * aa[4] * 6 + Rt[53] * aa[5];
-        out[15] = Rt[34] * aa[3] * 15 + Rt[43] * aa[4] * 10 + Rt[48] * aa[5];
-        out[16] = Rt[29] * aa[3] * 3 + Rt[40] * aa[4] * 6 + Rt[47] * aa[5];
-        out[17] = Rt[34] * aa[3] * 3 + Rt[36] * aa[4] * 3 + Rt[43] * aa[4] + Rt[45] * aa[5];
-        out[18] = Rt[29] * aa[3] * 3 + Rt[31] * aa[4] + Rt[40] * aa[4] * 3 + Rt[42] * aa[5];
-        out[19] = Rt[34] * aa[3] * 3 + Rt[36] * aa[4] * 6 + Rt[38] * aa[5];
-        out[20] = Rt[29] * aa[3] * 15 + Rt[31] * aa[4] * 10 + Rt[33] * aa[5];
-        out[21] = Rt[0] * aa[2] * 15 + Rt[13] * aa[3] * 45 + Rt[22] * aa[4] * 15 + Rt[27] * aa[5];
-        out[22] = Rt[8] * aa[3] * 15 + Rt[19] * aa[4] * 10 + Rt[26] * aa[5];
-        out[23] = Rt[0] * aa[2] * 3 + Rt[2] * aa[3] * 3 + Rt[13] * aa[3] * 6 + Rt[15] * aa[4] * 6 + Rt[22] * aa[4] + Rt[24] * aa[5];
-        out[24] = Rt[8] * aa[3] * 9 + Rt[10] * aa[4] * 3 + Rt[19] * aa[4] * 3 + Rt[21] * aa[5];
-        out[25] = Rt[0] * aa[2] * 3 + Rt[2] * aa[3] * 6 + Rt[4] * aa[4] + Rt[13] * aa[3] * 3 + Rt[15] * aa[4] * 6 + Rt[17] * aa[5];
-        out[26] = Rt[8] * aa[3] * 15 + Rt[10] * aa[4] * 10 + Rt[12] * aa[5];
-        out[27] = Rt[0] * aa[2] * 15 + Rt[2] * aa[3] * 45 + Rt[4] * aa[4] * 15 + Rt[6] * aa[5];
-    }
-}
-
-template <int L> __device__ inline
-void _dot_Et_top(double *out, const double *Rt, double ai)
-{
-    double aL = 1.0, a1 = .5 / ai;
-#pragma unroll
-    for (int i = 0; i < L; ++i) aL *= a1;
-    int n = 0;
-#pragma unroll
-    for (int x = L; x >= 0; --x) {
-#pragma unroll
-        for (int y = L - x; y >= 0; --y) {
-            out[n++] = Rt[addr<L>(x, y, L - x - y)] * aL;
-        }
-    }
-}
-
-// Dot the P-tensor of the aux basis (efg_phase-weighted auxvec, already cached
-// at "auxvec") into Rt at Hermite index i (out of nf3ij), producing the
-// ij-Cartesian component contribution of contract('ijP,P->ij', int3c2e, auxvec).
 template <int L> __device__ inline
 void _dot_aux(double& out, double *Rt, double *auxvec,
               const uint16_t *p1_ij, int nf3ij, int i, int nsp_per_block)
@@ -356,6 +237,17 @@ void _dot_aux(double& out, double *Rt, double *auxvec,
     }
 }
 
+/**
+ * Contract only degree L when the spherical auxiliary projection eliminates lower-degree traces.
+ *
+ * @param[in,out] out            Partial result for component i.
+ * @param[in]     Rt             Interleaved Hermite integrals for the current pair.
+ * @param[in]     auxvec         Auxiliary Hermite coefficients with derivative phase applied.
+ * @param[in]     p1_ij          Table mapping auxiliary and ij indices to a combined Rt index.
+ * @param[in]     nf3ij          Hermite component count for one orbital pair.
+ * @param[in]     i              Orbital Hermite component index.
+ * @param[in]     nsp_per_block  Rt component stride in doubles.
+ */
 template <int L> __device__ inline
 void _dot_aux_top(double& out, double *Rt, double *auxvec,
                   const uint16_t *p1_ij, int nf3ij, int i, int nsp_per_block)
@@ -397,6 +289,22 @@ void _dot_aux_top(double& out, double *Rt, double *auxvec,
     }
 }
 
+/**
+ * Geometry shared by both contraction directions. In units of one double,
+ * data holds the following arrays in sequence, with each ffloat occupying
+ * one slot as a high and low FP32 word.
+ *
+ * @verbatim
+ * [5,stride]       Pair x, y, z, u = 1/(ai+aj), w = 2*pi^(5/2)*u^(3/2)
+ * [stride,2]       Split u and w for each pair
+ * [naux_shells,7]  Shell x, y, z, v = 1/ak, v^(3/2), split v and v^(3/2)
+ * @endverbatim
+ *
+ * When map is present, map[p] + map[stride + ksh - envs.nbas] selects a
+ * theta row containing 1/(u+v) and w*v^(3/2)/sqrt(u+v). The packed pointer
+ * addresses split Hermite inputs. See packed_row_safe for the row marker.
+ * spherical indicates that the auxiliary basis uses spherical harmonics.
+ */
 struct PairGeometry {
     const double *data;
     int stride;
@@ -406,6 +314,22 @@ struct PairGeometry {
     bool spherical;
 };
 
+/**
+ * Use shared-memory recurrence for a pair batch and one auxiliary shell. Reduce the contributions
+ * from the orbital pairs before updating the shell.
+ *
+ * @param[in]     envs              Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk                Read orbital Hermite density from jk.dm and add to Cartesian
+ *                                  auxiliary jk.vj.
+ * @param[in]     shl_pair_offsets  Pair boundaries for batches of a common angular type.
+ * @param[in]     bas_ij_idx        Orbital shell pair ids encoded as i*envs.nbas+j.
+ * @param[in]     pair_ij_loc       Cumulative Hermite counts giving the coefficient base of each
+ *                                  batch.
+ * @param[in]     nsp_lookup        Pairs per block indexed by (lij,lk), with L_AUX_MAX+1 columns.
+ * @param[in]     ksh               Auxiliary shell index in the combined basis.
+ * @param[in]     geom              Pair and shell geometry, optional exponent cache and split
+ *                                  coefficients.
+ */
 template <int LK, int RT_SIZE> __device__ inline
 void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
                                int *shl_pair_offsets, uint32_t *bas_ij_idx,
@@ -597,8 +521,8 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
 
     __syncthreads();
     double vj_aux[nfk];
-    if (geom.spherical) _dot_Et_top<LK>(vj_aux, vj_xyz, ak);
-    else _dot_Et<LK>(vj_aux, vj_xyz, ak);
+    if (geom.spherical) dot_Et_top_3c<LK>(vj_aux, vj_xyz, ak);
+    else dot_Et_3c<LK>(vj_aux, vj_xyz, ak);
     int *ao_loc = envs.ao_loc;
     int k0 = ao_loc[ksh] - ao_loc[envs.nbas];
     int lane = thread_id % WARP_SIZE;
@@ -625,8 +549,13 @@ void unrolled_contract_int3c2e(RysIntEnvVars& envs, MDMatrix& jk,
     }
 }
 
-// Different lanes own independent rows. CUDA votes to keep the warp
-// on one path. A partial SYCL subgroup cannot use a collective here.
+/**
+ * Check the first coefficient for the 4096 marker written by contract_Et.cu when a row cannot use
+ * split arithmetic.
+ *
+ * @param[in] coeff  First split coefficient of the source row.
+ * @return Whether the row can use ffloat. On CUDA all active lanes must agree.
+ */
 __device__ static inline bool packed_row_safe(const ffloat *coeff)
 {
     bool safe = fabsf(coeff[0].hi) < 4096.f;
@@ -637,139 +566,21 @@ __device__ static inline bool packed_row_safe(const ffloat *coeff)
 #endif
 }
 
-__device__ static constexpr int d_seed_row(int j, int k)
-{
-    int lo = j < k ? j : k;
-    int hi = j < k ? k : j;
-    return lo == 0 ? 1 + hi : lo == 1 ? 3 + hi : 6;
-}
-
-// R_{a+e_j} = x_j R_a^(1) + a_j R_{a-e_j}^(1). Contract the first
-// term on all three axes before applying the Hermite recurrence.
-template<int L, class T>
-__device__ static inline void contract_p(T *sum, const T seeds[3][L+1],
-                                         T x, T y, T z,
-                                         const T *trace=nullptr,
-                                         bool half_without_trace=false)
-{
-    T v[L+1];
-#pragma unroll
-    for (int n = 0; n <= L; ++n) {
-        v[n] = x*seeds[0][n] + y*seeds[1][n] + z*seeds[2][n];
-        if (trace) v[n] = .5f*v[n] + trace[n];
-        else if (half_without_trace) v[n] = .5f*v[n];
-    }
-    hermite_R<L>(sum, v, x, y, z);
-    if constexpr (L > 0) {
-        constexpr HermiteComponents<L-1> terms;
-#pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            T r[nf3(L-1)];
-            hermite_R<L-1>(r, seeds[j], x, y, z);
-#pragma unroll
-            for (int i = 0; i < nf3(L-1); ++i) {
-                Component a = terms.xyz[i];
-                int q = addr<L>(a.x+(j==0), a.y+(j==1), a.z+(j==2));
-                sum[q] += (1 + (j == 0 ? a.x : j == 1 ? a.y : a.z)) * r[i];
-            }
-        }
-    }
-}
-
-template<int L, class T>
-__device__ static inline void contract_d_compact(T *sum, const T seeds[7][L+1],
-                                                 T x, T y, T z, bool sph=false)
-{
-    T xyz[] = {x,y,z};
-    T g[3][L+1] = {};
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-#pragma unroll
-            for (int n = 0; n <= L; ++n)
-                g[j][n] += ((1+(j==k)) * xyz[k]) * seeds[d_seed_row(j,k)][n];
-        }
-    }
-    contract_p<L>(sum, g, x, y, z, sph ? nullptr : seeds[0], sph);
-    if constexpr (L >= 2) {
-        constexpr HermiteComponents<L-2> terms;
-#pragma unroll
-        for (int j = 0; j < 3; ++j) {
-#pragma unroll
-            for (int k = j; k < 3; ++k) {
-                T r[nf3(L-2)];
-                hermite_R<L-2>(r, seeds[d_seed_row(j,k)], x, y, z);
-#pragma unroll
-                for (int i = 0; i < nf3(L-2); ++i) {
-                    Component a = terms.xyz[i];
-                    int q = addr<L>(a.x+(j==0)+(k==0), a.y+(j==1)+(k==1), a.z+(j==2)+(k==2));
-                    int u = 1 + (j == 0 ? a.x : j == 1 ? a.y : a.z);
-                    int v = 1 + (k == 0 ? a.x : k == 1 ? a.y : a.z) + (k==j);
-                    sum[q] += (u*v)*r[i];
-                }
-            }
-        }
-    }
-}
-
-// The projection to solid harmonics annihilates traces between target
-// axes. Carry the monomial and its contractions with the linear and
-// quadratic density coefficients, omitting only these target traces.
-template<int L, int K, class T>
-__device__ static inline void spherical_dm(T *sum, const T *d, const T *f,
-                                          T x, T y, T z)
-{
-    constexpr HermiteComponents<K> terms;
-    T r[nf3(K)], v[nf3(K)], g[3][nf3(K)];
-    T xyz[] = {x,y,z};
-    r[0] = T{1};
-    v[0] = d[0]*f[K];
-    if constexpr (L >= 1) {
-        T first = {}, second = {};
-#pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            T linear = d[derivative<L>(j)];
-            g[j][0] = linear*f[K];
-            if constexpr (L == 2) {
-                T h = {};
-#pragma unroll
-                for (int k = 0; k < 3; ++k)
-                    h += (1+(k==j))*d[derivative<2>(j,k)]*xyz[k];
-                g[j][0] += h*f[K+1];
-                first += d[derivative<2>(j,j)];
-                second += xyz[j]*h;
-            }
-            first += xyz[j]*linear;
-        }
-        v[0] += first*f[K+1];
-        if constexpr (L == 2) v[0] += .5f*second*f[K+2];
-    }
-#pragma unroll
-    for (int i = 1; i < nf3(K); ++i) {
-        Component a = terms.xyz[i];
-        int j = a.x ? 0 : a.y ? 1 : 2;
-        int h = addr<K>(a.x-(j==0),a.y-(j==1),a.z-(j==2));
-        r[i] = xyz[j]*r[h];
-        v[i] = xyz[j]*v[h];
-        if constexpr (L == 1) v[i] += g[j][0]*r[h];
-        if constexpr (L == 2) {
-            v[i] += g[j][h];
-#pragma unroll
-            for (int k = 0; k < 3; ++k)
-                g[k][i] = xyz[j]*g[k][h] + (1+(j==k))*d[derivative<2>(j,k)]*f[K]*r[h];
-        }
-        if (a.x+a.y+a.z == K) {
-            if constexpr (L > 0 && K%2) sum[i] -= v[i];
-            else sum[i] += v[i];
-        }
-    }
-}
-
-// Target-trace-omitted polynomial contraction for spherical d, f and g
-// The lower-degree rows already contain the traces of each Cartesian
-// auxiliary shell. Their radial factors at degree K-2 are F[K-2]+a F[K-1].
-// At degree K-4 they are F[0]+2a F[1]+a^2 F[2], with a = 1/(2 alpha).
+/**
+ * Contract Cartesian auxiliary moments into scalar or first-order orbital components.
+ *
+ * The lower-degree rows already contain the traces of each Cartesian auxiliary shell. Their radial
+ * factors at degree K-2 are F[K-2]+a F[K-1]. At degree K-4 they are F[0]+2a F[1]+a^2 F[2], with a
+ * = 1/(2 alpha).
+ *
+ * @param[in,out] sum  Orbital Hermite accumulators through order L.
+ * @param[in]     d    Source Hermite coefficients.
+ * @param[in]     f    Radial seeds including the exponent powers.
+ * @param[in]     x    x displacement used by the source polynomial.
+ * @param[in]     y    y displacement used by the source polynomial.
+ * @param[in]     z    z displacement used by the source polynomial.
+ * @param[in]     a    Half the reciprocal auxiliary exponent.
+ */
 template<int L, int K, class T>
 __device__ static inline void aux_moments(T *sum, const T *d,
         const T *f, T x, T y, T z, T a)
@@ -825,80 +636,17 @@ __device__ static inline void aux_moments(T *sum, const T *d,
     }
 }
 
-// Solid-harmonic f and g auxiliary sources have zero lower-degree Hermite
-// rows and zero repeated-axis traces; only degree K contributes.
-template<int L, int K, class T>
-__device__ static inline void aux_moments_sph(T *sum, const T *d,
-        const T *f, T x, T y, T z)
-{
-    constexpr HermiteComponents<K> terms;
-    T p[] = {x,y,z};
-    T mon[nf3(K)];
-    mon[0] = T{1};
-#pragma unroll
-    for (int i = 1; i < nf3(K); ++i) {
-        Component b = terms.xyz[i];
-        int j = b.x ? 0 : b.y ? 1 : 2;
-        int h = addr<K>(b.x-(j==0),b.y-(j==1),b.z-(j==2));
-        mon[i] = p[j]*mon[h];
-    }
-    T v = {}, grad[3] = {};
-#pragma unroll
-    for (int i = 0; i < nf3(K); ++i) {
-        Component b = terms.xyz[i];
-        if (b.x+b.y+b.z != K) continue;
-        v += d[i] * mon[i];
-        if constexpr (L == 1) {
-#pragma unroll
-            for (int j = 0; j < 3; ++j) {
-                int k = j == 0 ? b.x : j == 1 ? b.y : b.z;
-                if (!k) continue;
-                int h = addr<K>(b.x-(j==0),b.y-(j==1),b.z-(j==2));
-                grad[j] += k*d[i]*mon[h];
-            }
-        }
-    }
-    constexpr int sign = L == 1 && K%2 ? -1 : 1;
-    sum[0] += sign*(v*f[K]);
-    if constexpr (L == 1) {
-#pragma unroll
-        for (int j = 0; j < 3; ++j) sum[3-j] += sign*(p[j]*(v*f[K+1]) + grad[j]*f[K]);
-    }
-}
-
-// For low orders each thread can keep the entire Hermite recurrence in
-// registers. Contract a single auxiliary shell against many pairs (DM), or
-// accumulate a batch of auxiliary shells into one output per pair.
-template<int L, class T>
-__device__ static inline void dm_radial_moments(T *m, const T *d, int s, T x, T y, T z)
-{
-    if constexpr (L == 0) {
-        m[0] = d[0*s];
-    }
-    else if constexpr (L == 1) {
-        m[0] = d[0*s];
-        m[1] = (x*(d[3*s]) + (y*(d[2*s]) + z*(d[1*s])));
-    }
-    else if constexpr (L == 2) {
-        m[0] = d[0*s];
-        m[1] = (x*(d[6*s]) + (y*(d[3*s]) + (z*(d[1*s]) + d[2*s] + d[5*s] + d[9*s])));
-        m[2] = (x*((x*(d[9*s]) + (y*(d[8*s]) + z*(d[7*s])))) + (y*((y*(d[5*s]) + z*(d[4*s]))) + z*(z*(d[2*s]))));
-    }
-    else if constexpr (L == 3) {
-        m[0] = d[0*s];
-        m[1] = (x*(d[10*s]) + (y*(d[4*s]) + (z*(d[1*s]) + d[2*s] + d[7*s] + d[16*s])));
-        m[2] = (x*((x*(d[16*s]) + (y*(d[13*s]) + (z*(d[11*s]) + (d[12*s] + d[15*s] + 3*d[19*s]))))) + (y*((y*(d[7*s]) + (z*(d[5*s]) + (d[6*s] + d[18*s] + 3*d[9*s])))) + z*((z*(d[2*s]) + (d[8*s] + d[17*s] + 3*d[3*s])))));
-        m[3] = (x*((x*((x*(d[19*s]) + (y*(d[18*s]) + z*(d[17*s])))) + (y*((y*(d[15*s]) + z*(d[14*s]))) + z*(z*(d[12*s]))))) + (y*((y*((y*(d[9*s]) + z*(d[8*s]))) + z*(z*(d[6*s])))) + z*(z*(z*(d[3*s])))));
-    }
-    else if constexpr (L == 4) {
-        m[0] = d[0*s];
-        m[1] = (x*(d[15*s]) + (y*(d[5*s]) + (z*(d[1*s]) + d[2*s] + d[9*s] + d[25*s])));
-        m[2] = (x*((x*(d[25*s]) + (y*(d[19*s]) + (z*(d[16*s]) + (d[17*s] + d[22*s] + 3*d[31*s]))))) + (y*((y*(d[9*s]) + (z*(d[6*s]) + (d[7*s] + d[28*s] + 3*d[12*s])))) + (z*((z*(d[2*s]) + (d[10*s] + d[26*s] + 3*d[3*s]))) + (d[11*s] + d[27*s] + d[30*s] + 3*(d[4*s] + d[14*s] + d[34*s])))));
-        m[3] = (x*((x*((x*(d[31*s]) + (y*(d[28*s]) + (z*(d[26*s]) + (d[27*s] + d[30*s] + 6*d[34*s]))))) + (y*((y*(d[22*s]) + (z*(d[20*s]) + (d[21*s] + 3*(d[24*s] + d[33*s]))))) + z*((z*(d[17*s]) + (d[23*s] + 3*(d[18*s] + d[32*s]))))))) + (y*((y*((y*(d[12*s]) + (z*(d[10*s]) + (d[11*s] + d[30*s] + 6*d[14*s])))) + z*((z*(d[7*s]) + (d[29*s] + 3*(d[8*s] + d[13*s])))))) + z*(z*((z*(d[3*s]) + (d[11*s] + d[27*s] + 6*d[4*s]))))));
-        m[4] = (x*((x*((x*((x*(d[34*s]) + (y*(d[33*s]) + z*(d[32*s])))) + (y*((y*(d[30*s]) + z*(d[29*s]))) + z*(z*(d[27*s]))))) + (y*((y*((y*(d[24*s]) + z*(d[23*s]))) + z*(z*(d[21*s])))) + z*(z*(z*(d[18*s])))))) + (y*((y*((y*((y*(d[14*s]) + z*(d[13*s]))) + z*(z*(d[11*s])))) + z*(z*(z*(d[8*s]))))) + z*(z*(z*(z*(d[4*s]))))));
-    }
-}
-
+/**
+ * Compute the gradient part of p-shell moments once per pair for reuse across same-center
+ * auxiliary exponents.
+ *
+ * @param[out] g  Three rows of gradient coefficients for radial orders below L.
+ * @param[in]  d  Source Hermite coefficients.
+ * @param[in]  s  Source component stride in elements.
+ * @param[in]  x  Pair center minus auxiliary center along x.
+ * @param[in]  y  Pair center minus auxiliary center along y.
+ * @param[in]  z  Pair center minus auxiliary center along z.
+ */
 template<int L, class T>
 __device__ static inline void dm_p_grad_moments(T g[3][L > 0 ? L : 1], const T *d, int s, T x, T y, T z)
 {
@@ -942,6 +690,13 @@ __device__ static inline void dm_p_grad_moments(T g[3][L > 0 ? L : 1], const T *
     }
 }
 
+/**
+ * Remove the binary scale after the ffloat contraction. Higher orders combine both words in double
+ * precision.
+ *
+ * @param[in] v  Scaled ffloat contribution.
+ * @return FP64 contribution divided by 2^SHIFT.
+ */
 template<int M, int SHIFT>
 __device__ static inline double unscale_dm_pair(ffloat v)
 {
@@ -949,6 +704,21 @@ __device__ static inline double unscale_dm_pair(ffloat v)
     else return ffloat_to_double(v) * (1.0 / double(1ULL << SHIFT));
 }
 
+/**
+ * Reuse radial density moments across up to eight s shells at one center. Each shell has its own
+ * radial factors.
+ *
+ * @param[in]     envs      Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk        Read orbital Hermite density from jk.dm and add to Cartesian auxiliary
+ *                          jk.vj.
+ * @param[in]     p0        First orbital pair of the batch.
+ * @param[in]     p1        Exclusive end of the orbital pair batch.
+ * @param[in]     k0        First auxiliary shell in the combined basis.
+ * @param[in]     k1        Exclusive end of the auxiliary shell batch.
+ * @param[in]     geom      Pair and shell geometry, optional exponent cache and split
+ *                          coefficients.
+ * @param[in]     pair_loc  Cumulative Hermite counts for the orbital pairs.
+ */
 template<int LIJ, bool MIXED>
 __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix jk,
         int p0, int p1, int k0, int k1, PairGeometry geom, int *pair_loc)
@@ -1114,6 +884,20 @@ __device__ static inline void contract_dm_s_batch(RysIntEnvVars envs, MDMatrix j
     }
 }
 
+/**
+ * Reuse the three directional density moments across up to six p shells at one center.
+ *
+ * @param[in]     envs      Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk        Read orbital Hermite density from jk.dm and add to Cartesian auxiliary
+ *                          jk.vj.
+ * @param[in]     p0        First orbital pair of the batch.
+ * @param[in]     p1        Exclusive end of the orbital pair batch.
+ * @param[in]     k0        First auxiliary shell in the combined basis.
+ * @param[in]     k1        Exclusive end of the auxiliary shell batch.
+ * @param[in]     geom      Pair and shell geometry, optional exponent cache and split
+ *                          coefficients.
+ * @param[in]     pair_loc  Cumulative Hermite counts for the orbital pairs.
+ */
 template<int LIJ, bool MIXED>
 __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix jk,
         int p0, int p1, int k0, int k1, PairGeometry geom, int *pair_loc)
@@ -1350,7 +1134,23 @@ __device__ static inline void contract_dm_p_batch(RysIntEnvVars envs, MDMatrix j
     }
 }
 
-// Same-center s, p and d auxiliary contraction in ffloat.
+/**
+ * Accumulate same-center s, p or d seeds before forming the orbital derivatives. This shares the
+ * displacement recurrence across the auxiliary batch.
+ *
+ * @param[in]     envs         Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk           Read auxiliary Hermite coefficients from jk.dm and add to orbital
+ *                             Hermite jk.vj.
+ * @param[in]     p            Orbital pair index for the split exponent data.
+ * @param[in]     loc          First output offset of this pair in jk.vj.
+ * @param[in]     pair_stride  Number of pairs between successive output components.
+ * @param[in]     k0           First auxiliary shell in the combined basis.
+ * @param[in]     k1           Exclusive end of the auxiliary shell batch.
+ * @param[in]     aux_base     Coefficient offset for the start of this auxiliary batch.
+ * @param[in]     center       [5] Product center, reciprocal exponent and pair weight.
+ * @param[in]     geom         Pair and shell geometry, optional exponent cache and split
+ *                             coefficients.
+ */
 template<int LIJ, int LK>
 __device__ static inline void contract_aux_spd_ffloat(
         const RysIntEnvVars &envs, const MDMatrix &jk, int p, int loc, int pair_stride,
@@ -1524,7 +1324,7 @@ __device__ static inline void contract_aux_spd_ffloat(
     } else if constexpr (LK == 1) {
         contract_p<LIJ>(v, fseeds, xx, yy, zz);
     } else {
-        contract_d_compact<LIJ>(v, fseeds, xx, yy, zz, geom.spherical);
+        contract_d<LIJ>(v, fseeds, xx, yy, zz, geom.spherical);
     }
 #pragma unroll
     for (int i = 0; i < nf3(LIJ); ++i) {
@@ -1532,24 +1332,280 @@ __device__ static inline void contract_aux_spd_ffloat(
     }
 }
 
-template<int LIJ, int LK, bool DM, bool MIXED>
-__device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
+/**
+ * Switch to the far-field recurrence when Q(M + 1/2, T) falls below 3.5e-17.
+ *
+ * @param[in] order  Combined order LIJ + LK.
+ * @return Boys argument cutoff including half a table interval for FP32 rounding.
+ */
+__device__ static constexpr float radial_cutoff_3c(int order)
+{
+    constexpr int cutoff[] = {36, 40, 44, 47, 50, 52, 55, 57, 60};
+    return cutoff[order] + 1.f/64;
+}
+
+/**
+ * Build FP64 radial seeds for one orbital pair and auxiliary shell. NEGATE
+ * supplies the odd auxiliary phase when the contraction omits that sign.
+ *
+ * @param[out] f       M+1 radial seeds including the geometric prefactor.
+ * @param[in]  boys    Interpolation table for order M.
+ * @param[in]  geom    Optional cache of exponent combinations.
+ * @param[in]  p       Orbital pair index.
+ * @param[in]  k       Auxiliary shell index relative to the auxiliary basis.
+ * @param[in]  center  Pair coordinates, inverse exponent and weight.
+ * @param[in]  rk      Auxiliary shell record in PairGeometry.
+ * @param[in]  x       Pair center minus auxiliary center along x.
+ * @param[in]  y       Corresponding y displacement.
+ * @param[in]  z       Corresponding z displacement.
+ */
+template<int M, bool NEGATE>
+__device__ static inline void radial_seeds_3c(double *f, const BoysTaylor &boys,
+        const PairGeometry &geom, int p, int k, const double center[5], const double *rk,
+        double x, double y, double z)
+{
+    constexpr float threshold = radial_cutoff_3c(M);
+    double rr = x*x+y*y+z*z;
+    double theta, fac;
+    double arg = 0.;
+    if (geom.map) {
+        int idx = geom.map[p] + geom.map[geom.stride + k];
+        double2 item = ((const double2 *)geom.theta)[idx];
+        theta = D2X(item);
+        fac = D2Y(item);
+        arg = theta * rr;
+    }
+    if (arg >= threshold) {
+        constexpr double HALF_SQRT_PI = 0.88622692545275801365;
+        double inv = rsqrt(rr);
+        fac = center[4] * rk[4];
+        if constexpr (NEGATE) fac = -fac;
+        f[0] = fac * (HALF_SQRT_PI * inv);
+#pragma unroll
+        for (int n = 1; n <= M; ++n) {
+            f[n] = f[n-1] * ((1-2*n) * (inv*inv));
+        }
+    } else {
+        if (!geom.map) {
+            double s = rsqrt(fmax(center[3] + rk[3], rr * (1./threshold)));
+            theta = s * s;
+            fac = (center[4] * rk[4]) * s;
+            arg = theta * rr;
+        }
+        if constexpr (NEGATE) fac = -fac;
+        boys_taylor(boys, f, arg, M, 1);
+#pragma unroll
+        for (int n = 0; n <= M; ++n) {
+            f[n] *= fac;
+            fac *= -2. * theta;
+        }
+    }
+}
+
+// Protect the low word of coefficients as small as 2^-96, even at low orders.
+template<int M>
+static constexpr int seed_shift_3c = M <= 4 ? 32 : ffloat_boys_shift(M);
+
+/**
+ * Build scaled ffloat seeds using the split powers stored in PairGeometry.
+ * NEGATE follows the same phase convention as the FP64 overload.
+ *
+ * @param[out] ff    M+1 radial seeds scaled by 2^seed_shift_3c<M>.
+ * @param[in]  boys  Interpolation table for order M.
+ * @param[in]  geom  Geometry containing the split pair powers.
+ * @param[in]  p     Orbital pair index.
+ * @param[in]  rk    Auxiliary shell record including split powers.
+ * @param[in]  xx    Pair center minus auxiliary center along x.
+ * @param[in]  yy    Corresponding y displacement.
+ * @param[in]  zz    Corresponding z displacement.
+ */
+template<int M, bool NEGATE>
+__device__ static inline void radial_seeds_3c(ffloat *ff, const BoysTaylor &boys,
+        const PairGeometry &geom, int p, const double *rk,
+        ffloat xx, ffloat yy, ffloat zz)
+{
+    constexpr float threshold = radial_cutoff_3c(M);
+    const ffloat *powers = (const ffloat *)(geom.data + 5*geom.stride);
+    const ffloat *kp = (const ffloat *)(rk+5);
+    ffloat scale = powers[2*p+1] * kp[1];
+    if constexpr (NEGATE) scale = {-scale.hi,-scale.lo};
+    constexpr float weight = float(1ULL << seed_shift_3c<M>);
+    scale = {scale.hi*weight, scale.lo*weight};
+    // The squared terms are nonnegative, allowing an ordered sum.
+    ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
+    ffloat inv = ffloat_add(powers[2*p], kp[0]);
+    if (rr.hi >= threshold * inv.hi) {
+        ffloat r2;
+        ffloat s = ffloat_rsqrt(rr, r2);
+        constexpr double HALF_SQRT_PI = 0.88622692545275801365;
+        ff[0] = ffloat_mul_normalized(scale*s, double_to_ffloat_fast(HALF_SQRT_PI));
+#pragma unroll
+        for (int n = 1; n <= M; ++n) {
+            ffloat ratio = -((2*n-1) * r2);
+            ff[n] = ffloat_mul_normalized(ff[n-1], ratio);
+        }
+    } else {
+        boys_ffloat<M>(boys, ff, inv, rr, scale);
+    }
+}
+
+/**
+ * Reuse the mixed radial evaluation when the contraction needs FP64 coefficients.
+ *
+ * @param[out] f   M+1 unscaled FP64 seeds.
+ * @param[in]  ff  Scaled seeds from radial_seeds_3c.
+ */
+template<int M>
+__device__ static inline void widen_seeds_3c(double *f, const ffloat *ff)
+{
+#pragma unroll
+    for (int n = 0; n <= M; ++n) {
+        // The normalization in widen_normalized can overflow at orders 7 and 8.
+        if constexpr (M <= 6) f[n] = widen_normalized<seed_shift_3c<M>>(ff[n]);
+        else f[n] = ffloat_to_double(ff[n]) / ffloat_boys_scale<M>;
+    }
+}
+
+/**
+ * Contract one d, f or g auxiliary shell with the orbital density. Each lane sums its
+ * orbital pairs before the Cartesian transform and warp reduction.
+ *
+ * @param[in]     envs      Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk        Read orbital Hermite density from jk.dm and add to Cartesian jk.vj.
+ * @param[in]     p0        First orbital pair of the batch.
+ * @param[in]     p1        Exclusive end of the orbital pair batch.
+ * @param[in]     k         Auxiliary shell in the combined basis.
+ * @param[in]     geom      Pair and shell geometry, exponent cache and split coefficients.
+ * @param[in]     pair_loc  Cumulative Hermite counts for the orbital pairs.
+ */
+template<int LIJ, int LK, bool MIXED>
+__device__ static inline void contract_dm_dfg(RysIntEnvVars envs, MDMatrix jk,
+        int p0, int p1, int k, PairGeometry geom, int *pair_loc)
+{
+    setup_context();
+    constexpr int M = LIJ + LK;
+    constexpr bool negate = LIJ == 0 && LK % 2;
+    constexpr HermiteComponents<LK> aux;
+    double sum[nf3(LK)] = {};
+    int pair_base = pair_loc[p0];
+    const double *rk = geom.data + 7*(geom.stride + k - envs.nbas);
+    for (int p = p0 + threadIdx_x; p < p1; p += blockDim_x) {
+        double center[5];
+#pragma unroll
+        for (int d = 0; d < 5; ++d) center[d] = geom.data[p + d*geom.stride];
+        int loc = pair_base + (p-p0);
+        double x = center[0] - rk[0], y = center[1] - rk[1], z = center[2] - rk[2];
+        double f[M+1];
+        if constexpr (MIXED) {
+            ffloat ff[M+1];
+            ffloat xx = double_to_ffloat_fast(x);
+            ffloat yy = double_to_ffloat_fast(y);
+            ffloat zz = double_to_ffloat_fast(z);
+            radial_seeds_3c<M,negate>(ff, jk.boys[M], geom, p, rk, xx, yy, zz);
+            if constexpr (LIJ == 0) {
+                // Keep the scalar density in FP64 and apply it after widening.
+                ffloat r[nf3(LK)] = {};
+                if (geom.spherical) {
+                    ffloat unit = FFLOAT_ONE;
+                    contract_dm_spherical<0,LK>(r, &unit, ff, xx, yy, zz);
+                } else {
+                    hermite_R<LK>(r, ff, xx, yy, zz);
+                }
+#pragma unroll
+                for (int j = 0; j < nf3(LK); ++j) {
+                    Component a = aux.xyz[j];
+                    int degree = a.x+a.y+a.z;
+                    if (degree == LK || (!geom.spherical && (degree+LK)%2 == 0))
+                        sum[j] += jk.dm[loc]*widen_pair<seed_shift_3c<M>>(r[j]);
+                }
+            } else {
+                const ffloat *coeff = geom.packed + loc;
+                if (packed_row_safe(coeff)) {
+                    ffloat dm[nf3(LIJ)], v[nf3(LK)] = {};
+#pragma unroll
+                    for (int i = 0; i < nf3(LIJ); ++i) dm[i] = coeff[i*(p1-p0)];
+                    if (!geom.spherical) {
+                        contract_polynomial<LIJ,LK>(v, dm, ff, xx, yy, zz);
+                    } else if constexpr (LIJ <= 2) {
+                        contract_dm_spherical<LIJ,LK>(v, dm, ff, xx, yy, zz);
+                    } else {
+                        contract_polynomial<LIJ,LK,ffloat,true,false>(v, dm, ff, xx, yy, zz);
+                    }
+#pragma unroll
+                    for (int j = 0; j < nf3(LK); ++j) {
+                        Component a = aux.xyz[j];
+                        int degree = a.x+a.y+a.z;
+                        if (degree == LK || (!geom.spherical && (degree+LK)%2 == 0))
+                            sum[j] += unscale_dm_pair<M,seed_shift_3c<M>>(v[j]);
+                    }
+                    continue;
+                }
+                widen_seeds_3c<M>(f, ff);
+            }
+        } else {
+            radial_seeds_3c<M,negate>(f, jk.boys[M], geom, p, k-envs.nbas, center, rk,
+                                     x, y, z);
+        }
+        if constexpr (!MIXED || LIJ > 0) {
+            double dm[nf3(LIJ)];
+#pragma unroll
+            for (int i = 0; i < nf3(LIJ); ++i) dm[i] = jk.dm[loc+i*(p1-p0)];
+            if (geom.spherical) {
+                if constexpr (LIJ <= 2) contract_dm_spherical<LIJ,LK>(sum, dm, f, x, y, z);
+                else contract_polynomial<LIJ,LK,double,true,false>(sum, dm, f, x, y, z);
+            } else if constexpr (LIJ == 0) {
+                double r[nf3(LK)];
+                hermite_R<LK>(r, f, x, y, z);
+#pragma unroll
+                for (int j = 0; j < nf3(LK); ++j) {
+                    Component a = aux.xyz[j];
+                    if ((a.x+a.y+a.z+LK)%2 == 0) sum[j] += r[j]*dm[0];
+                }
+            } else {
+                contract_polynomial<LIJ,LK>(sum, dm, f, x, y, z);
+            }
+        }
+    }
+    const int *bk = envs.bas + k*BAS_SLOTS;
+    double ck = envs.env[bk[PTR_COEFF]];
+    constexpr int ncart = (LK+1)*(LK+2)/2;
+    double v[ncart];
+    if (geom.spherical) dot_Et_top_3c<LK>(v, sum, envs.env[bk[PTR_EXP]]);
+    else dot_Et_3c<LK>(v, sum, envs.env[bk[PTR_EXP]]);
+    int loc = envs.ao_loc[k] - envs.ao_loc[envs.nbas];
+#pragma unroll
+    for (int i = 0; i < ncart; ++i) {
+        double val = v[i];
+        for (int off = WARP_SIZE/2; off > 0; off /= 2)
+            val += __shfl_down_sync(WARP_FULL_MASK, val, off, WARP_SIZE);
+        if (threadIdx_x % WARP_SIZE == 0) atomicAdd(jk.vj+loc+i, val * ck);
+    }
+}
+
+/**
+ * Accumulate s, p or d seeds at one center before applying the orbital recurrence once.
+ * Use contract_aux_spd_ffloat when the entire batch has usable split coefficients.
+ *
+ * @param[in]     envs      Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk        Read auxiliary coefficients from jk.dm and add to orbital Hermite jk.vj.
+ * @param[in]     p0        First orbital pair of the batch.
+ * @param[in]     p1        Exclusive end of the orbital pair batch.
+ * @param[in]     k0        First auxiliary shell in the combined basis.
+ * @param[in]     k1        Exclusive end of the auxiliary shell batch.
+ * @param[in]     geom      Pair and shell geometry, exponent cache and split coefficients.
+ * @param[in]     pair_loc  Cumulative Hermite counts for the orbital pairs.
+ * @param[in]     aux_loc   Auxiliary Hermite offsets relative to envs.nbas.
+ */
+template<int LIJ, int LK, bool MIXED>
+__device__ static inline void contract_aux_spd(RysIntEnvVars envs, MDMatrix jk,
         int p0, int p1, int k0, int k1, PairGeometry geom, int *pair_loc, int *aux_loc)
 {
     setup_context();
-    constexpr bool ffloat_aux_spd = MIXED && !DM && LIJ <= 4 && LK <= 2;
+    constexpr bool ffloat_aux_spd = MIXED && LIJ <= 4;
     constexpr int M = LIJ + LK;
-    // Smallest integer T with Q(M + 1/2, T) < 3.5e-17 for each order.
-    // Beyond it the radial integral depends only on distance. Allow
-    // half a table interval for rounding in the FP32 warp tests.
-    constexpr int cutoff[] = {36, 40, 44, 47, 50, 52, 55, 57, 60};
-    constexpr float threshold = cutoff[M] + 1.f/64;
-    constexpr HermiteComponents<LIJ> ij;
-    constexpr HermiteComponents<LK> aux;
-    double sum[DM ? nf3(LK) : nf3(LIJ)] = {};
-    // All pairs and all shells in this block have fixed component counts.
     int pair_base = pair_loc[p0];
-    int aux_base = DM ? 0 : aux_loc[k0-envs.nbas];
+    int aux_base = aux_loc[k0-envs.nbas];
+    const double *rk0 = geom.data + 7*(geom.stride + k0 - envs.nbas);
     bool group_safe = false;
     if constexpr (ffloat_aux_spd) {
         group_safe = true;
@@ -1569,15 +1625,14 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
             }
         }
         double seeds[LK == 2 ? 7 : LK == 1 ? 3 : 1][LIJ+1] = {};
-        const double *rk0 = geom.data + 7*(geom.stride + k0 - envs.nbas);
+        double x = center[0]-rk0[0], y = center[1]-rk0[1], z = center[2]-rk0[2];
         int first = k0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        if constexpr (!DM && LK <= 2) {
+        {
             // The first primitives of a shell group are usually tight.
             // Combine the prefix whose Boys arguments all exceed the cap.
-            double x = center[0]-rk0[0], y = center[1]-rk0[1], z = center[2]-rk0[2];
             float a = x, b = y, c = z;
-            float cut = (a*a+b*b+c*c) * (1.f/threshold) - (float)center[3];
+            float cut = (a*a+b*b+c*c) * (1.f/radial_cutoff_3c(M)) - (float)center[3];
             unsigned u = __float_as_uint(cut > 0.f && isfinite(cut) ? cut : 0.f);
             float bound = __uint_as_float(__reduce_min_sync(__activemask(), u));
             double weight[LK == 2 ? 7 : LK == 1 ? 3 : 1] = {};
@@ -1642,220 +1697,30 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
 #pragma unroll 1
         for (int k = first; k < k1; ++k) {
             const double *rk = geom.data + 7*(geom.stride + k - envs.nbas);
-            const double *coord = LK <= 2 ? rk0 : rk;
-            double x = center[0] - coord[0];
-            double y = center[1] - coord[1];
-            double z = center[2] - coord[2];
-            // Only Hermite components with the same parity as LK are present.
-            constexpr bool polynomial = LIJ >= 1 && LIJ <= 4 && LK >= (DM ? 1 : 2);
             double f[M+1];
-            const double *src = jk.dm + (DM ? loc : aux_base + (k-k0)*nf3(LK));
             if constexpr (MIXED) {
                 ffloat ff[M+1];
-                ffloat xx = double_to_ffloat_fast(x), yy = double_to_ffloat_fast(y), zz = double_to_ffloat_fast(z);
-                // The three-center source may be as small as 2^-96.
-                // Protect its low word even for s and p interactions.
-                constexpr int shift = M <= 4 ? 32 : ffloat_boys_shift(M);
-                const ffloat *powers = (const ffloat *)(geom.data + 5*geom.stride);
-                const ffloat *kp = (const ffloat *)(rk+5);
-                ffloat scale = powers[2*p+1] * kp[1];
-                if constexpr (!polynomial && LK % 2) scale = {-scale.hi,-scale.lo};
-                constexpr float weight = float(1ULL << shift);
-                scale = {scale.hi*weight, scale.lo*weight};
-                // The squared terms are nonnegative, allowing an ordered sum.
-                ffloat rr = positive_madd(xx, xx, positive_madd(yy, yy, zz*zz));
-                ffloat inv = ffloat_add(powers[2*p], kp[0]);
-                if (rr.hi >= threshold * inv.hi) {
-                    ffloat r2;
-                    ffloat s = ffloat_rsqrt(rr, r2);
-                    constexpr double HALF_SQRT_PI = 0.88622692545275801365;
-                    ff[0] = ffloat_mul_normalized(scale*s, double_to_ffloat_fast(HALF_SQRT_PI));
-#pragma unroll
-                    for (int n = 1; n <= M; ++n) {
-                        ffloat ratio = -((2*n-1) * r2);
-                        ff[n] = ffloat_mul_normalized(ff[n-1], ratio);
-                    }
-                } else {
-                    boys_ffloat<M>(jk.boys[M], ff, inv, rr, scale);
-                }
-                constexpr bool scalar_dm = DM && LIJ == 0 && LK >= 1;
-                if constexpr (scalar_dm) {
-                    ffloat r[nf3(M)] = {};
-                    if (LK >= 2 && geom.spherical) {
-                        ffloat unit = FFLOAT_ONE;
-                        spherical_dm<0,LK>(r, &unit, ff, xx, yy, zz);
-                    } else {
-                        hermite_R<M>(r, ff, xx, yy, zz);
-                    }
-#pragma unroll
-                    for (int j = 0; j < nf3(LK); ++j) {
-                        Component b = aux.xyz[j];
-                        if (b.x+b.y+b.z == LK)
-                            sum[j] += src[0]*widen_pair<shift>(r[j]);
-                    }
-                    if constexpr (LK >= 2) {
-                        if (!geom.spherical) {
-#pragma unroll
-                            for (int j = 0; j < nf3(LK); ++j) {
-                                Component b = aux.xyz[j];
-                                if (b.x+b.y+b.z < LK && (b.x+b.y+b.z+LK) % 2 == 0)
-                                    sum[j] += src[0]*widen_pair<shift>(r[j]);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                constexpr bool dm_poly = DM && LIJ >= 1 && LIJ <= 4;
-                constexpr bool aux_poly = !DM && LIJ <= 4 && LK >= 3;
-                if constexpr (dm_poly || aux_poly) {
-                    constexpr int L = DM ? LIJ : LK;
-                    constexpr int K = DM ? LK : LIJ;
-                    int base = DM ? loc : aux_base + k-k0;
-                    int stride = DM ? p1-p0 : k1-k0;
-                    const ffloat *coeff = geom.packed + base;
-                    constexpr HermiteComponents<L> source;
-                    ffloat d[nf3(L)];
-                    if constexpr (!DM) {
-#pragma unroll
-                        for (int i = 0; i < nf3(L); ++i) {
-                            Component a = source.xyz[i];
-                            d[i] = (a.x+a.y+a.z == L) ? coeff[i*stride] : FFLOAT_ZERO;
-                        }
-                        if (!geom.spherical) {
-#pragma unroll
-                            for (int i = 0; i < nf3(L); ++i) {
-                                Component a = source.xyz[i];
-                                if (a.x+a.y+a.z < L && (a.x+a.y+a.z+L) % 2 == 0)
-                                    d[i] = coeff[i*stride];
-                            }
-                        }
-                    } else {
-#pragma unroll
-                        for (int i = 0; i < nf3(L); ++i) d[i] = coeff[i*stride];
-                    }
-                    if (packed_row_safe(coeff)) {
-                        ffloat v[nf3(K)] = {};
-                        if constexpr (DM && LIJ <= 2 && LK >= 2) {
-                            if (geom.spherical) spherical_dm<L,K>(v, d, ff, xx, yy, zz);
-                            else contract_polynomial<L,K>(v, d, ff, xx, yy, zz);
-                        } else if constexpr (DM && LIJ >= 3 && LK >= 2) {
-                            if (geom.spherical) contract_polynomial<L,K,ffloat,true,false>(v, d, ff, xx, yy, zz);
-                            else contract_polynomial<L,K>(v, d, ff, xx, yy, zz);
-                        } else if constexpr (!DM && LIJ <= 1 && LK >= 3) {
-                            if (geom.spherical) aux_moments_sph<K,L>(v, d, ff, xx, yy, zz);
-                            else aux_moments<K,L>(v, d, ff, xx, yy, zz, .5f*kp[0]);
-                        } else if constexpr (DM || LIJ == 0) {
-                            contract_polynomial<L,K>(v, d, ff, xx, yy, zz);
-                        } else {
-                            if (geom.spherical) contract_polynomial<L,K,ffloat,false,true>(v, d, ff, -xx, -yy, -zz);
-                            else contract_polynomial<L,K>(v, d, ff, -xx, -yy, -zz);
-                        }
-                        if constexpr (DM && K >= 2) {
-                            constexpr HermiteComponents<K> terms;
-#pragma unroll
-                            for (int j = 0; j < nf3(K); ++j) {
-                                Component a = terms.xyz[j];
-                                if (a.x+a.y+a.z != K) continue;
-                                if constexpr (M <= 6) sum[j] += widen_pair<shift>(v[j]);
-                                else sum[j] += ffloat_to_double(v[j]) / ffloat_boys_scale<M>;
-                            }
-                            if (!geom.spherical) {
-#pragma unroll
-                                for (int j = 0; j < nf3(K); ++j) {
-                                    Component a = terms.xyz[j];
-                                    if (a.x+a.y+a.z == K || (a.x+a.y+a.z+K) % 2) continue;
-                                    if constexpr (M <= 6) sum[j] += widen_pair<shift>(v[j]);
-                                    else sum[j] += ffloat_to_double(v[j]) / ffloat_boys_scale<M>;
-                                }
-                            }
-                        } else {
-#pragma unroll
-                            for (int j = 0; j < nf3(K); ++j) {
-                                constexpr HermiteComponents<K> terms;
-                                Component a = terms.xyz[j];
-                                if (DM && (a.x+a.y+a.z+K) % 2) continue;
-                                if constexpr (M <= 6) sum[j] += widen_pair<shift>(v[j]);
-                                else sum[j] += ffloat_to_double(v[j]) / ffloat_boys_scale<M>;
-                            }
-                        }
-                        continue;
-                    }
-                }
-                if constexpr (!scalar_dm) {
-#pragma unroll
-                    for (int n = 0; n <= M; ++n) {
-                        // The 2^24 normalization in widen_pair can overflow for
-                        // uncontracted order-seven and order-eight Boys seeds.
-                        if constexpr (M <= 6) f[n] = widen_normalized<shift>(ff[n]);
-                        else f[n] = ffloat_to_double(ff[n]) / ffloat_boys_scale<M>;
-                    }
-                }
+                radial_seeds_3c<M,LK == 1>(ff, jk.boys[M], geom, p, rk,
+                        double_to_ffloat_fast(x), double_to_ffloat_fast(y),
+                        double_to_ffloat_fast(z));
+                widen_seeds_3c<M>(f, ff);
             } else {
-                double rr = x*x+y*y+z*z;
-                double theta, fac;
-                double arg = 0.;
-                if (geom.map) {
-                    int idx = geom.map[p] + geom.map[geom.stride + k - envs.nbas];
-                    double2 item = ((const double2 *)geom.theta)[idx];
-                    theta = D2X(item);
-                    fac = D2Y(item);
-                    arg = theta * rr;
-                }
-                if (arg >= threshold) {
-                    constexpr double HALF_SQRT_PI = 0.88622692545275801365;
-                    double inv = rsqrt(rr);
-                    fac = center[4] * rk[4];
-                    if constexpr (!polynomial && LK % 2) fac = -fac;
-                    f[0] = fac * (HALF_SQRT_PI * inv);
-#pragma unroll
-                    for (int n = 1; n <= M; ++n) {
-                        f[n] = f[n-1] * ((1-2*n) * (inv*inv));
-                    }
-                } else {
-                    if (!geom.map) {
-                        double s = rsqrt(fmax(center[3] + rk[3], rr * (1./threshold)));
-                        theta = s * s;
-                        fac = (center[4] * rk[4]) * s;
-                        arg = theta * rr;
-                    }
-                    if constexpr (!polynomial && LK % 2) fac = -fac;
-                    boys_taylor(jk.boys[M], f, arg, M, 1);
-#pragma unroll
-                    for (int n = 0; n <= M; ++n) {
-                        f[n] *= fac;
-                        fac *= -2. * theta;
-                    }
-                }
+                radial_seeds_3c<M,LK == 1>(f, jk.boys[M], geom, p, k-envs.nbas, center, rk,
+                                          x, y, z);
             }
-            double d_ij[DM ? nf3(LIJ) : 1];
-            if constexpr (DM) {
-#pragma unroll
-                for (int i = 0; i < nf3(LIJ); ++i) d_ij[i] = src[i*(p1-p0)];
-                src = d_ij;
-            }
-            if constexpr (DM && LIJ <= 2 && LK >= 2) {
-                if (geom.spherical) {
-                    spherical_dm<LIJ,LK>(sum, src, f, x, y, z);
-                    continue;
-                }
-            } else if constexpr (DM && LIJ >= 3 && LIJ <= 4 && LK >= 2) {
-                if (geom.spherical) {
-                    contract_polynomial<LIJ,LK,double,true,false>(sum, src, f, x, y, z);
-                    continue;
-                }
-            }
-            if constexpr (!DM && LK == 0) {
+            const double *src = jk.dm + aux_base + (k-k0)*nf3(LK);
+            if constexpr (LK == 0) {
                 // The Hermite recurrence is linear in its seeds at fixed
                 // displacement. Apply it once for all s shells on this atom.
 #pragma unroll
                 for (int n = 0; n <= M; ++n) seeds[0][n] += src[0] * f[n];
-            } else if constexpr (!DM && LK == 1) {
+            } else if constexpr (LK == 1) {
 #pragma unroll
                 for (int j = 0; j < 3; ++j) {
 #pragma unroll
                     for (int n = 0; n <= LIJ; ++n) seeds[j][n] += src[3-j] * f[n+1];
                 }
-            } else if constexpr (!DM && LK == 2) {
+            } else {
                 if (!geom.spherical) {
                     double trace = src[2] + src[5] + src[9];
 #pragma unroll
@@ -1872,106 +1737,160 @@ __device__ static inline void contract_small(RysIntEnvVars envs, MDMatrix jk,
                         }
                     }
                 }
-            } else if constexpr (DM && LK == 0 && LIJ == 1) {
-                double linear = x*src[3] + y*src[2] + z*src[1];
-                sum[0] += src[0]*f[0] + linear*f[1];
-            } else if constexpr (DM && LK == 0 && LIJ == 2) {
-                double trace = src[9] + src[5] + src[2];
-                double linear = x*src[6] + y*src[3] + z*src[1];
-                double quadratic = x*(x*src[9] + y*src[8] + z*src[7])
-                                 + y*(y*src[5] + z*src[4]) + z*(z*src[2]);
-                sum[0] += src[0]*f[0] + (linear+trace)*f[1] + quadratic*f[2];
-            } else if constexpr (!DM && LIJ <= 1 && LK >= 3) {
-                if (geom.spherical) aux_moments_sph<LIJ,LK>(sum, src, f, x, y, z);
-                else aux_moments<LIJ,LK>(sum, src, f, x, y, z, .5*rk[3]);
-            } else if constexpr (polynomial) {
-                // Contract before differentiating to avoid materializing R.
-                // The target derivatives include the sign.
-                if constexpr (DM) {
-                    contract_polynomial<LIJ,LK>(sum, src, f, x, y, z);
-                } else {
-                    double d[nf3(LK)] = {};
-#pragma unroll
-                    for (int j = 0; j < nf3(LK); ++j) {
-                        Component b = aux.xyz[j];
-                        if (b.x+b.y+b.z == LK) d[j] = src[j];
-                    }
-                    if constexpr (LK >= 3) {
-                        if (geom.spherical) {
-                            contract_polynomial<LK,LIJ,double,false,true>(sum, d, f, -x, -y, -z);
-                        } else {
-#pragma unroll
-                            for (int j = 0; j < nf3(LK); ++j) {
-                                Component b = aux.xyz[j];
-                                if (b.x+b.y+b.z < LK && (b.x+b.y+b.z+LK) % 2 == 0) d[j] = src[j];
-                            }
-                            contract_polynomial<LK,LIJ>(sum, d, f, -x, -y, -z);
-                        }
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < nf3(LK); ++j) {
-                            Component b = aux.xyz[j];
-                            if (b.x+b.y+b.z < LK && (b.x+b.y+b.z+LK) % 2 == 0) d[j] = src[j];
-                        }
-                        contract_polynomial<LK,LIJ>(sum, d, f, -x, -y, -z);
-                    }
-                }
-            } else {
-                double r[nf3(M)];
-                hermite_R<M>(r, f, x, y, z);
-#pragma unroll
-                for (int i = 0; i < nf3(LIJ); ++i) {
-                    Component a = ij.xyz[i];
-#pragma unroll
-                    for (int j = 0; j < nf3(LK); ++j) {
-                        Component b = aux.xyz[j];
-                        if ((b.x+b.y+b.z+LK) % 2) continue;
-                        double s = r[addr<M>(a.x+b.x, a.y+b.y, a.z+b.z)];
-                        sum[DM ? j : i] += s * src[DM ? i : j];
-                    }
-                }
             }
         }
-        if constexpr (!DM) {
-            if constexpr (LK == 0) {
-                hermite_R<LIJ>(sum, seeds[0], center[0]-rk0[0], center[1]-rk0[1], center[2]-rk0[2]);
-            } else if constexpr (LK == 1) {
-                contract_p<LIJ>(sum, seeds, center[0]-rk0[0], center[1]-rk0[1], center[2]-rk0[2]);
-            } else if constexpr (LK == 2) {
-                contract_d_compact<LIJ>(sum, seeds, center[0]-rk0[0], center[1]-rk0[1], center[2]-rk0[2], geom.spherical);
-            }
-#pragma unroll
-            for (int i = 0; i < nf3(LIJ); ++i) {
-                atomicAdd(jk.vj+loc+i*(p1-p0), sum[i]);
-                sum[i] = 0.;
-            }
-        }
-    }
-    if constexpr (DM) {
-        const int *bk = envs.bas + k0*BAS_SLOTS;
-        double ck = envs.env[bk[PTR_COEFF]];
-        constexpr int ncart = (LK+1)*(LK+2)/2;
-        double v[ncart];
-        if constexpr (LK >= 2 && LK <= 4) {
-            if (geom.spherical) _dot_Et_top<LK>(v, sum, envs.env[bk[PTR_EXP]]);
-            else _dot_Et<LK>(v, sum, envs.env[bk[PTR_EXP]]);
+        double sum[nf3(LIJ)] = {};
+        if constexpr (LK == 0) {
+            hermite_R<LIJ>(sum, seeds[0], x, y, z);
+        } else if constexpr (LK == 1) {
+            contract_p<LIJ>(sum, seeds, x, y, z);
         } else {
-            _dot_Et<LK>(v, sum, envs.env[bk[PTR_EXP]]);
+            contract_d<LIJ>(sum, seeds, x, y, z, geom.spherical);
         }
-        int loc = envs.ao_loc[k0] - envs.ao_loc[envs.nbas];
 #pragma unroll
-        for (int i = 0; i < ncart; ++i) {
-            double val = v[i];
-            for (int off = WARP_SIZE/2; off > 0; off /= 2) {
-                val += __shfl_down_sync(WARP_FULL_MASK, val, off, WARP_SIZE);
-            }
-            if (threadIdx_x % WARP_SIZE == 0) atomicAdd(jk.vj+loc+i, val * ck);
-        }
+        for (int i = 0; i < nf3(LIJ); ++i)
+            atomicAdd(jk.vj+loc+i*(p1-p0), sum[i]);
     }
 }
 
-template<bool DM, bool MIXED, bool SHORT = false>
-__device__ static inline bool try_small(RysIntEnvVars envs, MDMatrix jk, int lk,
+/**
+ * Contract an f or g shell. Only degree LK survives for a spherical source.
+ * Cartesian shells also contribute lower degrees of the same parity.
+ *
+ * @param[in,out] sum           Orbital Hermite components through LIJ.
+ * @param[in]     src           First auxiliary coefficient of this shell.
+ * @param[in]     stride        Component spacing, one for FP64 or the batch size for ffloat.
+ * @param[in]     f             Radial seeds through LIJ + LK.
+ * @param[in]     x             Pair center minus auxiliary center along x.
+ * @param[in]     y             Corresponding y displacement.
+ * @param[in]     z             Corresponding z displacement.
+ * @param[in]     half_inv_exp  1/(2*ak) for the Cartesian trace terms.
+ * @param[in]     spherical     Whether the auxiliary basis is spherical.
+ */
+template<int LIJ, int LK, class T>
+__device__ static inline void contract_fg_moments(T *sum, const T *src, int stride,
+        const T *f, T x, T y, T z, T half_inv_exp, bool spherical)
+{
+    constexpr HermiteComponents<LK> aux;
+    T d[nf3(LK)] = {};
+#pragma unroll
+    for (int i = 0; i < nf3(LK); ++i) {
+        Component a = aux.xyz[i];
+        int degree = a.x+a.y+a.z;
+        if (degree == LK || (!spherical && (degree+LK)%2 == 0)) d[i] = src[i*stride];
+    }
+    if constexpr (LIJ <= 1) {
+        if (spherical) contract_aux_spherical<LIJ,LK>(sum, d, f, x, y, z);
+        else aux_moments<LIJ,LK>(sum, d, f, x, y, z, half_inv_exp);
+    } else {
+        // The polynomial recurrence takes the displacement from target to source.
+        if (spherical) contract_polynomial<LK,LIJ,T,false,true>(sum, d, f, -x, -y, -z);
+        else contract_polynomial<LK,LIJ>(sum, d, f, -x, -y, -z);
+    }
+}
+
+/**
+ * Contract f or g auxiliary polynomials into one orbital pair at a time.
+ * Shells in the batch can have different centers.
+ *
+ * @param[in]     envs      Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk        Read auxiliary coefficients from jk.dm and add to orbital Hermite jk.vj.
+ * @param[in]     p0        First orbital pair of the batch.
+ * @param[in]     p1        Exclusive end of the orbital pair batch.
+ * @param[in]     k0        First auxiliary shell in the combined basis.
+ * @param[in]     k1        Exclusive end of the auxiliary shell batch.
+ * @param[in]     geom      Pair and shell geometry, exponent cache and split coefficients.
+ * @param[in]     pair_loc  Cumulative Hermite counts for the orbital pairs.
+ * @param[in]     aux_loc   Auxiliary Hermite offsets relative to envs.nbas.
+ */
+template<int LIJ, int LK, bool MIXED>
+__device__ static inline void contract_aux_fg(RysIntEnvVars envs, MDMatrix jk,
+        int p0, int p1, int k0, int k1, PairGeometry geom, int *pair_loc, int *aux_loc)
+{
+    setup_context();
+    constexpr int M = LIJ + LK;
+    constexpr bool negate = LIJ == 0 && LK % 2;
+    int pair_base = pair_loc[p0];
+    int aux_base = aux_loc[k0-envs.nbas];
+    for (int p = p0 + threadIdx_x; p < p1; p += blockDim_x) {
+        double center[5];
+#pragma unroll
+        for (int d = 0; d < 5; ++d) center[d] = geom.data[p + d*geom.stride];
+        double sum[nf3(LIJ)] = {};
+#pragma unroll 1
+        for (int k = k0; k < k1; ++k) {
+            const double *rk = geom.data + 7*(geom.stride + k - envs.nbas);
+            double x = center[0] - rk[0], y = center[1] - rk[1], z = center[2] - rk[2];
+            double f[M+1];
+            if constexpr (MIXED) {
+                ffloat ff[M+1];
+                ffloat xx = double_to_ffloat_fast(x);
+                ffloat yy = double_to_ffloat_fast(y);
+                ffloat zz = double_to_ffloat_fast(z);
+                radial_seeds_3c<M,negate>(ff, jk.boys[M], geom, p, rk, xx, yy, zz);
+                const ffloat *coeff = geom.packed + aux_base + (k-k0);
+                if (packed_row_safe(coeff)) {
+                    const ffloat *kp = (const ffloat *)(rk+5);
+                    ffloat v[nf3(LIJ)] = {};
+                    contract_fg_moments<LIJ,LK>(v, coeff, k1-k0, ff, xx, yy, zz, .5f*kp[0], geom.spherical);
+#pragma unroll
+                    for (int j = 0; j < nf3(LIJ); ++j)
+                        sum[j] += unscale_dm_pair<M,seed_shift_3c<M>>(v[j]);
+                    continue;
+                }
+                widen_seeds_3c<M>(f, ff);
+            } else {
+                radial_seeds_3c<M,negate>(f, jk.boys[M], geom, p, k-envs.nbas, center, rk,
+                                         x, y, z);
+            }
+            const double *src = jk.dm + aux_base + (k-k0)*nf3(LK);
+            contract_fg_moments<LIJ,LK>(sum, src, 1, f, x, y, z, .5*rk[3], geom.spherical);
+        }
+        int loc = pair_base + (p-p0);
+#pragma unroll
+        for (int i = 0; i < nf3(LIJ); ++i)
+            atomicAdd(jk.vj+loc+i*(p1-p0), sum[i]);
+    }
+}
+
+/**
+ * Dispatch full-range, single-primitive auxiliary batches. LIJ = li + lj is the orbital
+ * pair order, identified by its nf3(LIJ) components. LK is the auxiliary shell order.
+ *
+ * @verbatim
+ * LIJ    LK     Density (DM=true)     Auxiliary vector (DM=false)
+ * 0-4    0      contract_dm_s_batch   contract_aux_spd
+ * 0-4    1      contract_dm_p_batch   contract_aux_spd
+ * 0-4    2      contract_dm_dfg       contract_aux_spd
+ * 0-4    3-4    contract_dm_dfg       contract_aux_fg
+ * 5      0-1    general               contract_aux_spd
+ * 6      0      general               contract_aux_spd
+ * all other     general               general
+ * @endverbatim
+ *
+ * CUDA FP64 density batches bypass this dispatcher. MD_contract_int3c2e_dm_fast
+ * already covers every specialized entry in the density column.
+ * The s and p helpers reuse density moments across shells on the same center.
+ * General cases return false so the caller can use the shared-memory recurrence.
+ * Mixed grids with LOW_ORDER_ONLY set reserve no dynamic shared memory and cover only LIJ <= 2
+ * and LK <= 2. The mixed density dispatcher excludes those cases from its
+ * general grid. The auxiliary-vector dispatcher also supports them there.
+ *
+ * @param[in]     envs      Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk        DM selects orbital density to auxiliary output. Otherwise contract the
+ *                          auxiliary vector into orbital pairs.
+ * @param[in]     lk        Auxiliary angular momentum.
+ * @param[in]     offsets   Two adjacent offsets delimiting the current orbital pair batch.
+ * @param[in]     k0        First auxiliary shell in the combined basis.
+ * @param[in]     k1        Exclusive end of the auxiliary shell batch.
+ * @param[in]     pair_loc  Cumulative Hermite counts for the orbital pairs.
+ * @param[in]     aux_loc   Auxiliary Hermite offsets, unused in DM mode.
+ * @param[in]     geom      Pair and shell geometry, optional exponent cache and split
+ *                          coefficients.
+ * @return True for a handled or empty batch. False requests the general path.
+ */
+template<bool DM, bool MIXED, bool LOW_ORDER_ONLY = false>
+__device__ static inline bool try_contract_low_order(RysIntEnvVars envs, MDMatrix jk, int lk,
         int *offsets, int k0, int k1, int *pair_loc, int *aux_loc, PairGeometry geom)
 {
     if (jk.omega != 0. || envs.bas[k0*BAS_SLOTS+NPRIM_OF] != 1) return false;
@@ -1981,19 +1900,21 @@ __device__ static inline bool try_small(RysIntEnvVars envs, MDMatrix jk, int lk,
     // Prefix sums give the component count even with component-major storage.
     int size = pair_loc[p0+1] - pair_loc[p0];
 #define SMALL(I,K) case nf3(I)*10+K: \
-        if constexpr (!MIXED || (!DM && !SHORT) || SHORT == (I <= 2 && K <= 2)) { \
-            if constexpr (DM && I <= 4 && K == 0) { \
-                contract_dm_s_batch<I,MIXED>(envs, jk, p0, p1, k0, k1, geom, pair_loc); \
-                return true; \
-            } else if constexpr (DM && I <= 4 && K == 1) { \
-                contract_dm_p_batch<I,MIXED>(envs, jk, p0, p1, k0, k1, geom, pair_loc); \
-                return true; \
-            } else if constexpr (DM && I >= 5) { \
-                return false; \
+        if constexpr (!MIXED || (!DM && !LOW_ORDER_ONLY) || LOW_ORDER_ONLY == (I <= 2 && K <= 2)) { \
+            if constexpr (DM) { \
+                if constexpr (I >= 5) return false; \
+                else if constexpr (K == 0) \
+                    contract_dm_s_batch<I,MIXED>(envs, jk, p0, p1, k0, k1, geom, pair_loc); \
+                else if constexpr (K == 1) \
+                    contract_dm_p_batch<I,MIXED>(envs, jk, p0, p1, k0, k1, geom, pair_loc); \
+                else \
+                    contract_dm_dfg<I,K,MIXED>(envs, jk, p0, p1, k0, geom, pair_loc); \
+            } else if constexpr (K <= 2) { \
+                contract_aux_spd<I,K,MIXED>(envs, jk, p0, p1, k0, k1, geom, pair_loc, aux_loc); \
             } else { \
-                contract_small<I,K,DM,MIXED>(envs, jk, p0, p1, k0, k1, geom, pair_loc, aux_loc); \
-                return true; \
+                contract_aux_fg<I,K,MIXED>(envs, jk, p0, p1, k0, k1, geom, pair_loc, aux_loc); \
             } \
+            return true; \
         } else return false
     switch (size*10+lk) {
     SMALL(0,0); SMALL(0,1); SMALL(0,2); SMALL(0,3); SMALL(0,4);
@@ -2008,9 +1929,26 @@ __device__ static inline bool try_small(RysIntEnvVars envs, MDMatrix jk, int lk,
 #undef SMALL
 }
 
-template<bool MIXED, bool SHORT>
+/**
+ * Assign one block to a pair batch and an auxiliary batch. The general grid uses the
+ * shared-memory recurrence for cases try_contract_low_order leaves unhandled.
+ *
+ * @param[in]     envs              Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk                Read orbital Hermite density from jk.dm and add to Cartesian
+ *                                  auxiliary jk.vj.
+ * @param[in]     shl_pair_offsets  Pair boundaries for batches of a common angular type.
+ * @param[in]     ksh_offsets       Auxiliary batch boundaries in the combined shell list.
+ * @param[in]     bas_ij_idx        Orbital shell pair ids encoded as i*envs.nbas+j.
+ * @param[in]     pair_ij_loc       Cumulative Hermite counts giving the coefficient base of each
+ *                                  batch.
+ * @param[in]     nsp_lookup        Pairs per block indexed by (lij,lk), with L_AUX_MAX+1 columns.
+ * @param[in]     geom              Pair and shell geometry, optional exponent cache and split
+ *                                  coefficients.
+ * @param[in]     kb0               First auxiliary batch in this grid, before reversing traversal.
+ */
+template<bool MIXED, bool LOW_ORDER_ONLY>
 #if CUDA_VERSION >= 12040
-__global__ __maxnreg__(SHORT ? 80 : 255) static
+__global__ __maxnreg__(LOW_ORDER_ONLY ? 80 : 255) static
 #else
 __global__ static
 #endif
@@ -2023,9 +1961,18 @@ void contract_int3c2e_kernel(RysIntEnvVars envs, MDMatrix jk,
     int ksh0 = ksh_offsets[kb];
     int ksh1 = ksh_offsets[kb+1];
     int lk = envs.bas[ANG_OF + ksh0*BAS_SLOTS];
-    if (try_small<true,MIXED,SHORT>(envs, jk, lk, shl_pair_offsets + blockIdx_y,
-                        ksh0, ksh1, pair_ij_loc, nullptr, geom)) return;
-    if constexpr (!SHORT) {
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
+    // CUDA sends only the remaining FP64 batches to this kernel.
+    constexpr bool use_small = MIXED;
+#else
+    constexpr bool use_small = true;
+#endif
+    if constexpr (use_small) {
+        if (try_contract_low_order<true,MIXED,LOW_ORDER_ONLY>(
+                envs, jk, lk, shl_pair_offsets + blockIdx_y, ksh0, ksh1,
+                pair_ij_loc, nullptr, geom)) return;
+    }
+    if constexpr (!LOW_ORDER_ONLY) {
         switch (lk) {
         case 0:
             for (int ksh = ksh0; ksh < ksh1; ++ksh)
@@ -2044,9 +1991,26 @@ void contract_int3c2e_kernel(RysIntEnvVars envs, MDMatrix jk,
     }
 }
 
-// IJ_SIZE bounds the number of (Rt_id-strided) ij Hermite components handled
-// by a single thread; picked per LK to match the nsp_per_block/Rt_stride
-// combinations produced by the host-side sizing formula in j_engine_3c2e.py.
+/**
+ * Distribute the orbital components across lanes when a full recurrence is too large for one
+ * thread. Each lane accumulates its components over the auxiliary batch.
+ *
+ * Each lane handles at most IJ_SIZE components starting at Rt_id and advancing by Rt_stride.
+ * The bound depends on LK and the block dimensions chosen in j_engine_3c2e.py.
+ *
+ * @param[in]     envs              Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk                Read auxiliary Hermite coefficients from jk.dm and add to
+ *                                  orbital Hermite jk.vj.
+ * @param[in]     shl_pair_offsets  Pair boundaries for batches of a common angular type.
+ * @param[in]     ksh_offsets       Auxiliary batch boundaries in the combined shell list.
+ * @param[in]     bas_ij_idx        Orbital shell pair ids encoded as i*envs.nbas+j.
+ * @param[in]     pair_ij_loc       Cumulative Hermite counts giving the coefficient base of each
+ *                                  batch.
+ * @param[in]     aux_loc           Auxiliary Hermite offsets indexed relative to envs.nbas.
+ * @param[in]     nsp_lookup        Pairs per block indexed by (lij,lk), with L_AUX_MAX+1 columns.
+ * @param[in]     geom              Pair and shell geometry, optional exponent cache and split
+ *                                  coefficients.
+ */
 template <int LK, int IJ_SIZE, int RT_SIZE> __device__ inline
 void unroll_contract_auxvec(RysIntEnvVars& envs, MDMatrix& jk,
                             int *shl_pair_offsets, int *ksh_offsets,
@@ -2255,9 +2219,26 @@ void unroll_contract_auxvec(RysIntEnvVars& envs, MDMatrix& jk,
     }
 }
 
-template<bool MIXED, bool SHORT>
+/**
+ * Contract one auxiliary batch into one orbital pair batch. Only the general grid includes the
+ * shared-memory fallback.
+ *
+ * @param[in]     envs              Sorted shell data and device pointers to basis parameters.
+ * @param[in,out] jk                Read auxiliary Hermite coefficients from jk.dm and add to
+ *                                  orbital Hermite jk.vj.
+ * @param[in]     shl_pair_offsets  Pair boundaries for batches of a common angular type.
+ * @param[in]     ksh_offsets       Auxiliary batch boundaries in the combined shell list.
+ * @param[in]     bas_ij_idx        Orbital shell pair ids encoded as i*envs.nbas+j.
+ * @param[in]     pair_ij_loc       Cumulative Hermite counts giving the coefficient base of each
+ *                                  batch.
+ * @param[in]     aux_loc           Auxiliary Hermite offsets indexed relative to envs.nbas.
+ * @param[in]     nsp_lookup        Pairs per block indexed by (lij,lk), with L_AUX_MAX+1 columns.
+ * @param[in]     geom              Pair and shell geometry, optional exponent cache and split
+ *                                  coefficients.
+ */
+template<bool MIXED, bool LOW_ORDER_ONLY>
 #if CUDA_VERSION >= 12040
-__global__ __maxnreg__(SHORT ? 96 : 255) static
+__global__ __maxnreg__(LOW_ORDER_ONLY ? 96 : 255) static
 #else
 __global__ static
 #endif
@@ -2270,9 +2251,10 @@ void contract_auxvec_kernel(RysIntEnvVars envs, MDMatrix jk,
     int ksh_block_id = gridDim_y - blockIdx_y - 1;
     int ksh = ksh_offsets[ksh_block_id];
     int lk = envs.bas[ANG_OF + ksh*BAS_SLOTS];
-    if (try_small<false,MIXED,SHORT>(envs, jk, lk, shl_pair_offsets + (gridDim_x - blockIdx_x - 1),
-                         ksh, ksh_offsets[ksh_block_id+1], pair_ij_loc, aux_loc, geom)) return;
-    if constexpr (SHORT) return;
+    if (try_contract_low_order<false,MIXED,LOW_ORDER_ONLY>(
+            envs, jk, lk, shl_pair_offsets + (gridDim_x - blockIdx_x - 1),
+            ksh, ksh_offsets[ksh_block_id+1], pair_ij_loc, aux_loc, geom)) return;
+    if constexpr (LOW_ORDER_ONLY) return;
     switch (lk) {
     case 0: unroll_contract_auxvec<0,35,35>(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup, geom); break;
     case 1: unroll_contract_auxvec<1,21,35>(envs, jk, shl_pair_offsets, ksh_offsets, bas_ij_idx, pair_ij_loc, aux_loc, nsp_lookup, geom); break;
@@ -2285,7 +2267,40 @@ void contract_auxvec_kernel(RysIntEnvVars envs, MDMatrix jk,
 }
 
 extern "C" {
-// contract('ijP,ji->P', int3c2e, dm)
+/**
+ * Accumulate (ij|P) Dji for one transformed density. Mixed mode separates the first nshort pair
+ * batches so the low-order grid can run without dynamic shared memory.
+ *
+ * @param[in,out] vj                 Cartesian auxiliary output, accumulated across pair batches.
+ * @param[in]     dm                 Orbital Hermite density, component-major within each batch.
+ * @param[in]     n_dm               Number of input vectors, required to be one.
+ * @param[in]     nk_low             Number of leading auxiliary batches through d shells.
+ * @param[in]     envs               Sorted shell data and device pointers to basis parameters.
+ * @param[in]     shm_size           Dynamic shared memory per general block in bytes.
+ * @param[in]     nbatches_shl_pair  Number of orbital pair batches.
+ * @param[in]     nbatches_ksh       Number of auxiliary shell batches.
+ * @param[in]     shl_pair_offsets   Pair boundaries for batches of a common angular type.
+ * @param[in]     ksh_offsets        Auxiliary batch boundaries in the combined shell list.
+ * @param[in]     bas_ij_idx         Orbital shell pair ids encoded as i*envs.nbas+j.
+ * @param[in]     pair_ij_loc        Cumulative Hermite counts giving the coefficient base of each
+ *                                   batch.
+ * @param[in]     nsp_lookup         Pairs per block indexed by (lij,lk), with L_AUX_MAX+1 columns.
+ * @param[in]     centers            Pair planes, split inverse powers and auxiliary records. See
+ *                                   PairGeometry.
+ * @param[in]     npairs             Orbital pair count and stride of each FP64 pair plane.
+ * @param[in]     map                Optional pair and shell indices whose sum selects a theta
+ *                                   entry.
+ * @param[in]     theta              Cached (theta, geometric prefactor) rows, used only with map.
+ * @param[in]     omega              Range-separation parameter. Zero selects the full Coulomb
+ *                                   operator.
+ * @param[in]     boys               Device Boys tables indexed by total order.
+ * @param[in]     mixed              Enable mixed arithmetic for eligible batches.
+ * @param[in]     spherical          Nonzero when the auxiliary basis uses spherical projection.
+ * @param[in]     nxyz               FP64 input length in doubles before the optional ffloat copy.
+ * @param[in]     nshort             Leading pair batches assigned to separate grids in mixed mode.
+ * @param[in]     stream             CUDA stream for asynchronous launches.
+ * @return Zero on success, nonzero on a CUDA launch error.
+ */
 int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int nk_low,
                         RysIntEnvVars *envs, int shm_size,
                         int nbatches_shl_pair, int nbatches_ksh,
@@ -2335,7 +2350,41 @@ int contract_int3c2e_dm(double *vj, double *dm, int n_dm, int nk_low,
     return 0;
 }
 
-// contract('ijP,P->ij', int3c2e, auxvec)
+/**
+ * Accumulate (ij|P) cP in orbital Hermite order for the reverse Et transform. The low-order
+ * grid covers the intersection of the leading nshort and nk_low batches in mixed mode.
+ *
+ * @param[in,out] vj                 Orbital Hermite output, accumulated across auxiliary batches.
+ * @param[in]     auxvec             Auxiliary coefficients after the auxiliary Et transform.
+ * @param[in]     n_dm               Number of input vectors, required to be one.
+ * @param[in]     nk_low             Number of leading auxiliary batches through d shells.
+ * @param[in]     envs               Sorted shell data and device pointers to basis parameters.
+ * @param[in]     shm_size           Dynamic shared memory per general block in bytes.
+ * @param[in]     nbatches_shl_pair  Number of orbital pair batches.
+ * @param[in]     nbatches_ksh       Number of auxiliary shell batches.
+ * @param[in]     shl_pair_offsets   Pair boundaries for batches of a common angular type.
+ * @param[in]     ksh_offsets        Auxiliary batch boundaries in the combined shell list.
+ * @param[in]     bas_ij_idx         Orbital shell pair ids encoded as i*envs.nbas+j.
+ * @param[in]     pair_ij_loc        Cumulative Hermite counts giving the coefficient base of each
+ *                                   batch.
+ * @param[in]     aux_loc            Auxiliary Hermite offsets indexed relative to envs.nbas.
+ * @param[in]     nsp_lookup         Pairs per block indexed by (lij,lk), with L_AUX_MAX+1 columns.
+ * @param[in]     centers            Pair planes, split inverse powers and auxiliary records. See
+ *                                   PairGeometry.
+ * @param[in]     npairs             Orbital pair count and stride of each FP64 pair plane.
+ * @param[in]     map                Optional pair and shell indices whose sum selects a theta
+ *                                   entry.
+ * @param[in]     theta              Cached (theta, geometric prefactor) rows, used only with map.
+ * @param[in]     omega              Range-separation parameter. Zero selects the full Coulomb
+ *                                   operator.
+ * @param[in]     boys               Device Boys tables indexed by total order.
+ * @param[in]     mixed              Enable mixed arithmetic for eligible batches.
+ * @param[in]     spherical          Nonzero when the auxiliary basis uses spherical projection.
+ * @param[in]     nxyz               FP64 input length in doubles before the optional ffloat copy.
+ * @param[in]     nshort             Leading pair batches assigned to separate grids in mixed mode.
+ * @param[in]     stream             CUDA stream for asynchronous launches.
+ * @return Zero on success, nonzero on a CUDA launch error.
+ */
 int contract_int3c2e_auxvec(double *vj, double *auxvec, int n_dm, int nk_low,
                             RysIntEnvVars *envs, int shm_size,
                             int nbatches_shl_pair, int nbatches_ksh,

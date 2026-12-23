@@ -13,8 +13,17 @@ constexpr double MD_J_BOYS_T_CAP = 60. - 1./64.;
 constexpr double MD_PI_32 = 5.56832799683170784528;           // pi^(3/2)
 constexpr double MD_TWO_OVER_SQRT_PI = 1.12837916709551257390; // 2 / sqrt(pi)
 
-// H20/H24/H30/H33: omega == 0 Boys evaluation with pair weights w_ij = pi^(3/2)*p3_ij
-// and w_kl = pi^(3/2)*p3_kl factored into dm and vj (M < 10).
+/**
+ * Generate Coulomb recurrence seeds after moving the pair weights into the density loads and J
+ * stores.
+ *
+ * @param[in]  tables   Boys interpolation tables indexed by total order.
+ * @param[out] out      Orders 0..M with 2/sqrt(pi) and sym_fac included.
+ * @param[in]  p2       Reciprocal ij exponent sum.
+ * @param[in]  q2       Reciprocal kl exponent sum.
+ * @param[in]  rr       Squared distance between Gaussian product centers.
+ * @param[in]  sym_fac  Quartet weight including symmetry and lane validity.
+ */
 template<int M>
 __device__ __forceinline__ static void boys_unrolled_wscaled(
     const BoysTaylor *tables, double (&out)[M + 1], double p2, double q2, double rr, double sym_fac)
@@ -101,7 +110,16 @@ __device__ __forceinline__ static void boys_unrolled_wscaled(
     }
 }
 
-// Full-range (omega == 0) Boys evaluation for unrolled 1-DM kernels.
+/**
+ * Generate prefactor-weighted Coulomb seeds for the direct FP64 contraction.
+ *
+ * @param[in]  tables  Boys interpolation tables indexed by total order.
+ * @param[out] out     Orders 0..M including sqrt(theta) and powers of -2*theta.
+ * @param[in]  p2      Reciprocal ij exponent sum.
+ * @param[in]  q2      Reciprocal kl exponent sum.
+ * @param[in]  rr      Squared distance between Gaussian product centers.
+ * @param[in]  fac     Multiplicative prefactor for the radial sequence.
+ */
 template<int M>
 __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, double p2, double q2, double rr,
                                      double fac)
@@ -155,6 +173,12 @@ __device__ static void boys_unrolled(const BoysTaylor *tables, double *out, doub
     }
 }
 
+/**
+ * Count all three-dimensional Hermite components through order l.
+ *
+ * @param[in] l  Maximum total degree.
+ * @return The tetrahedral count (l+1)(l+2)(l+3)/6.
+ */
 __host__ __device__ static constexpr int nf3(int l)
 {
     return (l+1)*(l+2)*(l+3)/6;
@@ -168,6 +192,7 @@ struct Component {
 template<int L>
 struct HermiteComponents {
     Component xyz[nf3(L)];
+    /** Build the inverse of addr<L> at compile time, with z varying fastest. */
     __host__ __device__ constexpr HermiteComponents() : xyz{} {
         int i = 0;
         for (int x = 0; x <= L; ++x) {
@@ -180,6 +205,14 @@ struct HermiteComponents {
     }
 };
 
+/**
+ * Index the ordering used by HermiteComponents<L>, with z varying fastest.
+ *
+ * @param[in] x  Derivative order along x.
+ * @param[in] y  Derivative order along y.
+ * @param[in] z  Derivative order along z.
+ * @return Zero-based component index for x+y+z <= L.
+ */
 template<int L>
 __device__ static constexpr int addr(int x, int y, int z)
 {
@@ -187,6 +220,16 @@ __device__ static constexpr int addr(int x, int y, int z)
     return nf3(L) - nf3(l) + (l+1)*(l+2)/2 - (l-y+1)*(l-y+2)/2 + z;
 }
 
+/**
+ * Build the Hermite tensor in place from radial seeds. Traverse components backwards so a
+ * recurrence level can reuse its input storage.
+ *
+ * @param[out] r  [nf3(M)] Hermite integrals in addr<M> order.
+ * @param[in]  f  [M+1] Radial seeds including exponent powers.
+ * @param[in]  x  x component of Pij - Pkl.
+ * @param[in]  y  y component of Pij - Pkl.
+ * @param[in]  z  z component of Pij - Pkl.
+ */
 template<int M, typename T>
 __device__ static inline void hermite_R(T *r, const T *f, T x, T y, T z)
 {
@@ -216,7 +259,15 @@ __device__ static inline void hermite_R(T *r, const T *f, T x, T y, T z)
     }
 }
 
-// Index of a first through fourth derivative along the specified axes.
+/**
+ * Map a list of derivative axes to the packed Hermite component.
+ *
+ * @param[in] i  First axis (0, 1, 2 for x, y, z).
+ * @param[in] j  Second axis, or -1 to omit.
+ * @param[in] k  Third axis, or -1 to omit.
+ * @param[in] l  Fourth axis, or -1 to omit.
+ * @return Index in the order-L tensor. Repeated axes increase that derivative order.
+ */
 template<int L>
 __device__ static constexpr int derivative(int i, int j=-1, int k=-1, int l=-1)
 {
@@ -225,20 +276,47 @@ __device__ static constexpr int derivative(int i, int j=-1, int k=-1, int l=-1)
                    (i==2)+(j==2)+(k==2)+(l==2));
 }
 
-// Differentiating x^a y^b z^c restores a! b! c! when converting a
-// monomial coefficient to a tensor entry. The factors for xyz, xxy, xxx
-// are 1, 2, 6 and for xxyz, xxyy, xxxy, xxxx they are 2, 4, 6, 24.
+/**
+ * Restore the factorial multiplicity of a monomial when taking tensor derivatives.
+ *
+ * The factors for xyz, xxy and xxx are 1, 2 and 6. For xxyz, xxyy, xxxy and xxxx they are 2, 4, 6
+ * and 24.
+ *
+ * @param[in] i  First axis (0, 1, 2 for x, y, z).
+ * @param[in] j  Second Cartesian axis.
+ * @param[in] k  Third Cartesian axis.
+ * @return Product of factorials of the axis repetition counts.
+ */
 __device__ static constexpr int cubic_factor(int i, int j, int k)
 {
     return (i == j ? 2 : 1) * (1 + (i == k) + (j == k));
 }
 
+/**
+ * Restore the factorial multiplicity of a monomial when taking tensor derivatives.
+ *
+ * The factors for xyz, xxy and xxx are 1, 2 and 6. For xxyz, xxyy, xxxy and xxxx they are 2, 4, 6
+ * and 24.
+ *
+ * @param[in] i  First axis (0, 1, 2 for x, y, z).
+ * @param[in] j  Second Cartesian axis.
+ * @param[in] k  Third Cartesian axis.
+ * @param[in] l  Fourth Cartesian axis.
+ * @return Product of factorials of the axis repetition counts.
+ */
 __device__ static constexpr int quartic_factor(int i, int j, int k, int l)
 {
     return cubic_factor(i,j,k) * (1 + (i == l) + (j == l) + (k == l));
 }
 
-// Trace the two repeated indices of a cubic coefficient tensor once per pair.
+/**
+ * Cache the contraction over two equal tensor indices for reuse across partner pairs.
+ *
+ * @param[out] out               Three trace components, one per Cartesian axis.
+ * @param[in]  d                 Cubic Hermite density for one pair.
+ * @param[in]  stride            Output component spacing in elements.
+ * @param[in]  component_stride  Input spacing between Hermite components.
+ */
 __device__ static inline void cubic_trace(double *out, const double *d, int stride, int component_stride)
 {
 #pragma unroll
@@ -251,14 +329,30 @@ __device__ static inline void cubic_trace(double *out, const double *d, int stri
     }
 }
 
+/**
+ * Supply the factor used to recover cubic terms from derivatives.
+ * @return One third in the contraction arithmetic type.
+ */
 template<class T>
 __device__ static inline T third_factor() { return T(1./3.); }
 
-// Contract the source polynomial before forming the target derivatives.
-// p points from the target to the source, so odd target orders change sign.
-// For the quartic tensor Q the trace terms multiply F_2 and F_3.
-// Project Q on p one index at a time, reusing each partial derivative
-// for the next lower degree (Euler's identity for homogeneous terms).
+/**
+ * Contract the source polynomial before differentiating at the target. The displacement points
+ * from target to source, so reversing the contraction reverses its sign.
+ *
+ * p points from the target to the source, so odd target orders change sign. For the quartic tensor
+ * Q the trace terms multiply F_2 and F_3. Project Q on p one index at a time, reusing each partial
+ * derivative for the next lower degree (Euler's identity for homogeneous terms).
+ *
+ * @param[in,out] out     Target Hermite accumulators.
+ * @param[in]     d       Source density in Hermite component order.
+ * @param[in]     f       Scaled radial seeds through SRC + DST.
+ * @param[in]     x       Source minus target x coordinate.
+ * @param[in]     y       Source minus target y coordinate.
+ * @param[in]     z       Source minus target z coordinate.
+ * @param[in]     pre     Optional precomputed cubic trace of the source.
+ * @param[in]     stride  Spacing between trace components in pre.
+ */
 template<int SRC, int DST, class T, bool SPH_DST = false, bool SPH_SRC = false>
 __device__ static inline void contract_polynomial(T *out, const T *d,
                                                  const T *f, T x, T y, T z,
@@ -469,8 +563,19 @@ __device__ static inline void contract_polynomial(T *out, const T *d,
 //                                     LIJ   0  1  2  3  4  5  6
 static constexpr int ij_reduction_width[] = {1, 4, 4, 8, 8, 8, 8};
 
-// A 16-lane row reduces C independent components. Each exchange splits
-// their ownership between the two halves and keeps the same addition tree.
+/**
+ * Reduce a group of components across 16 lanes and atomically add valid results. A zero stride
+ * combines contributions at one address.
+ *
+ * Each exchange splits component ownership between the two halves of a 16-lane row while
+ * preserving the addition tree.
+ *
+ * @param[in,out] out     First global FP64 destination.
+ * @param[in,out] values  Lane partials overwritten during the butterfly reduction.
+ * @param[in]     count   Number of valid components in the group.
+ * @param[in]     valid   Allow global writes for a real output pair.
+ * @param[in]     stride  Output component spacing in elements.
+ */
 template<int C>
 __device__ static inline void reduce_row(double *out, double *values, int count, bool valid, int stride)
 {
@@ -515,15 +620,23 @@ __device__ static inline void reduce_row(double *out, double *values, int count,
 // 3, 4   2, 3, 4
 // other  none
 //
-// Range-separated FP64 always uses R. Among eligible cases, plain FP32
-// uses polynomials only for LIJ >= 3 and ffloat only for LKL >= 2.
+// Range-separated FP64 always uses R. The mixed kernels refine this
+// selection separately for FP32 and ffloat.
 template<int LIJ, int LKL>
 static constexpr bool use_polynomial = (LIJ == 1 && LKL == 1) ||
                                        (LIJ == 2 && (LKL == 1 || LKL == 2)) ||
                                        (LIJ == 3 && LKL >= 2) ||
                                        (LIJ == 4 && LKL >= 2);
 
-// Reuse each signed Hermite integral for both contraction directions.
+/**
+ * Reuse the signed Hermite integral for both density contractions.
+ *
+ * @param[in,out] vj_ij  Partial J for the ij Hermite components.
+ * @param[in,out] vj_kl  Partial J for the kl Hermite components.
+ * @param[in]     r      Hermite tensor through order LIJ + LKL.
+ * @param[in]     dm_ij  Contiguous ij density components.
+ * @param[in]     dm_kl  Contiguous kl density components.
+ */
 template<int LIJ, int LKL, class T>
 __device__ static inline void contract_hermite(T *vj_ij, T *vj_kl, const T *r,
                                                const T *dm_ij, const T *dm_kl)
@@ -545,6 +658,17 @@ __device__ static inline void contract_hermite(T *vj_ij, T *vj_kl, const T *r,
     }
 }
 
+/**
+ * Trade kl reuse against grid parallelism by halving the ij batch until the estimated grid reaches
+ * 2160 blocks or reuse reaches one.
+ *
+ * @param[in] npairs_ij  Number of active ij pairs.
+ * @param[in] npairs_kl  Number of active kl pairs.
+ * @param[in] kl_width   Number of kl pairs per block.
+ * @param[in] max_tilex  Upper limit on sequential ij tiles.
+ * @param[in] same       Halve the block estimate for exchange symmetry.
+ * @return Number of ij tiles per block.
+ */
 static inline int choose_rt_tilex(int npairs_ij, int npairs_kl, int kl_width, int max_tilex, bool same)
 {
     if (max_tilex <= 1) return 1;
@@ -562,7 +686,34 @@ static inline int choose_rt_tilex(int npairs_ij, int npairs_kl, int kl_width, in
     return tx < 1 ? 1 : tx;
 }
 
-// Also used for batches that exceed the mixed-precision error budget.
+/**
+ * Evaluate the FP64 contribution for a quartet, including tiles outside the mixed-precision error
+ * budget.
+ *
+ * The polynomial path can skip either direction independently. The full Hermite path reuses the
+ * same tensor for both outputs.
+ *
+ * @param[in]     jk          Boys tables and original density for unstaged inputs.
+ * @param[in,out] vj_ij       Partial J for the ij Hermite components.
+ * @param[in,out] vj_kl       Partial J for the kl Hermite components.
+ * @param[in]     ij_loc      Offset of the first ij component in jk.dm.
+ * @param[in]     kl_loc      Offset of the first kl component in jk.dm.
+ * @param[in]     p2          Reciprocal ij exponent sum.
+ * @param[in]     q2          Reciprocal kl exponent sum.
+ * @param[in]     x           x component of Pij - Pkl.
+ * @param[in]     y           y component of Pij - Pkl.
+ * @param[in]     z           z component of Pij - Pkl.
+ * @param[in]     fac         Multiplicative prefactor for the radial sequence.
+ * @param[in]     tr_i        Optional three-component trace of the cubic ij density.
+ * @param[in]     tr_k        Optional three-component trace of the cubic kl density.
+ * @param[in]     bounds      Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     dij_pre     Staged ij density, or null to read jk.dm.
+ * @param[in]     dij_stride  Distance in doubles between staged ij components.
+ * @param[in]     dkl_pre     Staged kl density, or null to read jk.dm.
+ * @param[in]     dkl_stride  Distance in doubles between staged kl components.
+ * @param[in]     do_vij      Request the Dkl to Jij contribution.
+ * @param[in]     do_vkl      Request the Dij to Jkl contribution.
+ */
 template<int LIJ, int LKL, int KL>
 __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, double *vj_kl,
         int ij_loc, int kl_loc, double p2, double q2, double x, double y, double z,
@@ -662,7 +813,28 @@ __device__ static inline void contract_fp64(const MDMatrix &jk, double *vj_ij, d
     }
 }
 
-// H28/H30/H31: omega == 0 weight-factored FP64 contraction with full directional gating.
+/**
+ * Compute the requested directions with preweighted densities. The caller applies the remaining
+ * target weight on output.
+ *
+ * @param[in]     jk          Boys tables for the radial recurrence.
+ * @param[in,out] vj_ij       Partial J for the ij Hermite components.
+ * @param[in,out] vj_kl       Partial J for the kl Hermite components.
+ * @param[in]     p2          Reciprocal ij exponent sum.
+ * @param[in]     q2          Reciprocal kl exponent sum.
+ * @param[in]     x           x component of Pij - Pkl.
+ * @param[in]     y           y component of Pij - Pkl.
+ * @param[in]     z           z component of Pij - Pkl.
+ * @param[in]     sym_fac     Quartet weight including symmetry and lane validity.
+ * @param[in]     tr_i        Optional three-component trace of the cubic ij density.
+ * @param[in]     tr_k        Optional three-component trace of the cubic kl density.
+ * @param[in]     dij_pre     Weighted ij density for the Jkl update.
+ * @param[in]     dij_stride  Distance in doubles between staged ij components.
+ * @param[in]     dkl_pre     Weighted kl density for the Jij update.
+ * @param[in]     dkl_stride  Distance in doubles between staged kl components.
+ * @param[in]     do_vij      Request the Dkl to Jij contribution.
+ * @param[in]     do_vkl      Request the Dij to Jkl contribution.
+ */
 template<int LIJ, int LKL, int KL>
 __device__ static inline void contract_fp64_wscaled(
         const MDMatrix &jk, double *vj_ij, double *vj_kl,
@@ -754,14 +926,25 @@ __device__ static inline void contract_fp64_wscaled(
     }
 }
 
-// A row of 16 ij lanes reduces C kl components in parallel. Power-of-two
-// groups let reduce_row use shuffles. Only valid components reach atomicAdd.
-// LKL   nf3   Components per call
-//  0      1   1
-//  1      4   4
-//  2     10   8 + 2
-//  3     20   16 + 4
-//  4     35   16 + 16 + 3 (last group padded to 4)
+/**
+ * Split the kl output into shuffle groups and suppress stores for the padded tail.
+ *
+ * Power-of-two groups allow shuffle reductions. Only valid components reach atomicAdd.
+ *
+ * @verbatim
+ * LKL   nf3   Components per call
+ *  0      1   1
+ *  1      4   4
+ *  2     10   8 + 2
+ *  3     20   16 + 4
+ *  4     35   16 + 16 + 3 (last group padded to 4)
+ * @endverbatim
+ *
+ * @param[in,out] out               First global kl component.
+ * @param[in,out] vj_kl             Lane partials used as reduction scratch.
+ * @param[in]     valid_kl          Allow writes for a kl pair inside the active range.
+ * @param[in]     component_stride  Output spacing in elements between Hermite components.
+ */
 template<int LKL>
 __device__ static inline void reduce_kl(double *out, double *vj_kl, bool valid_kl, int component_stride)
 {
@@ -777,8 +960,16 @@ __device__ static inline void reduce_kl(double *out, double *vj_kl, bool valid_k
     }
 }
 
-// FP32 variant of reduce_row: performs all 16-lane shuffles in 32-bit float
-// (halving shuffle instructions and register usage) and widens once at atomicAdd.
+/**
+ * Reduce a group of components across 16 lanes and atomically add valid results. A zero stride
+ * combines contributions at one address.
+ *
+ * @param[in,out] out     First global FP64 destination.
+ * @param[in,out] values  Lane partials overwritten during the butterfly reduction.
+ * @param[in]     count   Number of valid components in the group.
+ * @param[in]     valid   Allow global writes for a real output pair.
+ * @param[in]     stride  Output component spacing in elements.
+ */
 template<int C, int SHIFT>
 __device__ static inline void reduce_row_f32(double *out, float *values, int count, bool valid, int stride)
 {
@@ -813,6 +1004,14 @@ __device__ static inline void reduce_row_f32(double *out, float *values, int cou
     }
 }
 
+/**
+ * Split the kl output into shuffle groups and suppress stores for the padded tail.
+ *
+ * @param[in,out] out               First global kl component.
+ * @param[in,out] vj_kl             Lane partials used as reduction scratch.
+ * @param[in]     valid_kl          Allow writes for a kl pair inside the active range.
+ * @param[in]     component_stride  Output spacing in elements between Hermite components.
+ */
 template<int LKL, int SHIFT>
 __device__ static inline void reduce_kl_f32(double *out, float *vj_kl, bool valid_kl, int component_stride)
 {
@@ -828,8 +1027,15 @@ __device__ static inline void reduce_kl_f32(double *out, float *vj_kl, bool vali
     }
 }
 
-// Shared-memory butterfly reduce-scatter for vj_kl across multi-tile rt_tilex:
-// accumulates into conflict-free shared memory without inner-loop global atomicAdds.
+/**
+ * Reduce across the ij lanes and add each component to its owner in shared memory.
+ *
+ * @param[in,out] shm_base   First output plane of this component group.
+ * @param[in]     j          Pair index within the staged kl batch.
+ * @param[in]     vj_stride  Padded shared-memory row length in elements.
+ * @param[in,out] values     Lane partials overwritten during the butterfly reduction.
+ * @param[in]     count      Number of valid components in the group.
+ */
 template<int C, typename T>
 __device__ static inline void reduce_row_shm(T *shm_base, int j, int vj_stride, T *values, int count)
 {
@@ -864,6 +1070,14 @@ __device__ static inline void reduce_row_shm(T *shm_base, int j, int vj_stride, 
     }
 }
 
+/**
+ * Accumulate kl partials across ij visits before the block writes global J.
+ *
+ * @param[in,out] vj_kl_sh   Shared kl output planes.
+ * @param[in]     j          Pair index within the staged kl batch.
+ * @param[in]     vj_stride  Padded shared-memory row length in elements.
+ * @param[in,out] vj_kl      Lane partials used as reduction scratch.
+ */
 template<int LKL, typename T>
 __device__ static inline void reduce_kl_shm(T *vj_kl_sh, int j, int vj_stride, T *vj_kl)
 {
@@ -879,6 +1093,18 @@ __device__ static inline void reduce_kl_shm(T *vj_kl_sh, int j, int vj_stride, T
     }
 }
 
+/**
+ * Transpose partial Jij through shared memory so a row reduction combines all kl lanes for the
+ * same ij pair.
+ *
+ * @param[in,out] jk      Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds  Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[out]    Rq      Reusable shared scratch for up to MAX_B tile planes.
+ * @param[in]     vj_ij   Per-thread partial ij components.
+ * @param[in]     ij0     First ij pair of this tile within the bucket.
+ * @param[in]     tx      Lane along the ij dimension.
+ * @param[in]     ty      Lane along the kl dimension.
+ */
 template<int LIJ, int MAX_B = 16>
 __device__ static inline void reduce_ij(const MDMatrix &jk, const MDBoundsInfo &bounds,
                                       double *Rq, double *vj_ij, int ij0, int tx, int ty)

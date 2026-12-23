@@ -16,12 +16,14 @@
 
 #include <stdio.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include "gvhf-rys/vhf.cuh"
 #include "gvhf-md/md_j.cuh"
 
+// Starting indices in the packed Rt2 tables in md_indices.cu. Each of
+// the 9 x 9 order pairs (lij, lkl) in [0,8]^2 uses nf3(lij)*nf3(lkl)
+// entries. The generic contraction uses row zero for the kl phase offsets.
 #define RT2_MAX 9
 static int host_Rt2_idx_offsets[] = {
 0,1,5,15,35,70,126,210,330,
@@ -41,11 +43,13 @@ int offset_for_Rt2_idx(int lij, int lkl)
     return host_Rt2_idx_offsets[lij*RT2_MAX+lkl];
 }
 
-int qd_offset_for_threads(int npairs, int threads)
+int tile_maxima_offset(int npairs, int threads)
 {
-    // Layered pyramid of warp-aligned npairs strata. Alignment unit is
-    // MD_J_QD_ALIGN (defined in md_j.cuh) -- the host-side mirror of
-    // `warpSize` (which is device-only and cannot be used here).
+    // npairs is the unpadded bucket size. threads is the number of pairs
+    // per tile along one axis (1, 2, 4, 8, 16 or 32). Return a float offset.
+    // Skip levels finer than the requested tile width. Both q and qd
+    // use this layout. The base alignment must match the 32-pair groups
+    // in md_build_tile_maxima_kernel, even for a partial final group.
     int npairs_aligned = (npairs + (MD_J_QD_ALIGN - 1)) & ~(MD_J_QD_ALIGN - 1);
     int address = 0;
     for (int i = 1; i < threads; i *= 2) {
@@ -55,74 +59,59 @@ int qd_offset_for_threads(int npairs, int threads)
     return address;
 }
 
-// Paired-FP32 (ffloat) is ~2.8x slower than native FP64 on 1:2 datacenter GPUs
-// (V100/A100/H100), but much faster than FP64 on 1:32/1:64 GPUs (RTX/L40).
-// Gate ffloat on hardware FP32:FP64 throughput ratio (overridable via env).
-int md_use_ffloat()
-{
-    static int env_override = -2;
-    if (env_override == -2) {
-        const char *env = getenv("GPU4PYSCF_MD_FFLOAT");
-        if (env && env[0] == '0') env_override = 0;
-        else if (env && env[0] == '1') env_override = 1;
-        else env_override = -1;
-    }
-    if (env_override >= 0) return env_override;
-#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
-    int dev = 0;
-    cudaGetDevice(&dev);
-    static int cached[64] = {};
-    if (dev >= 0 && dev < 64 && cached[dev] != 0) {
-        return cached[dev] > 0;
-    }
-    int ratio = 0;
-    if (cudaDeviceGetAttribute(&ratio, cudaDevAttrSingleToDoublePrecisionPerfRatio, dev) != cudaSuccess) {
-        ratio = 32;
-    }
-    int use = (ratio >= 16) ? 1 : -1;
-    if (dev >= 0 && dev < 64) cached[dev] = use;
-    return use > 0;
-#else
-    return 1;
-#endif
-}
+// Shell-pair ordering in _get_j_1dm_compact (scf/j_engine.py)
+//
+// The AO density matrix stays in place. We sort indices into the candidate
+// shell-pair list so the J kernels can skip whole tiles of weak interactions.
+// _VHFOpt caches the log Schwarz bound q and Morton key for each pair.
+// Changing the density changes which pairs can contribute and which pairs
+// are worth grouping together, even at fixed geometry.
+//
+// Before the sort
+//   MD_condense_log_absmax_f32 reduces each AO block to one log maximum.
+//   MD_prepare_pair_sort_keys adds it to q to get the source bound qd. A pair
+//   with negligible density can still receive J from a strong source, so
+//   we need the global maximum of qd before ruling it out as a target.
+//   Once all blocks have contributed, build the keys and count survivors
+//   per Hermite order. CuPy argsort(keys) puts discarded pairs at the end.
+//
+// After the sort
+//   MD_compact_active_pairs scans the counts to locate each bucket, then
+//   gathers the active prefix and computes geometry in that order. With
+//   the bounds now contiguous, the final kernel computes q and qd maxima
+//   for each tile width used by the contraction kernels.
+//
+// Separate launches on the same stream let each stage use results from
+// all blocks of the preceding stage. The Et transform reads the original
+// AO blocks through out_pairs and writes dm_xyz directly in contraction
+// order. The reverse transform uses the same mapping to accumulate AO J.
 
-// =====================================================================
-// Precomputed 5-double pair geometry, 3D PCA Morton + exponent keys,
-// fused condense(absmax), and adaptive 2D (qd, q) active-pair compaction.
-// =====================================================================
-
-__global__ static void md_init_pair_pdata_kernel(
-    double * __restrict__ all_pdata,
-    const int * __restrict__ all_pairs,
-    const int * __restrict__ bas,
-    const double * __restrict__ env,
-    int nbas,
-    int n_tot)
+// For a = ai + aj, store (Px, Py, Pz, 1/a, a^(-3/2)). Use stride 1 for
+// a temporary Morton-key input and the active bucket size for the five
+// component planes read by cache_pair_data.
+__device__ static inline void compute_pair_data(double *out, size_t stride,
+                                                const RysIntEnvVars &envs, int ij)
 {
-    setup_context();
-    int idx = blockIdx_x * 256 + threadIdx_x;
-    if (idx >= n_tot) return;
-    int pair = all_pairs[idx];
-    int ish = pair / nbas;
-    int jsh = pair % nbas;
-    const int *bi = bas + ish * BAS_SLOTS;
-    const int *bj = bas + jsh * BAS_SLOTS;
-    double ai = env[bi[PTR_EXP]];
-    double aj = env[bj[PTR_EXP]];
-    const double *ri = env + bi[PTR_BAS_COORD];
-    const double *rj = env + bj[PTR_BAS_COORD];
+    const int *bi = envs.bas + (ij / envs.nbas) * BAS_SLOTS;
+    const int *bj = envs.bas + (ij % envs.nbas) * BAS_SLOTS;
+    double ai = envs.env[bi[PTR_EXP]];
+    double aj = envs.env[bj[PTR_EXP]];
+    const double *ri = envs.env + bi[PTR_BAS_COORD];
+    const double *rj = envs.env + bj[PTR_BAS_COORD];
     double p = rsqrt(ai + aj);
     double p2 = p * p;
     double weight = aj * p2;
-    double *dst = all_pdata + (size_t)idx * 5;
-    dst[0] = ri[0] + weight * (rj[0] - ri[0]);
-    dst[1] = ri[1] + weight * (rj[1] - ri[1]);
-    dst[2] = ri[2] + weight * (rj[2] - ri[2]);
-    dst[3] = p2;
-    dst[4] = p2 * p;
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+        out[d*stride] = ri[d] + weight * (rj[d] - ri[d]);
+    }
+    out[3*stride] = p2;
+    out[4*stride] = p2 * p;
 }
 
+// Spread coordinate bit k to bit 3*k, leaving two slots for the other
+// axes. The masks separate progressively smaller groups of bits until
+// only positions 0, 3, ..., 27 remain. For example, 0b101 becomes 0b1000001.
 __device__ static inline uint32_t md_expand_bits_10(uint32_t v)
 {
     v = (v | (v << 16)) & 0x030000FFu;
@@ -132,10 +121,29 @@ __device__ static inline uint32_t md_expand_bits_10(uint32_t v)
     return v;
 }
 
+/**
+ * Use 10 bits per principal axis (0..1023) so the interleaved coordinates
+ * fit in 30 bits. Nearby centers share high bits within a spatial cell.
+ * Grouping similar centers and exponent sums tends to keep Boys arguments
+ * in the same range across a warp, helping the warp-wide asymptotic path.
+ * Only sorting uses these quantized coordinates.
+ *
+ * @param[out] keys       [n_tot] Exponent band in bits 30..31 and Morton code in bits 0..29.
+ * @param[in]  all_pairs  [n_tot] Candidate shell pairs encoded as i*nbas+j.
+ * @param[in]  envs       Basis data for the product center and exponent sum.
+ * @param[in]  pca_rot    [3,3] Principal axes stored as rows.
+ * @param[in]  mn0        Lower bound on the first projected coordinate in bohr.
+ * @param[in]  mn1        Lower bound on the second projected coordinate in bohr.
+ * @param[in]  mn2        Lower bound on the third projected coordinate in bohr.
+ * @param[in]  inv0       Reciprocal span along the first axis in inverse bohr.
+ * @param[in]  inv1       Reciprocal span along the second axis in inverse bohr.
+ * @param[in]  inv2       Reciprocal span along the third axis in inverse bohr.
+ * @param[in]  n_tot      Number of candidate pairs.
+ */
 __global__ static void md_morton_keys_kernel(
     uint32_t * __restrict__ keys,
-    const double * __restrict__ all_pdata,
-    const double * __restrict__ pca_rot, // 9 doubles (row-major 3x3)
+    const int * __restrict__ all_pairs, RysIntEnvVars envs,
+    const double * __restrict__ pca_rot,
     double mn0, double mn1, double mn2,
     double inv0, double inv1, double inv2,
     int n_tot)
@@ -143,7 +151,8 @@ __global__ static void md_morton_keys_kernel(
     setup_context();
     int idx = blockIdx_x * 256 + threadIdx_x;
     if (idx >= n_tot) return;
-    const double *p = all_pdata + (size_t)idx * 5;
+    double p[5];
+    compute_pair_data(p, 1, envs, all_pairs[idx]);
     double x = p[0], y = p[1], z = p[2];
     double u0 = pca_rot[0]*x + pca_rot[1]*y + pca_rot[2]*z;
     double u1 = pca_rot[3]*x + pca_rot[4]*y + pca_rot[5]*z;
@@ -155,13 +164,25 @@ __global__ static void md_morton_keys_kernel(
     uint32_t q1 = (uint32_t)fmin(fmax(f1 * 1023.0, 0.0), 1023.0);
     uint32_t q2 = (uint32_t)fmin(fmax(f2 * 1023.0, 0.0), 1023.0);
     uint32_t morton = (md_expand_bits_10(q0) << 2) | (md_expand_bits_10(q1) << 1) | md_expand_bits_10(q2);
-    // 2-bit exponent band from inv_a = 1/(ai+aj): group tight vs diffuse shells
+    // The top two bits group diffuse through tight pairs before spatial
+    // ordering. These band boundaries have no effect on screening cutoffs.
     float a = 1.f / (float)p[3];
     float lg = log2f(fmaxf(a, 1e-6f));
     uint32_t eband = (lg < -0.5f) ? 0u : ((lg < 2.5f) ? 1u : ((lg < 6.0f) ? 2u : 3u));
     keys[idx] = (eband << 30) | (morton & 0x3FFFFFFFu);
 }
 
+/**
+ * Screening needs one density bound per shell pair, indexed by i*nbas+j.
+ * Take the log in FP64 so even a zero block has a finite value before
+ * conversion to the FP32 log bounds used throughout pair selection.
+ *
+ * @param[out] out     [nbas,nbas] log(max(abs(Dij)) + 1e-300) per shell pair.
+ * @param[in]  dm      [nao,nao] Row-major density in the sorted AO basis.
+ * @param[in]  ao_loc  [nbas+1] AO offsets delimiting the shell blocks of dm.
+ * @param[in]  nbas    Number of shells.
+ * @param[in]  nao     Number of AOs and row stride of dm in doubles.
+ */
 __global__ static void md_condense_log_absmax_f32_kernel(
     float * __restrict__ out,
     const double * __restrict__ dm,
@@ -186,7 +207,19 @@ __global__ static void md_condense_log_absmax_f32_kernel(
     out[(size_t)i * nbas + j] = (float)log(vmax + 1e-300);
 }
 
-__global__ static void md_eval_qd_blkmax_kernel(
+/**
+ * q is the log Schwarz bound. Adding the log density maximum gives qd,
+ * the bound for using this pair as a source. Save the block maximum while
+ * qd is live to avoid rereading the entire array for the global reduction.
+ *
+ * @param[out] work_qd       [n_tot] Log source bounds in candidate order.
+ * @param[out] work_blk_max  One maximum per 256 candidates. The last slot is reserved for the next kernel.
+ * @param[in]  all_pairs     [n_tot] Indices into the flattened dm_cond matrix.
+ * @param[in]  all_q         [n_tot] Log Schwarz bounds in candidate order.
+ * @param[in]  dm_cond       [nbas,nbas] Log density maxima from the shell block reduction.
+ * @param[in]  n_tot         Number of candidate pairs.
+ */
+__global__ static void md_compute_qd_block_max_kernel(
     float * __restrict__ work_qd,
     float * __restrict__ work_blk_max,
     const int * __restrict__ all_pairs,
@@ -212,7 +245,14 @@ __global__ static void md_eval_qd_blkmax_kernel(
     if (tid == 0) work_blk_max[blockIdx_x] = smax[0];
 }
 
-__global__ static void md_reduce_qd_global_kernel(
+/**
+ * Reserve the extra slot after the block maxima for the global source
+ * bound. The key builder uses it directly on device to screen targets.
+ *
+ * @param[in,out] work_blk_max  [n_max_blks+1] Read block maxima and write the global bound at index n_max_blks.
+ * @param[in]     n_max_blks    Number of input maxima, excluding the output slot.
+ */
+__global__ static void md_reduce_qd_max_kernel(
     float * __restrict__ work_blk_max,
     int n_max_blks)
 {
@@ -232,19 +272,60 @@ __global__ static void md_reduce_qd_global_kernel(
     if (tid == 0) work_blk_max[n_max_blks] = smax[0];
 }
 
-// Build 64-bit sort keys for active pairs:
-//   bits [58..63]: bucket id (0..62), or 63 (UINT64_MAX) for dead pairs
-//   bits [50..57]: dynamic q_bin  in [0, nbins-1] across [tgt_cut, global_q_max]
-//   bits [42..49]: dynamic qd_bin in [0, nbins-1] across [src_cut, g_qd_max] (qd < src_cut -> nbins-1)
-//   bits [ 0..31]: precomputed 3D PCA Morton + 2-bit exponent key
-// Adaptive resolution per bucket (H15 + H23): 32x32 / 64x64 / 128x128.
-__global__ static void md_build_2d_keys_kernel(
+/**
+ * One composite uint64 key per candidate shell pair. Packing fields from
+ * highest to lowest priority makes CuPy's ascending unsigned argsort
+ * equivalent to sorting tuples (b, qb, qdb, eband, morton). The resulting
+ * permutation both compacts active pairs and orders them for contraction.
+ *
+ * @verbatim
+ * Bits    Field    Active values, in ascending sort order
+ * 58..63  b        Index into sorted unique lij orders (0..15 from all_binfo)
+ * 50..57  qb       Target log Schwarz bound q, strongest first
+ * 42..49  qdb      Source bound qd = q + log(max|Dij|), strongest first
+ * 32..41  unused   Always zero
+ * 30..31  eband    Four exponent bands, diffuse to tight
+ *  0..29  morton   Interleaved product-center coordinates, 10 bits per axis
+ * @endverbatim
+ *
+ * b must dominate so each kernel receives a contiguous range with a single
+ * Hermite component count. Within it, qb groups similar targets and qdb
+ * groups similar sources within each target bin. A single strong pair can
+ * otherwise raise a tile maximum enough to keep many weak interactions.
+ * Bin the bounds instead of sorting exact floats so ties remain common.
+ * The cached low 32 bits then group similar Gaussian widths and positions
+ * for the warp-wide Boys fast path. Neither bound is sorted exactly, so
+ * md_build_tile_maxima_kernel must compute both maxima for each tile.
+ *
+ * With the strongest possible partner, a pair can supply density when
+ * qd >= src_cut and receive J when q >= tgt_cut. Keep either role.
+ *
+ * @verbatim
+ * Source eligible   Target eligible   Key treatment
+ * yes               either            qdb in [0, nbins-2]
+ * no                yes               qdb = nbins-1 within its qb bin
+ * no                no                UINT64_MAX, after all active buckets
+ * @endverbatim
+ *
+ * @param[out]    keys             [n_tot] Composite keys in candidate order for ascending argsort.
+ * @param[in,out] d_bucket_counts  [16] Zeroed by the caller, incremented once per active pair.
+ * @param[in]     all_q            [n_tot] Log target bounds in candidate order.
+ * @param[in]     work_qd          [n_tot] Log source bounds in candidate order.
+ * @param[in]     all_morton       [n_tot] Cached low 32 bits of each key.
+ * @param[in]     all_binfo        [n_tot] Low nibble holds b, high nibble holds log2(nbins).
+ * @param[in]     work_blk_max     [n_max_blks+1] Last entry holds the global source bound.
+ * @param[in]     n_tot            Number of candidate pairs.
+ * @param[in]     n_max_blks       Index of the global maximum in work_blk_max.
+ * @param[in]     eff_cutoff       Log threshold for a source and target bound summed together.
+ * @param[in]     global_q_max     Largest log target bound across all candidates.
+ */
+__global__ static void md_build_pair_sort_keys_kernel(
     uint64_t * __restrict__ keys,
     int * __restrict__ d_bucket_counts,
     const float * __restrict__ all_q,
     const float * __restrict__ work_qd,
     const uint32_t * __restrict__ all_morton,
-    const uint8_t * __restrict__ all_binfo, // low 4 bits = bucket id, high 4 bits = bin shift (5/6/7 -> 32/64/128)
+    const uint8_t * __restrict__ all_binfo,
     const float * __restrict__ work_blk_max,
     int n_tot,
     int n_max_blks,
@@ -272,7 +353,9 @@ __global__ static void md_build_2d_keys_kernel(
         } else {
             uint8_t bi = all_binfo[idx];
             uint32_t b = bi & 0x0Fu;
-            int nbins = 1 << (bi >> 4); // 32, 64, or 128
+            // _prepare_pair_buckets selects 16, 32 or 64 bins per axis.
+            // Coarser bins leave more pairs to order spatially in small buckets.
+            int nbins = 1 << (bi >> 4);
             int qb = (int)((global_q_max - q) * inv_q_span * (float)nbins);
             qb = (qb < 0) ? 0 : ((qb >= nbins) ? (nbins - 1) : qb);
             int qdb;
@@ -293,6 +376,36 @@ __global__ static void md_build_2d_keys_kernel(
     }
 }
 
+/**
+ * Convert the active counts into starting offsets for each packed array.
+ * A single thread scans at most 16 buckets, so the gather can write directly
+ * to final positions without atomics or a host round trip. Empty buckets
+ * retain their id and consume no space.
+ *
+ * @verbatim
+ * Offset       Unit                              Consumer
+ * p_off        active pairs                      Et group boundaries and J
+ * xyz_off      Hermite coefficients              dm_xyz and vj_xyz
+ * hier_off     floats in each of q and qd        tile screening
+ * blk32_off    groups of 32 pairs                pyramid block lookup
+ * tile_off     tiles of 16 pairs with lij <= 6   mixed-precision bounds
+ * @endverbatim
+ *
+ * d_bucket_rt holds the six fields needed by the device kernels below.
+ * d_meta_out starts with an eight-int header (has_work, pairs, coefficients,
+ * groups of 32, precision tiles, largest bucket, pairs with lij <= 2,
+ * hierarchy length). Python uses the following rows of four integers
+ * (count, p_off, hier_off, tile_off) to build the launch list.
+ *
+ * @param[out] d_meta_out         [8+4*n_buckets] Header and per-bucket launch rows described above.
+ * @param[out] d_bucket_rt        [n_buckets,6] Rows (count, p_off, hier_off, xyz_off, nf3, blk32_off).
+ * @param[out] out_loc            Write only the final coefficient count at index sum(d_bucket_counts).
+ * @param[out] out_group_offsets  [n_buckets+1] Pair offsets ending at the total active count.
+ * @param[out] out_pair_groups    [n_buckets] Pair and tile ranges for mixed-precision bounds.
+ * @param[in]  d_bucket_counts    [16] Active counts from the key builder.
+ * @param[in]  bucket_meta        [n_buckets,2] Component count and Hermite order (nf3, lij).
+ * @param[in]  n_buckets          Number of buckets, including those with no active pairs.
+ */
 __global__ static void md_scan_bucket_counts_kernel(
     int * __restrict__ d_meta_out,
     int * __restrict__ d_bucket_rt,
@@ -300,7 +413,7 @@ __global__ static void md_scan_bucket_counts_kernel(
     int * __restrict__ out_group_offsets,
     MDPairGroup * __restrict__ out_pair_groups,
     const int * __restrict__ d_bucket_counts,
-    const int * __restrict__ bucket_meta, // [nf3, lij] per bucket
+    const int * __restrict__ bucket_meta,
     int n_buckets)
 {
     setup_context();
@@ -351,7 +464,28 @@ __global__ static void md_scan_bucket_counts_kernel(
     d_meta_out[7] = hier_off;
 }
 
-__global__ static void md_gather_1dm_sorted_kernel(
+/**
+ * Apply the same permutation to pair ids, geometry and both screening
+ * bounds. Recomputing geometry here avoids caching five doubles per
+ * candidate. out_loc counts coefficients in pair order. The Et kernels
+ * use the bucket's first offset and m_b as the component stride, so
+ * component c of pair rel is stored at xyz_off + c*m_b + rel.
+ *
+ * @param[out] out_pairs    Active shell pair ids in contraction order.
+ * @param[out] out_loc      Coefficient offsets for active pairs. The scan wrote the end offset.
+ * @param[out] out_pdata    Five planes per bucket, starting at 5*p_off with stride m_b.
+ * @param[out] out_q_hier   Per-pair log target bounds at the base of each hierarchy.
+ * @param[out] out_qd_hier  Per-pair log source bounds at the base of each hierarchy.
+ * @param[in]  sorted_idx   Sorted position to candidate index, used only for the active prefix.
+ * @param[in]  all_pairs    Candidate shell pair ids encoded as i*nbas+j.
+ * @param[in]  envs         Sorted basis data for recomputing pair geometry.
+ * @param[in]  all_q        Log Schwarz bounds in candidate order.
+ * @param[in]  work_qd      Density-weighted log bounds in candidate order.
+ * @param[in]  all_binfo    Low nibble selects the bucket for each candidate.
+ * @param[in]  d_meta_out   Entry 1 gives the length of the active prefix.
+ * @param[in]  d_bucket_rt  Per-bucket offsets and strides from md_scan_bucket_counts_kernel.
+ */
+__global__ static void md_gather_active_pairs_kernel(
     int * __restrict__ out_pairs,
     int * __restrict__ out_loc,
     double * __restrict__ out_pdata,
@@ -359,7 +493,7 @@ __global__ static void md_gather_1dm_sorted_kernel(
     float * __restrict__ out_qd_hier,
     const int64_t * __restrict__ sorted_idx,
     const int * __restrict__ all_pairs,
-    const double * __restrict__ all_pdata,
+    RysIntEnvVars envs,
     const float * __restrict__ all_q,
     const float * __restrict__ work_qd,
     const uint8_t * __restrict__ all_binfo,
@@ -379,20 +513,27 @@ __global__ static void md_gather_1dm_sorted_kernel(
     int nf3 = d_bucket_rt[6 * b + 4];
     int rel = dst - p_off;
 
-    out_pairs[dst] = all_pairs[src];
+    int pair = all_pairs[src];
+    out_pairs[dst] = pair;
     out_loc[dst] = xyz_off + rel * nf3;
-    const double *psrc = all_pdata + (size_t)src * 5;
-    double *pdst = out_pdata + (size_t)p_off * 5 + rel;
-    pdst[(size_t)0 * m_b] = psrc[0];
-    pdst[(size_t)1 * m_b] = psrc[1];
-    pdst[(size_t)2 * m_b] = psrc[2];
-    pdst[(size_t)3 * m_b] = psrc[3];
-    pdst[(size_t)4 * m_b] = psrc[4];
+    compute_pair_data(out_pdata + (size_t)p_off * 5 + rel, m_b, envs, pair);
     out_q_hier[hier_off + rel] = all_q[src];
     out_qd_hier[hier_off + rel] = work_qd[src];
 }
 
-__global__ static void md_build_1dm_pyramids_kernel(
+/**
+ * Build both sets of tile maxima once for all contraction tile widths.
+ * Each bucket stores whole levels consecutively, from individual pairs
+ * through groups of 32. Each padded group contributes 32+16+8+4+2+1 = 63
+ * floats per hierarchy. tile_maxima_offset selects the requested level.
+ *
+ * @param[in,out] out_q_hier   Per-pair log target bounds, extended with padding and tile maxima.
+ * @param[in,out] out_qd_hier  Per-pair log source bounds, extended with padding and tile maxima.
+ * @param[in]     d_meta_out   Entry 0 flags work and entry 3 counts active groups of 32 pairs.
+ * @param[in]     d_bucket_rt  Bucket counts and offsets mapping each block to its hierarchy.
+ * @param[in]     n_buckets    Number of bucket descriptors to search.
+ */
+__global__ static void md_build_tile_maxima_kernel(
     float * __restrict__ out_q_hier,
     float * __restrict__ out_qd_hier,
     const int * __restrict__ d_meta_out,
@@ -483,26 +624,52 @@ __global__ static void md_build_1dm_pyramids_kernel(
 
 extern "C" {
 
-int MD_init_pair_pdata(double *all_pdata, const int *all_pairs,
-                       RysIntEnvVars *envs, int n_tot, cudaStream_t stream)
-{
-    if (n_tot <= 0) return 0;
-    LAUNCH_KERNEL(md_init_pair_pdata_kernel, make_grid((n_tot + 255) / 256), make_block(256), 0, stream,
-                  all_pdata, all_pairs, envs->bas, envs->env, envs->nbas, n_tot);
-    return cudaGetLastError() != cudaSuccess;
-}
+// Python owns the buffers. Arrays reside on the device except h_meta_out.
+// envs is a host descriptor containing device pointers to basis data.
+// The all_* arrays share the same n_tot candidate indices across J builds.
 
-int MD_morton_keys(uint32_t *keys, const double *all_pdata, const double *pca_rot,
+/**
+ * Cache the density-independent low 32 bits of each pair's sort key.
+ * The projection and quantization affect only the ordering of pairs.
+ *
+ * @param[out] keys       [n_tot] Exponent band and Morton code, reused as all_morton.
+ * @param[in]  all_pairs  [n_tot] Shell pair ids encoded as i*nbas+j.
+ * @param[in]  envs       Sorted basis exponents and coordinates.
+ * @param[in]  pca_rot    [3,3] Row-major matrix with one principal axis per row.
+ * @param[in]  mn0        Lower bound along the first axis in bohr.
+ * @param[in]  mn1        Lower bound along the second axis in bohr.
+ * @param[in]  mn2        Lower bound along the third axis in bohr.
+ * @param[in]  inv0       Reciprocal span along the first axis in inverse bohr.
+ * @param[in]  inv1       Reciprocal span along the second axis in inverse bohr.
+ * @param[in]  inv2       Reciprocal span along the third axis in inverse bohr.
+ * @param[in]  n_tot      Number of candidate pairs before density screening.
+ * @param[in]  stream     CUDA stream for key generation.
+ * @return Zero on success, nonzero on launch error.
+ */
+int MD_morton_keys(uint32_t *keys, const int *all_pairs, RysIntEnvVars *envs,
+                   const double *pca_rot,
                    double mn0, double mn1, double mn2,
                    double inv0, double inv1, double inv2,
                    int n_tot, cudaStream_t stream)
 {
     if (n_tot <= 0) return 0;
     LAUNCH_KERNEL(md_morton_keys_kernel, make_grid((n_tot + 255) / 256), make_block(256), 0, stream,
-                  keys, all_pdata, pca_rot, mn0, mn1, mn2, inv0, inv1, inv2, n_tot);
+                  keys, all_pairs, *envs, pca_rot, mn0, mn1, mn2, inv0, inv1, inv2, n_tot);
     return cudaGetLastError() != cudaSuccess;
 }
 
+/**
+ * Reduce each AO density block to one log bound for shell-pair screening.
+ * Candidate k uses out[all_pairs[k]] in MD_prepare_pair_sort_keys.
+ *
+ * @param[out] out     [nbas,nbas] Natural log of the block maximum magnitude plus 1e-300.
+ * @param[in]  dm      [nao,nao] Row-major density in the sorted AO basis.
+ * @param[in]  ao_loc  [nbas+1] AO offsets delimiting each shell.
+ * @param[in]  nbas    Number of shells in the sorted basis.
+ * @param[in]  nao     Number of AOs in the sorted basis.
+ * @param[in]  stream  CUDA stream for the reduction.
+ * @return Zero on success, nonzero on launch error.
+ */
 int MD_condense_log_absmax_f32(float *out, const double *dm, const int *ao_loc,
                                int nbas, int nao, cudaStream_t stream)
 {
@@ -514,7 +681,28 @@ int MD_condense_log_absmax_f32(float *out, const double *dm, const int *ao_loc,
     return cudaGetLastError() != cudaSuccess;
 }
 
-int MD_prepare_1dm_keys(
+/**
+ * Screen candidates and build the composite keys described at
+ * md_build_pair_sort_keys_kernel. Python sorts the indices on the same
+ * stream. Keep work_qd and d_bucket_counts for MD_compact_active_pairs.
+ *
+ * @param[out] keys             [n_tot] Unsigned sort keys, UINT64_MAX for discarded pairs.
+ * @param[out] d_bucket_counts  [16] Active pair counts indexed by Hermite bucket.
+ * @param[out] work_qd          [n_tot] Density-weighted log bounds in candidate order.
+ * @param[out] work_blk_max     [n_max_blks+1] Scratch for block maxima and the global maximum.
+ * @param[in]  all_pairs        [n_tot] Shell pair ids indexing the flattened dm_cond.
+ * @param[in]  all_q            [n_tot] Log Schwarz bounds in candidate order.
+ * @param[in]  all_morton       [n_tot] Cached keys from MD_morton_keys.
+ * @param[in]  all_binfo        [n_tot] Bucket id in the low nibble, log2(nbins) in the high nibble.
+ * @param[in]  dm_cond          [nbas,nbas] Log density bounds from MD_condense_log_absmax_f32.
+ * @param[in]  n_tot            Number of candidate pairs before density screening.
+ * @param[in]  n_max_blks       Number of reduction blocks, ceil(n_tot/256).
+ * @param[in]  eff_cutoff       Natural log of the effective screening threshold.
+ * @param[in]  global_q_max     Maximum of all_q over all candidates.
+ * @param[in]  stream           CUDA stream shared with the subsequent argsort.
+ * @return Zero on success, nonzero on launch error.
+ */
+int MD_prepare_pair_sort_keys(
     uint64_t *keys,
     int *d_bucket_counts,
     float *work_qd,
@@ -532,17 +720,53 @@ int MD_prepare_1dm_keys(
 {
     if (n_tot <= 0) return 0;
     cudaMemsetAsync(d_bucket_counts, 0, 16 * sizeof(int), stream);
-    LAUNCH_KERNEL(md_eval_qd_blkmax_kernel, make_grid(n_max_blks), make_block(256), 0, stream,
+    LAUNCH_KERNEL(md_compute_qd_block_max_kernel, make_grid(n_max_blks), make_block(256), 0, stream,
                   work_qd, work_blk_max, all_pairs, all_q, dm_cond, n_tot);
-    LAUNCH_KERNEL(md_reduce_qd_global_kernel, make_grid(1), make_block(256), 0, stream,
+    LAUNCH_KERNEL(md_reduce_qd_max_kernel, make_grid(1), make_block(256), 0, stream,
                   work_blk_max, n_max_blks);
-    LAUNCH_KERNEL(md_build_2d_keys_kernel, make_grid(n_max_blks), make_block(256), 0, stream,
+    LAUNCH_KERNEL(md_build_pair_sort_keys_kernel, make_grid(n_max_blks), make_block(256), 0, stream,
                   keys, d_bucket_counts, all_q, work_qd, all_morton, all_binfo,
                   work_blk_max, n_tot, n_max_blks, eff_cutoff, global_q_max);
     return cudaGetLastError() != cudaSuccess;
 }
 
-int MD_finalize_1dm_pairs(
+/**
+ * Pack surviving pairs by Hermite order so the Et transforms and MD_build_j
+ * can read contiguous tiles without following the sort permutation.
+ *
+ * Only the first n = sum(d_bucket_counts) sorted indices survive. Counts
+ * [2, 0, 1] and sorted_idx [3, 0, 2, 1] select candidates 3, 0 and 2.
+ * out_group_offsets becomes [0, 2, 2, 3], preserving the empty bucket.
+ *
+ * Shapes below give buffer capacities. B = n_buckets and H = 63*max_blk32.
+ * See md_scan_bucket_counts_kernel for the metadata fields.
+ *
+ * @param[out] h_meta_out         [8+4*B] Host copy of counts and offsets, ready on return.
+ * @param[out] d_meta_out         [8+4*B] Device metadata shared by gather and tile reduction.
+ * @param[out] d_bucket_rt        [B,6] Scratch for per-bucket counts, strides and offsets.
+ * @param[out] out_pairs          [n_tot] First n shell pair ids in contraction order.
+ * @param[out] out_loc            [n_tot+1] Cumulative Hermite counts through out_loc[n].
+ * @param[out] out_group_offsets  [B+1] Bucket boundaries in out_pairs, ending at n.
+ * @param[out] out_pair_groups    [B] MDPairGroup descriptors for mixed-precision bounds.
+ * @param[out] out_pdata          [5*n_tot] Five FP64 geometry planes per active bucket.
+ * @param[out] out_q_hier         [H] Log Schwarz bounds and their tile maxima.
+ * @param[out] out_qd_hier        [H] Density-weighted log bounds and their tile maxima.
+ * @param[in]  sorted_idx         [n_tot] argsort(keys), mapping sorted positions to candidates.
+ * @param[in]  all_pairs          [n_tot] Original shell pair ids encoded as i*nbas+j.
+ * @param[in]  envs               Sorted basis data for recomputing active pair geometry.
+ * @param[in]  all_q              [n_tot] Log Schwarz bounds in candidate order.
+ * @param[in]  work_qd            [n_tot] Log source bounds from MD_prepare_pair_sort_keys.
+ * @param[in]  all_binfo          [n_tot] Low nibble selects the candidate's bucket.
+ * @param[in]  d_bucket_counts    [16] Active counts from MD_prepare_pair_sort_keys.
+ * @param[in]  bucket_meta        [B,2] Hermite component count and order (nf3, lij).
+ * @param[in]  n_tot              Number of candidates including discarded pairs.
+ * @param[in]  n_buckets          Number of Hermite orders including empty buckets.
+ * @param[in]  max_blk32          Sum of ceil(candidate count/32) over buckets before screening.
+ * @param[in]  stream             CUDA stream synchronized after copying metadata to the host.
+ * @return Zero on success, nonzero on CUDA error. With no candidates
+ *         or buckets only the eight host header entries are cleared.
+ */
+int MD_compact_active_pairs(
     int *h_meta_out,
     int *d_meta_out,
     int *d_bucket_rt,
@@ -555,7 +779,7 @@ int MD_finalize_1dm_pairs(
     float *out_qd_hier,
     const int64_t *sorted_idx,
     const int *all_pairs,
-    const double *all_pdata,
+    RysIntEnvVars *envs,
     const float *all_q,
     const float *work_qd,
     const uint8_t *all_binfo,
@@ -573,21 +797,23 @@ int MD_finalize_1dm_pairs(
     LAUNCH_KERNEL(md_scan_bucket_counts_kernel, make_grid(1), make_block(1), 0, stream,
                   d_meta_out, d_bucket_rt, out_loc, out_group_offsets, out_pair_groups,
                   d_bucket_counts, bucket_meta, n_buckets);
-    LAUNCH_KERNEL(md_gather_1dm_sorted_kernel, make_grid((n_tot + 255) / 256), make_block(256), 0, stream,
+    LAUNCH_KERNEL(md_gather_active_pairs_kernel, make_grid((n_tot + 255) / 256), make_block(256), 0, stream,
                   out_pairs, out_loc, out_pdata, out_q_hier, out_qd_hier,
-                  sorted_idx, all_pairs, all_pdata, all_q, work_qd, all_binfo,
+                  sorted_idx, all_pairs, *envs, all_q, work_qd, all_binfo,
                   d_meta_out, d_bucket_rt);
-    LAUNCH_KERNEL(md_build_1dm_pyramids_kernel, make_grid(max_blk32), make_block(32), 0, stream,
+    LAUNCH_KERNEL(md_build_tile_maxima_kernel, make_grid(max_blk32), make_block(32), 0, stream,
                   out_q_hier, out_qd_hier, d_meta_out, d_bucket_rt, n_buckets);
 
-    cudaError_t err = cudaMemcpyAsync(
-        h_meta_out, d_meta_out, (size_t)(8 + 4 * n_buckets) * sizeof(int),
-        cudaMemcpyDeviceToHost, stream);
+    cudaError_t err = cudaGetLastError();
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(h_meta_out, d_meta_out, (size_t)(8 + 4 * n_buckets) * sizeof(int),
+                              cudaMemcpyDeviceToHost, stream);
+    }
     if (err == cudaSuccess) {
         err = cudaStreamSynchronize(stream);
     }
     if (err != cudaSuccess) {
-        fprintf(stderr, "CUDA Error in MD_finalize_1dm_pairs: %s\n", cudaGetErrorString(err));
+        fprintf(stderr, "CUDA Error in MD_compact_active_pairs: %s\n", cudaGetErrorString(err));
         return 1;
     }
     return 0;

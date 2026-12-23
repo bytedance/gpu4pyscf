@@ -342,8 +342,8 @@ int PBC_build_j(double *vj, double *dm, int n_dm,
     // MD_J_TILE_THREADS x MD_J_TILE_THREADS threads are applied to all
     // unrolled code. The tile width matches the `dim3 threads(16,16)`
     // launch geometry in unrolled_md_j*.cu and is defined in md_j.cuh.
-    float *tile16_qd_ij_max = qd_ij_max + qd_offset_for_threads(npairs_ij, MD_J_TILE_THREADS);
-    float *tile16_qd_kl_max = qd_kl_max + qd_offset_for_threads(npairs_kl, MD_J_TILE_THREADS);
+    float *tile16_qd_ij_max = qd_ij_max + tile_maxima_offset(npairs_ij, MD_J_TILE_THREADS);
+    float *tile16_qd_kl_max = qd_kl_max + tile_maxima_offset(npairs_kl, MD_J_TILE_THREADS);
     MDBoundsInfo bounds = {li, lj, lk, ll, lij, lkl, order, nf3ij, nf3kl, nf3ijkl,
         npairs_ij, npairs_kl, (int *)pair_ij_mapping, (int *)pair_kl_mapping,
         pair_ij_loc, pair_kl_loc, tile16_qd_ij_max, tile16_qd_kl_max,
@@ -381,8 +381,8 @@ int PBC_build_j(double *vj, double *dm, int n_dm,
     for (int i_dm = 0; i_dm < n_dm; ++i_dm) {
         MDMatrix jmat = {vj+i_dm*dm_size, dm+i_dm*dm_size, n_dm, omega, boys};
         if (1){//!pbc_md_j_unrolled(envs, &jmat, &bounds, omega)) {
-            bounds.qd_ij_max = qd_ij_max + qd_offset_for_threads(npairs_ij, threads_ij);
-            bounds.qd_kl_max = qd_kl_max + qd_offset_for_threads(npairs_kl, threads_kl);
+            bounds.qd_ij_max = qd_ij_max + tile_maxima_offset(npairs_ij, threads_ij);
+            bounds.qd_kl_max = qd_kl_max + tile_maxima_offset(npairs_kl, threads_kl);
             LAUNCH_KERNEL( pbc_md_j_kernel, blocks, threads, buflen, stream,
                                 *envs, jmat, bounds, q_cond_ij, q_cond_kl,
                                 threads_ij, threads_kl, tilex, tiley,

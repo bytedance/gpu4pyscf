@@ -14,19 +14,34 @@
  * limitations under the License.
  */
 
-// Non-RDC specialized 3c2e McMurchie-Davidson J-engine contractions (omega == 0, ctr == 1, M < 10):
-// - Per-(LIJ, LK) specialized kernels compiled with CUDA_SEPARABLE_COMPILATION OFF (zero RDC stack frames)
-// - H28: Register-resident geometry & accumulators (zero inner-loop barriers/shuffles/atomics!)
-// - H30: Pair weights w_ij = 2*pi^(5/2)*u_ij^(3/2) and aux weights w_k = v_k^(3/2) factored out of inner loops
-// - H3 + H20/H33 + H24: Fast PTX rsqrt.approx.ftz.f64 + __ldg Boys Taylor loads + zero _theta_cache L2 thrashing
-// - Exact Far-Field Atom-Multipole Collapse: all aux shells on atom A collapse to O(1) when rr >= T_cut*(u_p + vmax_A)
-// - Factorized O(M^3) 1D-Hermite separable contractions covering LIJ = 5, 6 up to M < 10 with zero spills
-// - H39: 4-stream LPT concurrent task dispatch across independent (LIJ, LK) groups
+// Int3c2eOpt routes full-range CUDA FP64 tasks here for single-primitive auxiliary
+// shells with LIJ = li + lj <= 6, LK = laux <= 4 and LIJ + LK < 10. Both kernels
+// specialize on (LIJ, LK). The density kernel reduces orbital pairs into auxiliary
+// shells. The auxiliary-vector kernel sums shells into orbital Hermite components.
+//
+// LK       md_3c2e_dm_f64_kernel              md_3c2e_auxvec_f64_kernel
+// 0 (s)    Up to 8 shells, radial moments     Combine scalar seeds per center
+// 1 (p)    Up to 6 shells, gradient moments   Combine three directional seeds per center
+// 2 (d)    One shell per batch                Combine quadratic seeds per center
+// 3,4      One shell per batch                Contract f or g source polynomials
+//
+// For LIJ = 5 or 6 the density kernel uses separable recurrences for d through g.
+// The reverse kernel splits d through g outputs into slices to limit live accumulators.
+// For a distant s or p batch the density kernel reduces a common far-field sum
+// before applying shell weights. The reverse kernel can first combine source weights.
+//
+// contract_int3c2e.cu handles mixed precision, other backends and remaining FP64
+// tasks. Its contract_dm_s_batch and contract_dm_p_batch cover LIJ <= 4, including
+// single-shell batches. They share moments within a center but accumulate separate
+// shell outputs in the pair loop. See try_contract_low_order for the full dispatch.
+//
+// Factor the weights out of the recurrence. An orbital pair contributes 2*pi^(5/2)*u^(3/2)
+// with u = 1/(ai+aj), and an auxiliary shell contributes v^(3/2) with v = 1/ak.
 
 #include <stdint.h>
 #include <stdio.h>
 #include "warp_size.h"
-#include "gvhf-md/boys_mixed.cuh"
+#include "gvhf-md/hermite_3c2e.cuh"
 #include "gvhf-md/md_j_1dm_sep.cuh"
 
 #if WARP_SIZE == 64
@@ -41,12 +56,24 @@ constexpr int THREADS_3C = 128;
 constexpr int NWARPS_3C = THREADS_3C / WARP_SIZE;
 constexpr double HALF_SQRT_PI = 0.88622692545275801365;
 
+/**
+ * Select the order-dependent crossover for the distance-only radial recurrence.
+ *
+ * @param[in] m  Combined Hermite order from 0 through 9.
+ * @return Threshold in the dimensionless Boys argument.
+ */
 __device__ __forceinline__ static constexpr double boys_asymp_cut_f64(int m)
 {
     constexpr double cuts[10] = {36., 40., 44., 47., 50., 52., 55., 57., 60., 62.};
     return cuts[m];
 }
 
+/**
+ * Refine the CUDA reciprocal square-root estimate for FP64 radial factors.
+ *
+ * @param[in] x  Positive squared distance or inverse exponent combination.
+ * @return Reciprocal square root of x.
+ */
 __device__ __forceinline__ static double rsqrt_f64_nr(double x)
 {
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(USE_SYCL)
@@ -59,6 +86,12 @@ __device__ __forceinline__ static double rsqrt_f64_nr(double x)
 #endif
 }
 
+/**
+ * Use the large-argument limit so shells at the same center can share one radial sequence.
+ *
+ * @param[out] f      M+1 asymptotic seeds starting at sqrt(pi)/(2r).
+ * @param[in]  inv_r  Reciprocal distance between the pair and auxiliary centers.
+ */
 template<int M>
 __device__ __forceinline__ static void boys_far_from_invr(double (&f)[M + 1], double inv_r)
 {
@@ -72,6 +105,14 @@ __device__ __forceinline__ static void boys_far_from_invr(double (&f)[M + 1], do
     }
 }
 
+/**
+ * Interpolate the highest Boys order and recur downward for a near-field shell.
+ *
+ * @param[in]  tables     Boys interpolation tables indexed by total order.
+ * @param[out] out        M+1 seeds including sqrt(theta) and powers of -2*theta.
+ * @param[in]  inv_theta  Sum of the inverse orbital-pair and auxiliary exponents.
+ * @param[in]  rr         Squared distance between Gaussian product centers.
+ */
 template<int M>
 __device__ __forceinline__ static void boys_near_3c_f64(
     const BoysTaylor *tables, double (&out)[M + 1], double inv_theta, double rr)
@@ -128,79 +169,16 @@ __device__ __forceinline__ static void boys_near_3c_f64(
     }
 }
 
-__device__ static constexpr int d_seed_row(int j, int k)
-{
-    int lo = j < k ? j : k;
-    int hi = j < k ? k : j;
-    return lo == 0 ? 1 + hi : lo == 1 ? 3 + hi : 6;
-}
-
-template<int L, class T>
-__device__ __forceinline__ static void contract_p_3c(
-    T *sum, const T seeds[3][L + 1], T x, T y, T z,
-    const T *trace = nullptr, bool half_without_trace = false)
-{
-    T v[L + 1];
-#pragma unroll
-    for (int n = 0; n <= L; ++n) {
-        v[n] = x * seeds[0][n] + y * seeds[1][n] + z * seeds[2][n];
-        if (trace) v[n] = T(0.5) * v[n] + trace[n];
-        else if (half_without_trace) v[n] = T(0.5) * v[n];
-    }
-    hermite_R<L>(sum, v, x, y, z);
-    if constexpr (L > 0) {
-        constexpr HermiteComponents<L - 1> terms;
-#pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            T r[nf3(L - 1)];
-            hermite_R<L - 1>(r, seeds[j], x, y, z);
-#pragma unroll
-            for (int i = 0; i < nf3(L - 1); ++i) {
-                Component a = terms.xyz[i];
-                int q = addr<L>(a.x + (j == 0), a.y + (j == 1), a.z + (j == 2));
-                sum[q] += T(1 + (j == 0 ? a.x : j == 1 ? a.y : a.z)) * r[i];
-            }
-        }
-    }
-}
-
-template<int L, class T>
-__device__ __forceinline__ static void contract_d_compact_3c(
-    T *sum, const T seeds[7][L + 1], T x, T y, T z, bool sph = false)
-{
-    T xyz[3] = {x, y, z};
-    T g[3][L + 1] = {};
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-#pragma unroll
-            for (int n = 0; n <= L; ++n)
-                g[j][n] += T(1 + (j == k)) * xyz[k] * seeds[d_seed_row(j, k)][n];
-        }
-    }
-    contract_p_3c<L>(sum, g, x, y, z, sph ? nullptr : seeds[0], sph);
-    if constexpr (L >= 2) {
-        constexpr HermiteComponents<L - 2> terms;
-#pragma unroll
-        for (int j = 0; j < 3; ++j) {
-#pragma unroll
-            for (int k = j; k < 3; ++k) {
-                T r[nf3(L - 2)];
-                hermite_R<L - 2>(r, seeds[d_seed_row(j, k)], x, y, z);
-#pragma unroll
-                for (int i = 0; i < nf3(L - 2); ++i) {
-                    Component a = terms.xyz[i];
-                    int q = addr<L>(a.x + (j == 0) + (k == 0), a.y + (j == 1) + (k == 1), a.z + (j == 2) + (k == 2));
-                    int u = 1 + (j == 0 ? a.x : j == 1 ? a.y : a.z);
-                    int v = 1 + (k == 0 ? a.x : k == 1 ? a.y : a.z) + (k == j);
-                    sum[q] += T(u * v) * r[i];
-                }
-            }
-        }
-    }
-}
-
+/**
+ * Convert accumulated s, p or d radial seeds to the requested orbital Hermite slice.
+ *
+ * @param[in,out] vj_slice  I_LEN output components starting at I_START.
+ * @param[in]     seeds     [NROWS,L+1] Radial contributions grouped by auxiliary moment.
+ * @param[in]     x         Pair center minus auxiliary center along x.
+ * @param[in]     y         Pair center minus auxiliary center along y.
+ * @param[in]     z         Pair center minus auxiliary center along z.
+ * @param[in]     sph       Use only the highest auxiliary degree for spherical projection.
+ */
 template<int L, int LK, int I_START, int I_LEN, int NROWS>
 __device__ __forceinline__ static void flush_spd_seeds_slice(
     double (&vj_slice)[I_LEN], const double seeds[NROWS][L + 1],
@@ -210,9 +188,9 @@ __device__ __forceinline__ static void flush_spd_seeds_slice(
     if constexpr (LK == 0) {
         hermite_R<L>(tmp, seeds[0], x, y, z);
     } else if constexpr (LK == 1) {
-        contract_p_3c<L>(tmp, seeds, x, y, z);
+        contract_p<L>(tmp, seeds, x, y, z);
     } else {
-        contract_d_compact_3c<L>(tmp, seeds, x, y, z, sph);
+        contract_d<L>(tmp, seeds, x, y, z, sph);
     }
 #pragma unroll
     for (int i = 0; i < I_LEN; ++i) {
@@ -220,193 +198,22 @@ __device__ __forceinline__ static void flush_spd_seeds_slice(
     }
 }
 
-template<int L, int K, class T>
-__device__ __forceinline__ static void aux_moments_sph_3c(
-    T *sum, const T *d, const T *f, T x, T y, T z)
-{
-    constexpr HermiteComponents<K> terms;
-    T p[3] = {x, y, z};
-    T mon[nf3(K)];
-    mon[0] = T(1);
-#pragma unroll
-    for (int i = 1; i < nf3(K); ++i) {
-        Component b = terms.xyz[i];
-        int j = b.x ? 0 : b.y ? 1 : 2;
-        int h = addr<K>(b.x - (j == 0), b.y - (j == 1), b.z - (j == 2));
-        mon[i] = p[j] * mon[h];
-    }
-    T v = T(0), grad[3] = {};
-#pragma unroll
-    for (int i = 0; i < nf3(K); ++i) {
-        Component b = terms.xyz[i];
-        if (b.x + b.y + b.z != K) continue;
-        v += d[i] * mon[i];
-        if constexpr (L == 1) {
-#pragma unroll
-            for (int j = 0; j < 3; ++j) {
-                int k = j == 0 ? b.x : j == 1 ? b.y : b.z;
-                if (!k) continue;
-                int h = addr<K>(b.x - (j == 0), b.y - (j == 1), b.z - (j == 2));
-                grad[j] += T(k) * d[i] * mon[h];
-            }
-        }
-    }
-    constexpr int sign = (K % 2) ? -1 : 1;
-    sum[0] += T(sign) * (v * f[K]);
-    if constexpr (L == 1) {
-#pragma unroll
-        for (int j = 0; j < 3; ++j) sum[3 - j] += T(sign) * (p[j] * (v * f[K + 1]) + grad[j] * f[K]);
-    }
-}
-
-template<int L, int K, class T>
-__device__ __forceinline__ static void spherical_dm_3c(
-    T *sum, const T *d, const T *f, T x, T y, T z)
-{
-    constexpr HermiteComponents<K> terms;
-    T r[nf3(K)], v[nf3(K)], g[3][nf3(K)];
-    T xyz[3] = {x, y, z};
-    r[0] = T(1);
-    v[0] = d[0] * f[K];
-    if constexpr (L >= 1) {
-        T first = T(0), second = T(0);
-#pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            T linear = d[derivative<L>(j)];
-            g[j][0] = linear * f[K];
-            if constexpr (L == 2) {
-                T h = T(0);
-#pragma unroll
-                for (int k = 0; k < 3; ++k)
-                    h += T(1 + (k == j)) * d[derivative<2>(j, k)] * xyz[k];
-                g[j][0] += h * f[K + 1];
-                first += d[derivative<2>(j, j)];
-                second += xyz[j] * h;
-            }
-            first += xyz[j] * linear;
-        }
-        v[0] += first * f[K + 1];
-        if constexpr (L == 2) v[0] += T(0.5) * second * f[K + 2];
-    }
-#pragma unroll
-    for (int i = 1; i < nf3(K); ++i) {
-        Component a = terms.xyz[i];
-        int j = a.x ? 0 : a.y ? 1 : 2;
-        int h = addr<K>(a.x - (j == 0), a.y - (j == 1), a.z - (j == 2));
-        r[i] = xyz[j] * r[h];
-        v[i] = xyz[j] * v[h];
-        if constexpr (L == 1) v[i] += g[j][0] * r[h];
-        if constexpr (L == 2) {
-            v[i] += g[j][h];
-#pragma unroll
-            for (int k = 0; k < 3; ++k)
-                g[k][i] = xyz[j] * g[k][h] + T(1 + (j == k)) * d[derivative<2>(j, k)] * f[K] * r[h];
-        }
-        if (a.x + a.y + a.z == K) {
-            if constexpr (K % 2) sum[i] -= v[i];
-            else sum[i] += v[i];
-        }
-    }
-}
-
-__device__ __forceinline__ static int addr_rt(int L, int t, int u, int v)
-{
-    int rem = L - t;
-    int t_off = ((L + 1) * (L + 2) * (L + 3) - (rem + 1) * (rem + 2) * (rem + 3)) / 6;
-    int u_off = u * (2 * rem + 3 - u) / 2;
-    return t_off + u_off + v;
-}
-
-template<int L, class T>
-__device__ __forceinline__ static void dm_radial_moments_3c(
-    T (&m)[L + 1], const T *d, int s, T x, T y, T z)
-{
-    if constexpr (L == 0) {
-        m[0] = d[0];
-    } else if constexpr (L == 1) {
-        m[0] = d[0 * s];
-        m[1] = x * d[3 * s] + y * d[2 * s] + z * d[1 * s];
-    } else if constexpr (L == 2) {
-        m[0] = d[0 * s];
-        m[1] = x * d[6 * s] + y * d[3 * s] + (z * d[1 * s] + d[2 * s] + d[5 * s] + d[9 * s]);
-        m[2] = x * (x * d[9 * s] + y * d[8 * s] + z * d[7 * s]) + y * (y * d[5 * s] + z * d[4 * s]) + z * (z * d[2 * s]);
-    } else if constexpr (L == 3) {
-        m[0] = d[0 * s];
-        m[1] = x * d[10 * s] + y * d[4 * s] + (z * d[1 * s] + d[2 * s] + d[7 * s] + d[16 * s]);
-        m[2] = x * (x * d[16 * s] + y * d[13 * s] + (z * d[11 * s] + (d[12 * s] + d[15 * s] + 3 * d[19 * s])))
-             + y * (y * d[7 * s] + (z * d[5 * s] + (d[6 * s] + d[18 * s] + 3 * d[9 * s])))
-             + z * (z * d[2 * s] + (d[8 * s] + d[17 * s] + 3 * d[3 * s]));
-        m[3] = x * (x * (x * d[19 * s] + y * d[18 * s] + z * d[17 * s]) + y * (y * d[15 * s] + z * d[14 * s]) + z * (z * d[12 * s]))
-             + y * (y * (y * d[9 * s] + z * d[8 * s]) + z * (z * d[6 * s])) + z * (z * (z * d[3 * s]));
-    } else if constexpr (L == 4) {
-        m[0] = d[0 * s];
-        m[1] = x * d[15 * s] + y * d[5 * s] + (z * d[1 * s] + d[2 * s] + d[9 * s] + d[25 * s]);
-        m[2] = x * (x * d[25 * s] + y * d[19 * s] + (z * d[16 * s] + (d[17 * s] + d[22 * s] + 3 * d[31 * s])))
-             + y * (y * d[9 * s] + (z * d[6 * s] + (d[7 * s] + d[28 * s] + 3 * d[12 * s])))
-             + (z * (z * d[2 * s] + (d[10 * s] + d[26 * s] + 3 * d[3 * s])) + (d[11 * s] + d[27 * s] + d[30 * s] + 3 * (d[4 * s] + d[14 * s] + d[34 * s])));
-        m[3] = x * (x * (x * d[31 * s] + y * d[28 * s] + (z * d[26 * s] + (d[27 * s] + d[30 * s] + 6 * d[34 * s]))) + y * (y * d[22 * s] + (z * d[20 * s] + (d[21 * s] + 3 * (d[24 * s] + d[33 * s])))) + z * (z * d[17 * s] + (d[23 * s] + 3 * (d[18 * s] + d[32 * s]))))
-             + y * (y * (y * d[12 * s] + (z * d[10 * s] + (d[11 * s] + d[30 * s] + 6 * d[14 * s]))) + z * (z * d[7 * s] + (d[29 * s] + 3 * (d[8 * s] + d[13 * s]))))
-             + z * (z * (z * d[3 * s] + (d[11 * s] + d[27 * s] + 6 * d[4 * s])));
-        m[4] = x * (x * (x * (x * d[34 * s] + y * d[33 * s] + z * d[32 * s]) + y * (y * d[30 * s] + z * d[29 * s]) + z * (z * d[27 * s])) + y * (y * (y * d[24 * s] + z * d[23 * s]) + z * (z * d[21 * s])) + z * (z * (z * d[18 * s])))
-             + y * (y * (y * (y * d[14 * s] + z * d[13 * s]) + z * (z * d[11 * s])) + z * (z * (z * d[8 * s])))
-             + z * (z * (z * (z * d[4 * s])));
-    } else {
-#pragma unroll
-        for (int n = 0; n <= L; ++n) m[n] = T(0);
-        T hx[L + 1][L / 2 + 1] = {};
-        T hy[L + 1][L / 2 + 1] = {};
-        T hz[L + 1][L / 2 + 1] = {};
-        hx[0][0] = T(1); hy[0][0] = T(1); hz[0][0] = T(1);
-        hx[1][0] = x;    hy[1][0] = y;    hz[1][0] = z;
-#pragma unroll
-        for (int p = 2; p <= L; ++p) {
-#pragma unroll
-            for (int a = 0; a <= p / 2; ++a) {
-                if (a <= (p - 1) / 2) {
-                    hx[p][a] += x * hx[p - 1][a];
-                    hy[p][a] += y * hy[p - 1][a];
-                    hz[p][a] += z * hz[p - 1][a];
-                }
-                if (a >= 1 && (a - 1) <= (p - 2) / 2) {
-                    hx[p][a] += T(p - 1) * hx[p - 2][a - 1];
-                    hy[p][a] += T(p - 1) * hy[p - 2][a - 1];
-                    hz[p][a] += T(p - 1) * hz[p - 2][a - 1];
-                }
-            }
-        }
-        int idx = 0;
-#pragma unroll 1
-        for (int t = 0; t <= L; ++t) {
-            T my[L + 1] = {};
-#pragma unroll 1
-            for (int u = 0; u <= L - t; ++u) {
-                T mz[L + 1] = {};
-                int vmax = L - t - u;
-                for (int v = 0; v <= vmax; ++v, ++idx) {
-                    T dv = d[idx * s];
-                    for (int c = 0; c <= v / 2; ++c) mz[v - c] += dv * hz[v][c];
-                }
-                for (int b = 0; b <= u / 2; ++b) {
-                    T cy = hy[u][b];
-                    int ub = u - b;
-                    for (int qz = 0; qz <= vmax; ++qz) my[ub + qz] += cy * mz[qz];
-                }
-            }
-            for (int a = 0; a <= t / 2; ++a) {
-                T cx = hx[t][a];
-                int ta = t - a;
-                for (int qyz = 0; qyz <= L - t; ++qyz) m[ta + qyz] += cx * my[qyz];
-            }
-        }
-    }
-}
-
+/**
+ * Reuse density moments for p shells sharing an auxiliary center.
+ *
+ * @param[out] pm  [3,L+1] Radial moment coefficients for the three p directions.
+ * @param[in]  d   Source Hermite coefficients.
+ * @param[in]  s   Source component stride in elements.
+ * @param[in]  x   Pair center minus auxiliary center along x.
+ * @param[in]  y   Pair center minus auxiliary center along y.
+ * @param[in]  z   Pair center minus auxiliary center along z.
+ */
 template<int L, class T>
 __device__ __forceinline__ static void dm_p_moments_3c(
     T (&pm)[3][L + 1], const T *d, int s, T x, T y, T z)
 {
     T m[L + 1];
-    dm_radial_moments_3c<L>(m, d, s, x, y, z);
+    dm_radial_moments<L>(m, d, s, x, y, z);
     T xyz[3] = {x, y, z};
 #pragma unroll
     for (int ax = 0; ax < 3; ++ax) {
@@ -421,17 +228,31 @@ __device__ __forceinline__ static void dm_p_moments_3c(
             for (int i = 0; i < nf3(L - 1); ++i) {
                 Component b = prev.xyz[i];
                 int deg = (ax == 0 ? b.x : ax == 1 ? b.y : b.z) + 1;
-                int idx = addr_rt(L, b.x + (ax == 0), b.y + (ax == 1), b.z + (ax == 2));
+                int idx = addr<L>(b.x + (ax == 0), b.y + (ax == 1), b.z + (ax == 2));
                 d_shift[i] = T(deg) * d[idx * s];
             }
             T g[L];
-            dm_radial_moments_3c<L - 1>(g, d_shift, 1, x, y, z);
+            dm_radial_moments<L - 1>(g, d_shift, 1, x, y, z);
 #pragma unroll
             for (int n = 0; n < L; ++n) pm[ax][n] += g[n];
         }
     }
 }
 
+/**
+ * Generate one z slice of the Hermite tensor at a time and contract the orbital density into the
+ * auxiliary components.
+ *
+ * @param[in,out] out_rt    Auxiliary Hermite accumulators including the auxiliary phase.
+ * @param[in]     d_ptr     First density coefficient of this orbital pair.
+ * @param[in]     d_stride  Density component spacing in doubles.
+ * @param[in]     w_p       Orbital pair weight before applying the auxiliary phase.
+ * @param[in]     B         Scaled Boys seeds through the combined order.
+ * @param[in]     xpq       Pair center minus auxiliary center along x.
+ * @param[in]     ypq       Pair center minus auxiliary center along y.
+ * @param[in]     zpq       Pair center minus auxiliary center along z.
+ * @param[in]     sph       Use only the highest auxiliary degree for spherical projection.
+ */
 template<int L, int K>
 __device__ static void sep1d_dm_3c_f64(
     double *out_rt, const double *d_ptr, int d_stride, double w_p,
@@ -441,24 +262,9 @@ __device__ static void sep1d_dm_3c_f64(
     double hx[M + 1][M / 2 + 1] = {};
     double hy[M + 1][M / 2 + 1] = {};
     double hz[M + 1][M / 2 + 1] = {};
-    hx[0][0] = 1.; hy[0][0] = 1.; hz[0][0] = 1.;
-    hx[1][0] = xpq; hy[1][0] = ypq; hz[1][0] = zpq;
-#pragma unroll
-    for (int p = 2; p <= M; ++p) {
-#pragma unroll
-        for (int a = 0; a <= p / 2; ++a) {
-            if (a <= (p - 1) / 2) {
-                hx[p][a] += xpq * hx[p - 1][a];
-                hy[p][a] += ypq * hy[p - 1][a];
-                hz[p][a] += zpq * hz[p - 1][a];
-            }
-            if (a >= 1 && (a - 1) <= (p - 2) / 2) {
-                hx[p][a] += double(p - 1) * hx[p - 2][a - 1];
-                hy[p][a] += double(p - 1) * hy[p - 2][a - 1];
-                hz[p][a] += double(p - 1) * hz[p - 2][a - 1];
-            }
-        }
-    }
+    hermite_coefficients<M>(hx, xpq);
+    hermite_coefficients<M>(hy, ypq);
+    hermite_coefficients<M>(hz, zpq);
 
     double w_signed = ((K & 1) != 0) ? -w_p : w_p;
 #pragma unroll 1
@@ -499,8 +305,8 @@ __device__ static void sep1d_dm_3c_f64(
                     int U = Q - F;
                     int v_max = L - T - U;
                     int g_max = K - E - F;
-                    int i_base = addr_rt(L, T, U, 0);
-                    int k_base = addr_rt(K, E, F, 0);
+                    int i_base = addr<L>(T, U, 0);
+                    int k_base = addr<K>(E, F, 0);
                     int g_lo = sph ? g_max : ((E + F + K) & 1);
                     for (int V = 0; V <= v_max; ++V) {
                         double dv = __ldg(d_ptr + (i_base + V) * d_stride) * w_signed;
@@ -514,6 +320,18 @@ __device__ static void sep1d_dm_3c_f64(
     }
 }
 
+/**
+ * Restrict the separable recurrence to terms contributing to this orbital output slice.
+ *
+ * @param[in,out] vij      I_LEN consecutive ij accumulators.
+ * @param[in]     i_start  First output component in the full Hermite ordering.
+ * @param[in]     c_src    Weighted auxiliary Hermite coefficients for this center.
+ * @param[in]     B        Scaled Boys seeds through the combined order.
+ * @param[in]     xpq      Pair center minus auxiliary center along x.
+ * @param[in]     ypq      Pair center minus auxiliary center along y.
+ * @param[in]     zpq      Pair center minus auxiliary center along z.
+ * @param[in]     sph      Use only the highest auxiliary degree for spherical projection.
+ */
 template<int L, int K, int I_LEN>
 __device__ static void sep1d_aux_slice_3c_f64(
     double (&vij)[I_LEN], int i_start, const double *c_src,
@@ -523,24 +341,9 @@ __device__ static void sep1d_aux_slice_3c_f64(
     double hx[M + 1][M / 2 + 1] = {};
     double hy[M + 1][M / 2 + 1] = {};
     double hz[M + 1][M / 2 + 1] = {};
-    hx[0][0] = 1.; hy[0][0] = 1.; hz[0][0] = 1.;
-    hx[1][0] = xpq; hy[1][0] = ypq; hz[1][0] = zpq;
-#pragma unroll
-    for (int p = 2; p <= M; ++p) {
-#pragma unroll
-        for (int a = 0; a <= p / 2; ++a) {
-            if (a <= (p - 1) / 2) {
-                hx[p][a] += xpq * hx[p - 1][a];
-                hy[p][a] += ypq * hy[p - 1][a];
-                hz[p][a] += zpq * hz[p - 1][a];
-            }
-            if (a >= 1 && (a - 1) <= (p - 2) / 2) {
-                hx[p][a] += double(p - 1) * hx[p - 2][a - 1];
-                hy[p][a] += double(p - 1) * hy[p - 2][a - 1];
-                hz[p][a] += double(p - 1) * hz[p - 2][a - 1];
-            }
-        }
-    }
+    hermite_coefficients<M>(hx, xpq);
+    hermite_coefficients<M>(hy, ypq);
+    hermite_coefficients<M>(hz, zpq);
 
     int i_end = i_start + I_LEN;
 #pragma unroll 1
@@ -550,8 +353,8 @@ __device__ static void sep1d_aux_slice_3c_f64(
         if (e_lo > e_hi) continue;
         int t_min = P - e_hi;
         int t_max = P - e_lo;
-        if (addr_rt(L, t_min, 0, 0) >= i_end) continue;
-        if (addr_rt(L, t_max + 1, 0, 0) <= i_start) continue;
+        if (addr<L>(t_min, 0, 0) >= i_end) continue;
+        if (addr<L>(t_max + 1, 0, 0) <= i_start) continue;
 
         int s_max_x = M - P;
         double Bx[M + 1];
@@ -585,10 +388,10 @@ __device__ static void sep1d_aux_slice_3c_f64(
                 for (int F = f_lo; F <= f_hi; ++F) {
                     int U = Q - F;
                     int v_max = L - T - U;
-                    int i_base = addr_rt(L, T, U, 0);
+                    int i_base = addr<L>(T, U, 0);
                     if (i_base + v_max < i_start || i_base >= i_end) continue;
                     int g_max = K - E - F;
-                    int k_base = addr_rt(K, E, F, 0);
+                    int k_base = addr<K>(E, F, 0);
                     int g_lo = sph ? g_max : ((E + F + K) & 1);
                     int v_lo = (i_start > i_base) ? (i_start - i_base) : 0;
                     int v_hi = (i_end - 1 - i_base < v_max) ? (i_end - 1 - i_base) : v_max;
@@ -605,75 +408,26 @@ __device__ static void sep1d_aux_slice_3c_f64(
     }
 }
 
-template <int L> __device__ __forceinline__ static
-void dot_Et_3c(double *out, const double *Rt, double ai)
-{
-    double aa[L + 1];
-    aa[0] = .5 / ai;
-#pragma unroll
-    for (int n = 1; n < L; n++) aa[n] = aa[n - 1] * aa[0];
-    if constexpr (L == 0) {
-        out[0] = Rt[0];
-    } else if constexpr (L == 1) {
-        out[0] = Rt[3] * aa[0];
-        out[1] = Rt[2] * aa[0];
-        out[2] = Rt[1] * aa[0];
-    } else if constexpr (L == 2) {
-        out[0] = Rt[0] * aa[0] + Rt[9] * aa[1];
-        out[1] = Rt[8] * aa[1];
-        out[2] = Rt[7] * aa[1];
-        out[3] = Rt[0] * aa[0] + Rt[5] * aa[1];
-        out[4] = Rt[4] * aa[1];
-        out[5] = Rt[0] * aa[0] + Rt[2] * aa[1];
-    } else if constexpr (L == 3) {
-        out[0] = Rt[10] * aa[1] * 3 + Rt[19] * aa[2];
-        out[1] = Rt[4] * aa[1] + Rt[18] * aa[2];
-        out[2] = Rt[1] * aa[1] + Rt[17] * aa[2];
-        out[3] = Rt[10] * aa[1] + Rt[15] * aa[2];
-        out[4] = Rt[14] * aa[2];
-        out[5] = Rt[10] * aa[1] + Rt[12] * aa[2];
-        out[6] = Rt[4] * aa[1] * 3 + Rt[9] * aa[2];
-        out[7] = Rt[1] * aa[1] + Rt[8] * aa[2];
-        out[8] = Rt[4] * aa[1] + Rt[6] * aa[2];
-        out[9] = Rt[1] * aa[1] * 3 + Rt[3] * aa[2];
-    } else if constexpr (L == 4) {
-        out[0] = Rt[0] * aa[1] * 3 + Rt[25] * aa[2] * 6 + Rt[34] * aa[3];
-        out[1] = Rt[19] * aa[2] * 3 + Rt[33] * aa[3];
-        out[2] = Rt[16] * aa[2] * 3 + Rt[32] * aa[3];
-        out[3] = Rt[0] * aa[1] + Rt[9] * aa[2] + Rt[25] * aa[2] + Rt[30] * aa[3];
-        out[4] = Rt[6] * aa[2] + Rt[29] * aa[3];
-        out[5] = Rt[0] * aa[1] + Rt[2] * aa[2] + Rt[25] * aa[2] + Rt[27] * aa[3];
-        out[6] = Rt[19] * aa[2] * 3 + Rt[24] * aa[3];
-        out[7] = Rt[16] * aa[2] + Rt[23] * aa[3];
-        out[8] = Rt[19] * aa[2] + Rt[21] * aa[3];
-        out[9] = Rt[16] * aa[2] * 3 + Rt[18] * aa[3];
-        out[10] = Rt[0] * aa[1] * 3 + Rt[9] * aa[2] * 6 + Rt[14] * aa[3];
-        out[11] = Rt[6] * aa[2] * 3 + Rt[13] * aa[3];
-        out[12] = Rt[0] * aa[1] + Rt[2] * aa[2] + Rt[9] * aa[2] + Rt[11] * aa[3];
-        out[13] = Rt[6] * aa[2] * 3 + Rt[8] * aa[3];
-        out[14] = Rt[0] * aa[1] * 3 + Rt[2] * aa[2] * 6 + Rt[4] * aa[3];
-    }
-}
-
-template <int L> __device__ __forceinline__ static
-void dot_Et_top_3c(double *out, const double *Rt, double ai)
-{
-    double aL = 1.0, a1 = .5 / ai;
-#pragma unroll
-    for (int i = 0; i < L; ++i) aL *= a1;
-    int n = 0;
-#pragma unroll
-    for (int x = L; x >= 0; --x) {
-#pragma unroll
-        for (int y = L - x; y >= 0; --y) {
-            out[n++] = Rt[addr<L>(x, y, L - x - y)] * aL;
-        }
-    }
-}
-
-// ============================================================================
-// 1. Specialized Non-RDC contract_int3c2e_auxvec FP64 Kernel (M < 10, omega == 0)
-// ============================================================================
+/**
+ * Accumulate auxiliary coefficients into orbital Hermite pairs. If the most diffuse shell is
+ * already in the far field, the whole same-center group shares the asymptotic radial sequence.
+ *
+ * @param[in,out] vj_xyz          Orbital Hermite output, component-major within each chunk.
+ * @param[in]     aux_xyz         Transformed auxiliary coefficients in shell order.
+ * @param[in]     aux_xyz_loc     Starting coefficient offset for each auxiliary shell.
+ * @param[in]     boys            Device Boys tables indexed by total order.
+ * @param[in]     pair_geom       Five FP64 planes holding the ij center, inverse exponent and
+ *                                weight.
+ * @param[in]     npairs_tot      Total orbital pair count and pair_geom plane stride.
+ * @param[in]     pair_tiles      int4 rows (chunk begin, end, coefficient base, pair suboffset).
+ * @param[in]     n_pair_tiles    Number of pair tiles in this task.
+ * @param[in]     atom_xyzm       double4 rows (x, y, z, largest inverse exponent) per shell group.
+ * @param[in]     atom_srange     Half-open auxiliary shell range per same-center group.
+ * @param[in]     atom_start_all  First same-center group for this task.
+ * @param[in]     n_atoms_all     Number of same-center groups assigned to this task.
+ * @param[in]     aux_vw          Per auxiliary shell, inverse exponent v and weight v^(3/2).
+ * @param[in]     spherical       Nonzero when the auxiliary basis uses spherical projection.
+ */
 template<int LIJ, int LK>
 #if CUDA_VERSION >= 12040
 __global__ __maxnreg__(((LIJ <= 2 && LK <= 2) || (LIJ <= 3 && LK <= 1)) ? 128 : 255) static
@@ -852,8 +606,8 @@ void md_3c2e_auxvec_f64_kernel(
                         }
                         double tmp[nf3(LIJ)] = {};
                         if constexpr (LK == 0) hermite_R<LIJ>(tmp, seeds[0], x, y, z);
-                        else if constexpr (LK == 1) contract_p_3c<LIJ>(tmp, seeds, x, y, z);
-                        else contract_d_compact_3c<LIJ>(tmp, seeds, x, y, z, sph);
+                        else if constexpr (LK == 1) contract_p<LIJ>(tmp, seeds, x, y, z);
+                        else contract_d<LIJ>(tmp, seeds, x, y, z, sph);
 #pragma unroll
                         for (int i = 0; i < nf3(LIJ); ++i) vj_acc[i] += tmp[i];
                     } else {
@@ -869,7 +623,9 @@ void md_3c2e_auxvec_f64_kernel(
                             }
                             if constexpr (LIJ <= 1) {
                                 if (sph) {
-                                    aux_moments_sph_3c<LIJ, LK>(vj_acc, d_src, f, x, y, z);
+                                    // For s pairs the general kernel includes (-1)^LK in the Boys factors.
+                                    if constexpr (LIJ == 0 && LK % 2) f[LK] = -f[LK];
+                                    contract_aux_spherical<LIJ, LK>(vj_acc, d_src, f, x, y, z);
                                     continue;
                                 }
                             }
@@ -998,14 +754,29 @@ void md_3c2e_auxvec_f64_kernel(
     }
 }
 
-// ============================================================================
-// 2. Register-Accumulating Non-RDC contract_int3c2e_dm FP64 Kernel (M < 10, omega == 0)
-// ============================================================================
-// Zero barriers, zero warp shuffles, zero shared-memory writes inside the pair loop!
-// - LK == 0: up to 8 same-atom shells per CTA in registers sum_s[8], with far-field sharing!
-// - LK == 1: up to 6 same-atom shells per CTA in registers sum_p[6][3], with far-field sharing!
-// - LK >= 2: 1 shell per CTA in registers sum[nf3(LK)] (spherical_dm_3c for LIJ<=2, contract_polynomial for LIJ<=4, sep1d for LIJ=5,6)!
-// - ONE block reduction + ONE atomicAdd per shell component at the CTA epilogue!
+/**
+ * Contract a split of the orbital density into a same-center auxiliary batch. Reduce partial
+ * results before updating the shared output vector.
+ *
+ * Each block handles up to eight s shells, six p shells or one higher-order shell. Threads reduce
+ * their partial sums once after the pair loop.
+ *
+ * @param[in,out] vj_aux      Cartesian auxiliary output before recontraction.
+ * @param[in]     dm_xyz      FP64 density in component-major order within each pair group.
+ * @param[in]     boys        Device Boys tables indexed by total order.
+ * @param[in]     pair_geom   Five FP64 planes holding the ij center, inverse exponent and weight.
+ * @param[in]     npairs_tot  Total orbital pair count and pair_geom plane stride.
+ * @param[in]     group_p0    First orbital pair of the angular group.
+ * @param[in]     group_p1    Exclusive end of the orbital pair group.
+ * @param[in]     group_loc0  Base of the group in dm_xyz, with component stride group_p1-group_p0.
+ * @param[in]     kbatches    int4 rows (center group, first shell, exclusive end, unused).
+ * @param[in]     n_kbatches  Number of auxiliary batches in this task.
+ * @param[in]     atom_xyzm   double4 rows (x, y, z, largest inverse exponent) per shell group.
+ * @param[in]     aux_vw      Per auxiliary shell, inverse exponent v and weight v^(3/2).
+ * @param[in]     aux_ak_ck   Auxiliary exponent and contraction coefficient per shell.
+ * @param[in]     aux_ao_off  First Cartesian output index of each auxiliary shell.
+ * @param[in]     spherical   Nonzero when the auxiliary basis uses spherical projection.
+ */
 template<int LIJ, int LK>
 #if CUDA_VERSION >= 12040
 __global__ __maxnreg__(((LIJ <= 2 && LK <= 2) || (LIJ <= 3 && LK <= 1)) ? 128 : 255) static
@@ -1093,7 +864,7 @@ void md_3c2e_dm_f64_kernel(
             double rr = x * x + y * y + z * z;
             const double *d_ptr = dm_xyz + group_loc0 + (p - group_p0);
             double m[LIJ + 1];
-            dm_radial_moments_3c<LIJ>(m, d_ptr, group_npairs, x, y, z);
+            dm_radial_moments<LIJ>(m, d_ptr, group_npairs, x, y, z);
 #pragma unroll
             for (int n = 0; n <= LIJ; ++n) m[n] *= w_p;
 
@@ -1268,7 +1039,7 @@ void md_3c2e_dm_f64_kernel(
                 double d[nf3(LIJ)];
 #pragma unroll
                 for (int i = 0; i < nf3(LIJ); ++i) d[i] = __ldg(d_ptr + i * group_npairs) * w_p;
-                if (sph) spherical_dm_3c<LIJ, LK>(sum, d, f, x, y, z);
+                if (sph) contract_dm_spherical<LIJ, LK>(sum, d, f, x, y, z);
                 else contract_polynomial<LIJ, LK>(sum, d, f, x, y, z);
             } else if constexpr (LIJ <= 4) {
                 double d[nf3(LIJ)];
@@ -1306,38 +1077,27 @@ void md_3c2e_dm_f64_kernel(
     }
 }
 
-struct MD3CStreamPool {
-    static constexpr int NSTREAMS = 4;
-    cudaStream_t streams[NSTREAMS] = {};
-    cudaEvent_t start_ev = nullptr;
-    cudaEvent_t done_ev[NSTREAMS] = {};
-    int dev = -1;
-
-    bool ensure() {
-        int cur_dev = 0;
-        if (cudaGetDevice(&cur_dev) != cudaSuccess) return false;
-        if (dev == cur_dev && streams[0] != nullptr) return true;
-        if (streams[0] != nullptr) {
-            for (int i = 0; i < NSTREAMS; ++i) {
-                if (streams[i]) cudaStreamDestroy(streams[i]);
-                if (done_ev[i]) cudaEventDestroy(done_ev[i]);
-                streams[i] = nullptr;
-                done_ev[i] = nullptr;
-            }
-            if (start_ev) { cudaEventDestroy(start_ev); start_ev = nullptr; }
-        }
-        dev = cur_dev;
-        if (cudaEventCreateWithFlags(&start_ev, cudaEventDisableTiming) != cudaSuccess) return false;
-        for (int i = 0; i < NSTREAMS; ++i) {
-            if (cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking) != cudaSuccess) return false;
-            if (cudaEventCreateWithFlags(&done_ev[i], cudaEventDisableTiming) != cudaSuccess) return false;
-        }
-        return true;
-    }
-};
-
-static MD3CStreamPool g_md3c_pools[16];
-
+/**
+ * Split the center range to approach 432 blocks on small grids. Cap the split at 16 and at the
+ * group count to limit partial output updates.
+ *
+ * @param[in,out] vj_xyz          Orbital Hermite output, component-major within each chunk.
+ * @param[in]     aux_xyz         Transformed auxiliary coefficients in shell order.
+ * @param[in]     aux_xyz_loc     Starting coefficient offset for each auxiliary shell.
+ * @param[in]     boys            Device Boys tables indexed by total order.
+ * @param[in]     pair_geom       Five FP64 planes holding the ij center, inverse exponent and
+ *                                weight.
+ * @param[in]     npairs_tot      Total orbital pair count and pair_geom plane stride.
+ * @param[in]     pair_tiles      int4 rows (chunk begin, end, coefficient base, pair suboffset).
+ * @param[in]     n_pair_tiles    Number of pair tiles in this task.
+ * @param[in]     atom_xyzm       double4 rows (x, y, z, largest inverse exponent) per shell group.
+ * @param[in]     atom_srange     Half-open auxiliary shell range per same-center group.
+ * @param[in]     atom_start_all  First same-center group for this task.
+ * @param[in]     n_atoms_all     Number of same-center groups assigned to this task.
+ * @param[in]     aux_vw          Per auxiliary shell, inverse exponent v and weight v^(3/2).
+ * @param[in]     spherical       Nonzero when the auxiliary basis uses spherical projection.
+ * @param[in]     st              CUDA stream for this task.
+ */
 template<int LIJ, int LK>
 static void launch_auxvec_one(
     double *vj_xyz, const double *aux_xyz, const int *aux_xyz_loc,
@@ -1364,6 +1124,27 @@ static void launch_auxvec_one(
                   aux_vw, spherical);
 }
 
+/**
+ * Split the pair range to approach 432 blocks. Limit partial reductions to at most 64 splits and
+ * ceil(group size/512).
+ *
+ * @param[in,out] vj_aux      Cartesian auxiliary output before recontraction.
+ * @param[in]     dm_xyz      FP64 density in component-major order within each pair group.
+ * @param[in]     boys        Device Boys tables indexed by total order.
+ * @param[in]     pair_geom   Five FP64 planes holding the ij center, inverse exponent and weight.
+ * @param[in]     npairs_tot  Total orbital pair count and pair_geom plane stride.
+ * @param[in]     group_p0    First orbital pair of the angular group.
+ * @param[in]     group_p1    Exclusive end of the orbital pair group.
+ * @param[in]     group_loc0  Base of the group in dm_xyz, with component stride group_p1-group_p0.
+ * @param[in]     kbatches    int4 rows (center group, first shell, exclusive end, unused).
+ * @param[in]     n_kbatches  Number of auxiliary batches in this task.
+ * @param[in]     atom_xyzm   double4 rows (x, y, z, largest inverse exponent) per shell group.
+ * @param[in]     aux_vw      Per auxiliary shell, inverse exponent v and weight v^(3/2).
+ * @param[in]     aux_ak_ck   Auxiliary exponent and contraction coefficient per shell.
+ * @param[in]     aux_ao_off  First Cartesian output index of each auxiliary shell.
+ * @param[in]     spherical   Nonzero when the auxiliary basis uses spherical projection.
+ * @param[in]     st          CUDA stream for this task.
+ */
 template<int LIJ, int LK>
 static void launch_dm_one(
     double *vj_aux, const double *dm_xyz,
@@ -1395,11 +1176,27 @@ static void launch_dm_one(
 
 extern "C" {
 
-int MD_3c2e_use_ffloat()
-{
-    return md_use_ffloat();
-}
-
+/**
+ * Submit full-range FP64 tasks for auxiliary-to-pair contraction. The caller routes unsupported
+ * order combinations separately.
+ *
+ * @param[in,out] vj_xyz       Orbital Hermite output, component-major within each chunk.
+ * @param[in]     aux_xyz      Transformed auxiliary coefficients in shell order.
+ * @param[in]     aux_xyz_loc  Starting coefficient offset for each auxiliary shell.
+ * @param[in]     boys         Device Boys tables indexed by total order.
+ * @param[in]     pair_geom    Five FP64 planes holding the ij center, inverse exponent and weight.
+ * @param[in]     npairs_tot   Total orbital pair count and pair_geom plane stride.
+ * @param[in]     pair_tiles   int4 rows (chunk begin, end, coefficient base, pair suboffset).
+ * @param[in]     atom_xyzm    double4 rows (x, y, z, largest inverse exponent) per shell group.
+ * @param[in]     atom_srange  Half-open auxiliary shell range per same-center group.
+ * @param[in]     aux_vw       Per auxiliary shell, inverse exponent v and weight v^(3/2).
+ * @param[in]     spherical    Nonzero when the auxiliary basis uses spherical projection.
+ * @param[in]     ntasks       Number of host task descriptors.
+ * @param[in]     tasks        Host [ntasks,6] rows (lij, lk, tile0, tile count, group0, group
+ *                             count).
+ * @param[in]     stream       CUDA stream for asynchronous launches.
+ * @return Zero on success, nonzero for an unsupported task or launch error.
+ */
 int MD_contract_int3c2e_auxvec_fast(
     double *vj_xyz, const double *aux_xyz, const int *aux_xyz_loc,
     const BoysTaylor *boys,
@@ -1410,17 +1207,6 @@ int MD_contract_int3c2e_auxvec_fast(
     int ntasks, const int *tasks, cudaStream_t stream)
 {
     if (ntasks <= 0) return 0;
-    int cur_dev = 0;
-    cudaGetDevice(&cur_dev);
-    bool use_pool = (ntasks > 1 && cur_dev >= 0 && cur_dev < 16 && md_3c2e::g_md3c_pools[cur_dev].ensure());
-    md_3c2e::MD3CStreamPool *pool = use_pool ? &md_3c2e::g_md3c_pools[cur_dev] : nullptr;
-    if (pool) {
-        cudaEventRecord(pool->start_ev, stream);
-        for (int s = 0; s < md_3c2e::MD3CStreamPool::NSTREAMS; ++s) {
-            cudaStreamWaitEvent(pool->streams[s], pool->start_ev, 0);
-        }
-    }
-
     for (int t = 0; t < ntasks; ++t) {
         int lij     = tasks[t * 6 + 0];
         int lk      = tasks[t * 6 + 1];
@@ -1428,10 +1214,9 @@ int MD_contract_int3c2e_auxvec_fast(
         int n_tiles = tasks[t * 6 + 3];
         int atom0   = tasks[t * 6 + 4];
         int n_atoms = tasks[t * 6 + 5];
-        cudaStream_t st = pool ? pool->streams[t % md_3c2e::MD3CStreamPool::NSTREAMS] : stream;
 #define CASE_AUX(I, K) case (I)*10 + (K): \
         md_3c2e::launch_auxvec_one<I, K>(vj_xyz, aux_xyz, aux_xyz_loc, boys, pair_geom, npairs_tot, \
-            pair_tiles + tile0, n_tiles, atom_xyzm, atom_srange, atom0, n_atoms, aux_vw, spherical, st); break
+            pair_tiles + tile0, n_tiles, atom_xyzm, atom_srange, atom0, n_atoms, aux_vw, spherical, stream); break
         switch (lij * 10 + lk) {
         CASE_AUX(0,0); CASE_AUX(0,1); CASE_AUX(0,2); CASE_AUX(0,3); CASE_AUX(0,4);
         CASE_AUX(1,0); CASE_AUX(1,1); CASE_AUX(1,2); CASE_AUX(1,3); CASE_AUX(1,4);
@@ -1445,17 +1230,30 @@ int MD_contract_int3c2e_auxvec_fast(
 #undef CASE_AUX
     }
 
-    if (pool) {
-        for (int s = 0; s < md_3c2e::MD3CStreamPool::NSTREAMS; ++s) {
-            cudaEventRecord(pool->done_ev[s], pool->streams[s]);
-            cudaStreamWaitEvent(stream, pool->done_ev[s], 0);
-        }
-    }
     return cudaGetLastError() != cudaSuccess;
 }
 
-// Batch LPT launcher for M < 10 contract_int3c2e_dm tasks
-// tasks[t * 7 + {0..6}] = {lij, lk, group_p0, group_p1, group_loc0, kb0, n_kb}
+/**
+ * Submit full-range FP64 tasks for pair-to-auxiliary contraction. The caller routes unsupported
+ * order combinations separately.
+ *
+ * @param[in,out] vj_aux      Cartesian auxiliary output before recontraction.
+ * @param[in]     dm_xyz      FP64 density in component-major order within each pair group.
+ * @param[in]     boys        Device Boys tables indexed by total order.
+ * @param[in]     pair_geom   Five FP64 planes holding the ij center, inverse exponent and weight.
+ * @param[in]     npairs_tot  Total orbital pair count and pair_geom plane stride.
+ * @param[in]     kbatches    int4 rows (center group, first shell, exclusive end, unused).
+ * @param[in]     atom_xyzm   double4 rows (x, y, z, largest inverse exponent) per shell group.
+ * @param[in]     aux_vw      Per auxiliary shell, inverse exponent v and weight v^(3/2).
+ * @param[in]     aux_ak_ck   Auxiliary exponent and contraction coefficient per shell.
+ * @param[in]     aux_ao_off  First Cartesian output index of each auxiliary shell.
+ * @param[in]     spherical   Nonzero when the auxiliary basis uses spherical projection.
+ * @param[in]     ntasks      Number of host task descriptors.
+ * @param[in]     tasks       Host [ntasks,7] rows (lij, lk, group_p0, group_p1, group_loc0, kb0,
+ *                            batch count).
+ * @param[in]     stream      CUDA stream for asynchronous launches.
+ * @return Zero on success, nonzero for an unsupported task or launch error.
+ */
 int MD_contract_int3c2e_dm_fast(
     double *vj_aux, const double *dm_xyz,
     const BoysTaylor *boys,
@@ -1466,17 +1264,6 @@ int MD_contract_int3c2e_dm_fast(
     int spherical, int ntasks, const int *tasks, cudaStream_t stream)
 {
     if (ntasks <= 0) return 0;
-    int cur_dev = 0;
-    cudaGetDevice(&cur_dev);
-    bool use_pool = (ntasks > 1 && cur_dev >= 0 && cur_dev < 16 && md_3c2e::g_md3c_pools[cur_dev].ensure());
-    md_3c2e::MD3CStreamPool *pool = use_pool ? &md_3c2e::g_md3c_pools[cur_dev] : nullptr;
-    if (pool) {
-        cudaEventRecord(pool->start_ev, stream);
-        for (int s = 0; s < md_3c2e::MD3CStreamPool::NSTREAMS; ++s) {
-            cudaStreamWaitEvent(pool->streams[s], pool->start_ev, 0);
-        }
-    }
-
     for (int t = 0; t < ntasks; ++t) {
         int lij        = tasks[t * 7 + 0];
         int lk         = tasks[t * 7 + 1];
@@ -1485,11 +1272,10 @@ int MD_contract_int3c2e_dm_fast(
         int group_loc0 = tasks[t * 7 + 4];
         int kb0        = tasks[t * 7 + 5];
         int n_kb       = tasks[t * 7 + 6];
-        cudaStream_t st = pool ? pool->streams[t % md_3c2e::MD3CStreamPool::NSTREAMS] : stream;
 #define CASE_DM(I, K) case (I)*10 + (K): \
         md_3c2e::launch_dm_one<I, K>(vj_aux, dm_xyz, boys, pair_geom, npairs_tot, \
             group_p0, group_p1, group_loc0, kbatches + kb0, n_kb, \
-            atom_xyzm, aux_vw, aux_ak_ck, aux_ao_off, spherical, st); break
+            atom_xyzm, aux_vw, aux_ak_ck, aux_ao_off, spherical, stream); break
         switch (lij * 10 + lk) {
         CASE_DM(0,0); CASE_DM(0,1); CASE_DM(0,2); CASE_DM(0,3); CASE_DM(0,4);
         CASE_DM(1,0); CASE_DM(1,1); CASE_DM(1,2); CASE_DM(1,3); CASE_DM(1,4);
@@ -1503,12 +1289,6 @@ int MD_contract_int3c2e_dm_fast(
 #undef CASE_DM
     }
 
-    if (pool) {
-        for (int s = 0; s < md_3c2e::MD3CStreamPool::NSTREAMS; ++s) {
-            cudaEventRecord(pool->done_ev[s], pool->streams[s]);
-            cudaStreamWaitEvent(stream, pool->done_ev[s], 0);
-        }
-    }
     return cudaGetLastError() != cudaSuccess;
 }
 

@@ -2,8 +2,12 @@
 #include "gvhf-md/boys_mixed.cuh"
 #include "gvhf-md/md_j_1dm_sep.cuh"
 
-// Plain FP32 needs scaling only for orders 7-9. Leave two more bits
-// of exponent range at order 9 to avoid overflow.
+/**
+ * Reserve exponent range for high-order FP32 radial terms.
+ *
+ * @param[in] order  Combined Hermite order, 0 through 9.
+ * @return Power-of-two shift removed when the partial J is widened.
+ */
 __host__ __device__ static constexpr int fp32_boys_shift(int order)
 {
     if (order == 9) return 22;
@@ -11,6 +15,16 @@ __host__ __device__ static constexpr int fp32_boys_shift(int order)
     return 0;
 }
 
+/**
+ * Generate the radial sequence for tiles admitted to the FP32 grid.
+ *
+ * @param[in]  table  Interpolation table for order M.
+ * @param[out] f      M+1 scaled radial seeds.
+ * @param[in]  p2     Reciprocal ij exponent sum.
+ * @param[in]  q2     Reciprocal kl exponent sum.
+ * @param[in]  rr     Squared distance between Gaussian product centers.
+ * @param[in]  fac    Multiplicative prefactor for the radial sequence.
+ */
 template<int M>
 __device__ __forceinline__ static void boys_fp32(const BoysTaylor &table, float *f, float p2, float q2,
                                                  float rr, float fac)
@@ -86,6 +100,12 @@ __device__ __forceinline__ static void boys_fp32(const BoysTaylor &table, float 
     if (M == 9) f[M] *= -2.f * theta;
 }
 
+/**
+ * Undo the order-dependent Boys scaling at the end of an ffloat dot product.
+ *
+ * @param[in] sum  High and low FP32 words of the scaled sum.
+ * @return Unscaled FP64 contribution.
+ */
 template<int LIJ, int LKL>
 __device__ static inline double widen_contraction(ffloat sum)
 {
@@ -99,59 +119,57 @@ __device__ static inline double widen_contraction(ffloat sum)
     return widen_pair<shift>(sum);
 }
 
-// The first bra pair supplies a common origin for the entire CTA.
-// Preserve the small displacement of nearly coincident products by
-// packing both words of each coordinate into one shared-memory slot.
-__device__ static inline void stage_single(double *r, int stride, const double *data,
-                                          int i, const double *origin, double scale)
-{
-    const double *src = data + i/16*80 + i%16;
-#pragma unroll
-    for (int d = 0; d < 3; ++d) {
-        ffloat x = double_to_ffloat_fast(src[d*16] - origin[d*16]);
-        r[d*stride] = __hiloint2double(__float_as_int(x.hi), __float_as_int(x.lo));
-    }
-    float p2 = double_to_ffloat_fast(src[3*16]).hi;
-    float p3 = double_to_ffloat_fast(src[4*16] * scale).hi;
-    r[3*stride] = __hiloint2double(__float_as_int(p2), __float_as_int(p3));
-}
-
-__device__ static inline void stage_single_soa(double *r, int stride, const double *pdata,
+/**
+ * Store coordinates relative to the block origin to retain precision when nearby centers have
+ * large absolute coordinates.
+ *
+ * @param[out] r       Four slots for three split coordinates and two packed powers.
+ * @param[in]  stride  Spacing between slots in doubles.
+ * @param[in]  pdata   [5,npairs] FP64 geometry for one Hermite bucket.
+ * @param[in]  npairs  Number of valid pairs in the bucket.
+ * @param[in]  i       Pair index. Padded lanes receive zero weight.
+ * @param[in]  ox      Block origin along x.
+ * @param[in]  oy      Block origin along y.
+ * @param[in]  oz      Block origin along z.
+ * @param[in]  scale   Multiplier folded into the pair weight.
+ * @param[in]  uweak   Use only the high word for weak interactions.
+ */
+__device__ static inline void cache_pair_data_mixed(double *r, int stride, const double *pdata,
                                                int npairs, int i,
                                                double ox, double oy, double oz, double scale,
                                                bool uweak = false)
 {
     double o[3] = {ox, oy, oz};
-    if (i >= npairs) {
+    double v[5];
+    cache_pair_data(v, 1, pdata, npairs, i, 1e4);
+    if (uweak || i >= npairs) {
 #pragma unroll
         for (int d = 0; d < 3; ++d) {
-            float hi = (float)(1e4 - o[d]);
+            float hi = (float)(v[d] - o[d]);
             r[d*stride] = __hiloint2double(__float_as_int(hi), 0);
         }
-        r[3*stride] = __hiloint2double(__float_as_int(1.f), 0);
-        return;
-    }
-    if (uweak) {
-#pragma unroll
-        for (int d = 0; d < 3; ++d) {
-            float hi = (float)(pdata[(size_t)d * npairs + i] - o[d]);
-            r[d*stride] = __hiloint2double(__float_as_int(hi), 0);
-        }
-        float p2 = (float)pdata[(size_t)3 * npairs + i];
-        float p3 = (float)(pdata[(size_t)4 * npairs + i] * scale);
+        float p2 = (float)v[3];
+        float p3 = (float)(v[4] * scale);
         r[3*stride] = __hiloint2double(__float_as_int(p2), __float_as_int(p3));
         return;
     }
 #pragma unroll
     for (int d = 0; d < 3; ++d) {
-        ffloat x = double_to_ffloat_fast(pdata[(size_t)d * npairs + i] - o[d]);
+        ffloat x = double_to_ffloat_fast(v[d] - o[d]);
         r[d*stride] = __hiloint2double(__float_as_int(x.hi), __float_as_int(x.lo));
     }
-    float p2 = double_to_ffloat_fast(pdata[(size_t)3 * npairs + i]).hi;
-    float p3 = double_to_ffloat_fast(pdata[(size_t)4 * npairs + i] * scale).hi;
+    float p2 = double_to_ffloat_fast(v[3]).hi;
+    float p3 = double_to_ffloat_fast(v[4] * scale).hi;
     r[3*stride] = __hiloint2double(__float_as_int(p2), __float_as_int(p3));
 }
 
+/**
+ * Subtract high and low words separately to retain the low-word correction.
+ *
+ * @param[in] p  Packed ij coordinate relative to the common origin.
+ * @param[in] q  Packed kl coordinate relative to the same origin.
+ * @return FP32 displacement along one axis.
+ */
 __device__ static inline float center_difference(double p, double q)
 {
     float hi = __int_as_float(__double2hiint(p)) - __int_as_float(__double2hiint(q));
@@ -159,27 +177,13 @@ __device__ static inline float center_difference(double p, double q)
     return hi + lo;
 }
 
-// The precision pass already visits each pair once. Reuse its
-// center and inverse powers in every active block of the mixed kernel.
-__device__ static inline void stage_pair(double *out, int stride, int i, const double *data)
-{
-    const double *src = data + i/16*80 + i%16;
-#pragma unroll
-    for (int j = 0; j < 5; ++j) out[j*stride] = src[j*16];
-}
-
-__device__ static inline void stage_pair_soa(double *out, int stride, const double *pdata, int npairs, int i)
-{
-    if (i >= npairs) {
-        out[0] = out[stride] = out[2*stride] = 2e5;
-        out[3*stride] = 1.;
-        out[4*stride] = 0.;
-        return;
-    }
-#pragma unroll
-    for (int j = 0; j < 5; ++j) out[j*stride] = pdata[(size_t)j * npairs + i];
-}
-
+/**
+ * Cache split powers alongside the FP64 pair data so the fallback can use either precision.
+ *
+ * @param[in,out] r       Slots 3 and 4 supply the powers. Slots 5 and 6 receive their high and low
+ *                        words.
+ * @param[in]     stride  Pair plane spacing in doubles.
+ */
 __device__ static inline void stage_powers(double *r, int stride)
 {
     ffloat u = double_to_ffloat_fast(r[3*stride]);
@@ -188,6 +192,14 @@ __device__ static inline void stage_powers(double *r, int stride)
     r[6*stride] = __hiloint2double(__float_as_int(u.lo), __float_as_int(v.lo));
 }
 
+/**
+ * Recover the two split powers written by stage_powers.
+ *
+ * @param[in]  r       Staged pair geometry with the two extra packed slots.
+ * @param[in]  stride  Pair plane spacing in doubles.
+ * @param[out] u       Reciprocal pair exponent sum.
+ * @param[out] v       Pair weight including any prefactor applied before staging.
+ */
 __device__ static inline void get_powers(double *r, int stride, ffloat &u, ffloat &v)
 {
     double a = r[5*stride], b = r[6*stride];
@@ -220,15 +232,18 @@ static constexpr bool supports_ffloat = LIJ <= 5 && LIJ+LKL <= 8;
 template<int LIJ, int LKL>
 static constexpr int fp64_pair_slots = supports_ffloat<LIJ, LKL> ? 7 : 5;
 
-// Register limits per thread. A cap of 128 leaves room for two 256-thread
-// blocks per SM on A100/H100. Plain FP32 reaches that limit later because
-// its intermediates are narrower. Allow up to 255 to reduce spilling.
-//
-// LIJ+LKL   FP32_ONLY=false   FP32_ONLY=true
-// -------   ---------------   --------------
-// 0-2             128              128
-// 3-4             255              128
-// 5-9             255              255
+/**
+ * Cap registers per thread according to the arithmetic and angular orders.
+ *
+ * A cap of 128 lets two 256-thread blocks fit in 65536 registers. For the fallback grid this
+ * applies through total order 2. FP32 extends it through order 4 and to orders 5 and 6 when
+ * neither pair exceeds order 3. Other cases allow 255 to reduce spilling.
+ *
+ * @param[in] lij        Sum of the two ij angular momenta.
+ * @param[in] lkl        Sum of the two kl angular momenta.
+ * @param[in] fp32_only  True for the FP32 grid, false for the ffloat and FP64 grid.
+ * @return Register cap passed to __maxnreg__.
+ */
 __host__ __device__ static constexpr int register_limit(int lij, int lkl, bool fp32_only)
 {
     int order = lij + lkl;
@@ -237,8 +252,19 @@ __host__ __device__ static constexpr int register_limit(int lij, int lkl, bool f
     return 255;
 }
 
-// Dedicated multi-tile FP32_ONLY kernel with CTA-persistent Rq2/dkl_sh/vj_kl_sh,
-// 8-warp row_active_mask skipping, SHM dij_sh staging, and coalesced epilogue flush.
+/**
+ * Process tiles that meet both directional FP32 error tests. Reuse the kl data and partial J
+ * across the active ij rows of a block.
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     dm32       Hermite density stored as interleaved high and low FP32 words.
+ * @param[in]     wi         [ij tiles,3] Target and cumulative FP32 and ffloat source bounds.
+ * @param[in]     wk         [kl tiles,3] Same columns as wi for the kl bucket.
+ * @param[in]     rt_tilex   Number of 16-pair ij tiles sharing one kl batch.
+ */
 template<int LIJ, int LKL, int TILEY>
 #if CUDA_VERSION >= 12040
 __global__ __maxnreg__(register_limit(LIJ, LKL, true)) static
@@ -247,8 +273,7 @@ __global__ static
 #endif
 void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
                             float *q_cond_ij, float *q_cond_kl,
-                            const float *dm32, const float *wi, const float *wk,
-                            const double *gi, const double *gk, int rt_tilex)
+                            const float *dm32, const float *wi, const float *wk, int rt_tilex)
 {
     static_assert(TILEY <= 32, "TILEY must fit in 32-bit ballot mask");
     setup_context();
@@ -277,7 +302,8 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
     DYNAMIC_SHARED_PTR(double, shm_d);
     // Persistent CTA layout:
     //   Rq2      : 4*KL doubles (2*KL double2s)
-    //   meta     : 88 doubles (sh_kl_mask[32], sh_ctrl[2], sh_origin[3], sh_q_kl/sh_qd_kl/sh_wk0/sh_wk1)
+    //   meta     : 120 doubles (50 for masks and control, 3 for the origin,
+    //              64 for four 32-float bound arrays, 3 for padding)
     //   dkl_sh   : nf3(LKL)*KL floats
     //   vj_kl_sh : nf3(LKL)*VJ_STRIDE floats
     double2 *Rq2 = reinterpret_cast<double2 *>(shm_d);
@@ -307,11 +333,10 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
         sh_wk0[tid] = v ? wk[(kl_block * TILEY + tid) * 3 + 0] : 0.f;
         sh_wk1[tid] = v ? wk[(kl_block * TILEY + tid) * 3 + 1] : 0.f;
     }
-    if (tid == 0 && bounds.pdata_kl) {
-        int ref0 = kl0 < bounds.npairs_kl ? kl0 : 0;
-        sh_origin[0] = bounds.pdata_kl[(size_t)0 * bounds.npairs_kl + ref0];
-        sh_origin[1] = bounds.pdata_kl[(size_t)1 * bounds.npairs_kl + ref0];
-        sh_origin[2] = bounds.pdata_kl[(size_t)2 * bounds.npairs_kl + ref0];
+    if (tid == 0) {
+        sh_origin[0] = bounds.pdata_kl[(size_t)0 * bounds.npairs_kl + kl0];
+        sh_origin[1] = bounds.pdata_kl[(size_t)1 * bounds.npairs_kl + kl0];
+        sh_origin[2] = bounds.pdata_kl[(size_t)2 * bounds.npairs_kl + kl0];
     }
     __syncthreads();
 
@@ -374,12 +399,11 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
     if (!row_mask) return;
     uint32_t union_kl = sh_ctrl[1];
     uint32_t union_vkl = sh_ctrl[2];
-    bool cta_uweak = bounds.pdata_kl && bounds.pdata_ij && (sh_ctrl[3] == 0u);
+    bool cta_uweak = sh_ctrl[3] == 0u;
 
-    double ox = bounds.pdata_kl ? sh_origin[0] : 0.;
-    double oy = bounds.pdata_kl ? sh_origin[1] : 0.;
-    double oz = bounds.pdata_kl ? sh_origin[2] : 0.;
-    const double *legacy_origin = (!bounds.pdata_kl && gi) ? (gi + (ij_cta0 / 16) * 80 + (ij_cta0 % 16)) : nullptr;
+    double ox = sh_origin[0];
+    double oy = sh_origin[1];
+    double oz = sh_origin[2];
     const ffloat *dens = reinterpret_cast<const ffloat *>(dm32);
     int kl_base = bounds.pair_kl_loc[0];
 
@@ -389,11 +413,7 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
             bool valid_kl = idx_kl < bounds.npairs_kl;
             {
                 double tmp[4];
-                if (bounds.pdata_kl) {
-                    stage_single_soa(tmp, 1, bounds.pdata_kl, bounds.npairs_kl, idx_kl, ox, oy, oz, 1., cta_uweak);
-                } else {
-                    stage_single(tmp, 1, gk, idx_kl, legacy_origin, 1.);
-                }
+                cache_pair_data_mixed(tmp, 1, bounds.pdata_kl, bounds.npairs_kl, idx_kl, ox, oy, oz, 1., cta_uweak);
                 Rq2[2 * i + 0] = make_double2(tmp[0], tmp[1]);
                 Rq2[2 * i + 1] = make_double2(tmp[2], tmp[3]);
             }
@@ -424,11 +444,7 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
         double *Rp = scratch_d;
         float *dij_sh = reinterpret_cast<float *>(Rp + 4 * N);
         if (ty == 0) {
-            if (bounds.pdata_ij) {
-                stage_single_soa(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij, ox, oy, oz, PI_FAC, cta_uweak);
-            } else {
-                stage_single(Rp + tx, N, gi, task_ij, legacy_origin, PI_FAC);
-            }
+            cache_pair_data_mixed(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij, ox, oy, oz, PI_FAC, cta_uweak);
         }
         if constexpr (!reuse) {
             if (vkl_m_ti != 0u) {
@@ -677,7 +693,18 @@ void md_j_fp32_multi_kernel(MDMatrix jk, MDBoundsInfo bounds,
     }
 }
 
-// Non-FP32 ffloat fallback kernel (used only on 1:32/1:64 consumer GPUs).
+/**
+ * Handle surviving tiles excluded from the FP32 grid. Use ffloat only when the specialization
+ * supports it and both directional error tests pass, otherwise use FP64.
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     dm32       Hermite density stored as interleaved high and low FP32 words.
+ * @param[in]     wi         [ij tiles,3] Target and cumulative FP32 and ffloat source bounds.
+ * @param[in]     wk         [kl tiles,3] Same columns as wi for the kl bucket.
+ */
 template<int LIJ, int LKL, int TILEY>
 #if CUDA_VERSION >= 12040
 __global__ __maxnreg__(register_limit(LIJ, LKL, false)) static
@@ -686,8 +713,7 @@ __global__ static
 #endif
 void md_j_ffloat_fallback_kernel(MDMatrix jk, MDBoundsInfo bounds,
                           float *q_cond_ij, float *q_cond_kl,
-                          const float *dm32, const float *wi, const float *wk,
-                          const double *gi, const double *gk)
+                          const float *dm32, const float *wi, const float *wk)
 {
     setup_context();
     constexpr int M = LIJ + LKL;
@@ -746,11 +772,7 @@ void md_j_ffloat_fallback_kernel(MDMatrix jk, MDBoundsInfo bounds,
     int ij_loc = bounds.pair_ij_loc[0] + (valid_ij ? task_ij : ij0);
     for (int i = tid; i < KL; i += N * N) {
         if (active & (Mask(1) << (i / N))) {
-            if (bounds.pdata_kl) {
-                stage_pair_soa(Rq + i, KL, bounds.pdata_kl, bounds.npairs_kl, kl0 + i);
-            } else {
-                stage_pair(Rq + i, KL, kl0 + i, gk);
-            }
+            cache_pair_data(Rq + i, KL, bounds.pdata_kl, bounds.npairs_kl, kl0 + i);
             if (enable_ffloat) stage_powers(Rq + i, KL);
             if constexpr (traces && LKL == 3) {
                 if (!(ffloat_mask & (Mask(1) << (i / N)))) {
@@ -764,11 +786,7 @@ void md_j_ffloat_fallback_kernel(MDMatrix jk, MDBoundsInfo bounds,
         if constexpr (traces && LIJ == 3) {
             if (active & ~ffloat_mask) cubic_trace(tr_i + tx, jk.dm + ij_loc, N, bounds.npairs_ij);
         }
-        if (bounds.pdata_ij) {
-            stage_pair_soa(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij);
-        } else {
-            stage_pair(Rp + tx, N, task_ij, gi);
-        }
+        cache_pair_data(Rp + tx, N, bounds.pdata_ij, bounds.npairs_ij, task_ij);
         Rp[tx + 4 * N] *= PI_FAC;
         if (enable_ffloat) stage_powers(Rp + tx, N);
     }
@@ -859,6 +877,13 @@ void md_j_ffloat_fallback_kernel(MDMatrix jk, MDBoundsInfo bounds,
     reduce_ij<LIJ>(jk, bounds, Rq, vj_ij, ij0, tx, ty);
 }
 
+/**
+ * Limit the shared kl working set as the component count grows. LKL=4 always uses four batches.
+ *
+ * @param[in] lij  Sum of the two ij angular momenta.
+ * @param[in] lkl  Sum of the two kl angular momenta.
+ * @return Number of 16-pair kl tiles assigned to one FP32 block.
+ */
 static constexpr int fp32_kl_batches(int lij, int lkl)
 {
     int order = lij + lkl;
@@ -869,34 +894,54 @@ static constexpr int fp32_kl_batches(int lij, int lkl)
     return 4;
 }
 
-int md_j_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
-                  const float *wi = nullptr, const float *wk = nullptr,
-                  const double *gi = nullptr, const double *gk = nullptr);
-
+/**
+ * Launch both mixed-precision grids. Their complementary tile tests avoid building separate work
+ * lists for the two kernels. A precision passes when the target bound times the source
+ * estimate is strictly below one in both directions.
+ *
+ * @verbatim
+ * FP32 passes    supports_ffloat && ffloat passes    Kernel and arithmetic
+ * yes            any                                fp32_multi, FP32
+ * no             yes                                ffloat_fallback, ffloat
+ * no             no                                 ffloat_fallback, FP64
+ * @endverbatim
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     stream     CUDA stream for asynchronous launches.
+ * @param[in]     dm32       Hermite density stored as interleaved high and low FP32 words.
+ * @param[in]     wi         [ij tiles,3] Target and cumulative FP32 and ffloat source bounds.
+ * @param[in]     wk         [kl tiles,3] Same columns as wi for the kl bucket.
+ * @return One to tell the dispatcher that this task was submitted.
+ */
 template<int LIJ, int LKL, int TILEY>
-static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
+static int launch_md_j(MDMatrix *jk, MDBoundsInfo *bounds,
                        float *q_cond_ij, float *q_cond_kl,
-                       cudaStream_t stream_f64, cudaStream_t stream_f32,
-                       const float *dm32, const float *wi, const float *wk,
-                       const double *gi, const double *gk, bool use_ffloat)
+                       cudaStream_t stream,
+                       const float *dm32, const float *wi, const float *wk)
 {
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int kl = TILEY * N;
     constexpr int reduction = ij_reduction_width[LIJ] * N * N;
     auto threads = make_block(N, N);
-    if (use_ffloat) {
-        constexpr int cache = fp64_pair_slots<LIJ, LKL> * (kl + N);
-        constexpr int ij_trace = use_polynomial<LIJ, LKL> && LIJ == 3 ? 3 * N : 0;
-        constexpr int kl_trace = use_polynomial<LIJ, LKL> && LKL == 3 ? 3 * kl : 0;
-        constexpr int bytes = std::max(cache + ij_trace + kl_trace, reduction) * sizeof(double);
-        auto blocks = md_j_grid((bounds->npairs_ij + N - 1) / N, (bounds->npairs_kl + kl - 1) / kl);
-        LAUNCH_KERNEL((md_j_ffloat_fallback_kernel<LIJ, LKL, TILEY>), blocks, threads, bytes, stream_f64,
-                      *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, gi, gk);
-    } else {
-        md_j_unrolled(envs, jk, bounds, q_cond_ij, q_cond_kl, stream_f64, wi, wk, gi, gk);
-    }
+    // The fallback visits one ij tile and TILEY kl tiles per block.
+    // Its final ij reduction can overwrite both pair caches and traces.
+    constexpr int cache = fp64_pair_slots<LIJ, LKL> * (kl + N);
+    constexpr int ij_trace = use_polynomial<LIJ, LKL> && LIJ == 3 ? 3 * N : 0;
+    constexpr int kl_trace = use_polynomial<LIJ, LKL> && LKL == 3 ? 3 * kl : 0;
+    constexpr int bytes = std::max(cache + ij_trace + kl_trace, reduction) * sizeof(double);
+    auto fallback_blocks = md_j_grid((bounds->npairs_ij + N - 1) / N, (bounds->npairs_kl + kl - 1) / kl);
+    LAUNCH_KERNEL((md_j_ffloat_fallback_kernel<LIJ, LKL, TILEY>), fallback_blocks, threads, bytes, stream,
+                  *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk);
 
+
+    // FP32 uses its own kl batch width. Keep Dkl and padded Jkl across
+    // ij visits to amortize loads and atomic adds. Count shared memory in
+    // doubles, rounding float arrays up to whole slots. The 120 metadata
+    // slots match md_j_fp32_multi_kernel. Only ij staging and reduction
+    // share scratch space, with Dij held in registers for LIJ <= 3.
     constexpr int tile = fp32_kl_batches(LIJ, LKL);
     constexpr int width = tile * N;
     constexpr int vj_stride = (width & ~31) + 34;
@@ -908,6 +953,9 @@ static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
     constexpr int short_bytes = (persist_doubles + scratch_doubles) * sizeof(double);
     static_assert(short_bytes <= 48 * 1024, "FP32 multi-tile kernel exceeds 48KB default shared memory");
 
+    // See the FP64 launch_md_j for the 864-block parallelism target.
+    // Here the cap uses the FP32 tile count, even when fallback TILEY == 1.
+    // Without tile maxima pick_tx always returns one.
     auto pick_tx = [&](int max_t) {
         if (!bounds->q_tile_ij_max || max_t <= 1) return 1;
         int ntiles_ij = (bounds->npairs_ij + 15) >> 4;
@@ -926,19 +974,31 @@ static int launch_md_j(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
     int rt_tilex = pick_tx(max_tx);
     int bsize_ij = rt_tilex * N;
     auto blocks = md_j_grid((bounds->npairs_ij + bsize_ij - 1) / bsize_ij, (bounds->npairs_kl + width - 1) / width);
-    LAUNCH_KERNEL((md_j_fp32_multi_kernel<LIJ, LKL, tile>), blocks, threads, short_bytes, stream_f32,
-                  *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, gi, gk, rt_tilex);
+    LAUNCH_KERNEL((md_j_fp32_multi_kernel<LIJ, LKL, tile>), blocks, threads, short_bytes, stream,
+                  *jk, *bounds, q_cond_ij, q_cond_kl, dm32, wi, wk, rt_tilex);
     return 1;
 }
 
-int md_j_mixed_unrolled_ex(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
+/**
+ * Dispatch by Hermite orders. The kernels use the precision bounds to select arithmetic separately
+ * for each surviving tile pair.
+ *
+ * @param[in,out] jk         Density and Boys inputs with J accumulated into jk.vj.
+ * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
+ * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
+ * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     stream     CUDA stream for asynchronous launches.
+ * @param[in]     dm32       Hermite density stored as interleaved high and low FP32 words.
+ * @param[in]     wi         [ij tiles,3] Target and cumulative FP32 and ffloat source bounds.
+ * @param[in]     wk         [kl tiles,3] Same columns as wi for the kl bucket.
+ * @return One when a specialization was dispatched, zero to use the general kernel.
+ */
+int md_j_mixed_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl,
-                  cudaStream_t stream_f64, cudaStream_t stream_f32,
-                  const float *dm32, const float *wi, const float *wk,
-                  const double *gi, const double *gk)
+                  cudaStream_t stream,
+                  const float *dm32, const float *wi, const float *wk)
 {
-    bool use_ffloat = md_use_ffloat() != 0;
-#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(envs, jk, bounds, q_cond_ij, q_cond_kl, stream_f64, stream_f32, dm32, wi, wk, gi, gk, use_ffloat)
+#define LAUNCH(I, K, T) case I*11+K: return launch_md_j<I, K, T>(jk, bounds, q_cond_ij, q_cond_kl, stream, dm32, wi, wk)
     switch (bounds->lij*11 + bounds->lkl) {
     LAUNCH(0, 0, 30);
     LAUNCH(1, 0, 23);
@@ -970,23 +1030,27 @@ int md_j_mixed_unrolled_ex(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *boun
 #undef LAUNCH
 }
 
-int md_j_mixed_unrolled(RysIntEnvVars *envs, MDMatrix *jk, MDBoundsInfo *bounds,
-                  float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
-                  const float *dm32, const float *wi, const float *wk,
-                  const double *gi, const double *gk)
-{
-    return md_j_mixed_unrolled_ex(envs, jk, bounds, q_cond_ij, q_cond_kl,
-                                  stream, stream, dm32, wi, wk, gi, gk);
-}
-
-// tile_bounds stores q_cond, FP32 qd and ffloat qd for each tile.
-// Bound one direction of a tile by max(target) * sum(source).
-// inv_sqrt_2p scales a derivative and pair_scale splits the prefactor between pairs.
-// These bounds include the absolute Hermite terms up to combined order 9.
+/**
+ * Estimate precision costs per 16-pair tile and split density coefficients during the same read.
+ * Ignore orders above six, handled by the general kernel.
+ *
+ * Bound one direction of a tile by max(target) * sum(source). inv_sqrt_2p scales a derivative and
+ * pair_scale splits the prefactor between pairs. These bounds include the absolute Hermite terms
+ * up to combined order 9.
+ *
+ * @param[out] tile_bounds     [ntiles,3] Target maximum and FP32 and ffloat source estimates.
+ * @param[in]  envs            Sorted shell data and device pointers to basis parameters.
+ * @param[in]  pair_mapping    Shell pair ids in compact order, encoded as i*nbas+j.
+ * @param[in]  pair_loc        Cumulative Hermite counts for the orbital pairs.
+ * @param[in]  dm_xyz          FP64 density in component-major order within each pair group.
+ * @param[in]  scaled_ao_norm  Per-shell AO norm scaled for the requested J tolerance.
+ * @param[in]  pair_groups     One descriptor per order with pair and tile offsets.
+ * @param[out] dm_ffloat       Split density in dm_xyz order for groups through order six.
+ */
 __global__ static
 void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
                     const int *pair_loc, const double *dm_xyz, const double *scaled_ao_norm,
-                    const MDPairGroup *pair_groups, ffloat *dm_ffloat, double *pair_data)
+                    const MDPairGroup *pair_groups, ffloat *dm_ffloat)
 {
     setup_context();
     const MDPairGroup &group = pair_groups[blockIdx_y];
@@ -997,11 +1061,6 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
     pair_mapping += group.pair0;
     pair_loc += group.pair0;
     tile_bounds += group.tile0*3;
-    if (pair_data) {
-        pair_data += group.tile0*80;
-        cache_pair_data(pair_data + pair_idx/16*80 + pair_idx%16, 16,
-                        envs, pair_mapping, pair_idx, npairs);
-    }
     double q_cond = 0., qd = 0.;
     if (pair_idx < npairs) {
         int shell_pair = pair_mapping[pair_idx];
@@ -1117,28 +1176,50 @@ void md_j_pair_norm(double *tile_bounds, RysIntEnvVars envs, int *pair_mapping,
     }
 }
 
+/**
+ * Prepare tile bounds and split densities before choosing the arithmetic for each interaction.
+ *
+ * @param[out] tile_bounds     [ntiles,3] Target maximum and FP32 and ffloat source estimates.
+ * @param[in]  envs            Sorted shell data and device pointers to basis parameters.
+ * @param[in]  pair_mapping    Shell pair ids in compact order, encoded as i*nbas+j.
+ * @param[in]  pair_loc        Cumulative Hermite counts for the orbital pairs.
+ * @param[in]  dm_xyz          FP64 density in component-major order within each pair group.
+ * @param[in]  scaled_ao_norm  Per-shell AO norm scaled for the requested J tolerance.
+ * @param[in]  pair_groups     One descriptor per order with pair and tile offsets.
+ * @param[in]  n_groups        Number of pair group descriptors.
+ * @param[in]  max_pairs       Largest pair count among the groups, used to size the grid.
+ * @param[in]  stream          CUDA stream for asynchronous launches.
+ * @param[out] dm_ffloat       Split density in dm_xyz order for groups through order six.
+ * @return Zero on success, nonzero on a CUDA launch error.
+ */
 extern "C" int MD_j_pair_norm(double *tile_bounds, RysIntEnvVars *envs, int *pair_mapping,
                               const int *pair_loc, const double *dm_xyz, const double *scaled_ao_norm,
                               const MDPairGroup *pair_groups, int n_groups, int max_pairs,
-                              cudaStream_t stream, ffloat *dm_ffloat, double *pair_data)
+                              cudaStream_t stream, ffloat *dm_ffloat)
 {
     auto blocks = make_grid((max_pairs+255)/256, n_groups);
     auto threads = make_block(256);
     LAUNCH_KERNEL(md_j_pair_norm, blocks, threads, 0, stream,
                   tile_bounds, *envs, pair_mapping, pair_loc, dm_xyz, scaled_ao_norm,
-                  pair_groups, dm_ffloat, pair_data);
+                  pair_groups, dm_ffloat);
     return cudaGetLastError() != cudaSuccess;
 }
 
-// Inclusive prefix sum over the first N lanes. Lane i < N returns
-// x[0] + ... + x[i], so lane N-1 holds the total. All lanes must call
-// the shuffle even when only the first N results are used.
-// Example for N = 8. A dash marks an unused reduction result.
-//   input                1   2   3   4   5   6   7   8
-//   warp_prefix_cumsum   1   3   6  10  15  21  28  36
-//   reduce               36   -   -   -   -   -   -   -
-// md_j_fp32_bounds_kernel first scans tile qd values within each warp,
-// then scans the warp totals to include all preceding warps in the block.
+/**
+ * Scan the first N lanes with all lanes participating in the shuffles.
+ *
+ * For N = 8, the last participating lane holds the sum. A dash marks an unused result.
+ *
+ * @verbatim
+ *   input                1   2   3   4   5   6   7   8
+ *   warp_prefix_cumsum   1   3   6  10  15  21  28  36
+ *   reduce               36   -   -   -   -   -   -   -
+ * @endverbatim
+ *
+ * @param[in] x     Local contribution.
+ * @param[in] lane  Zero-based lane within the warp.
+ * @return Inclusive sum through this lane for lane < N.
+ */
 template<int N>
 __device__ static inline
 double warp_prefix_cumsum(double x, int lane)
@@ -1154,13 +1235,22 @@ double warp_prefix_cumsum(double x, int lane)
 
 constexpr int PRECISION_SCAN_THREADS = 256;
 
-// Inclusive block scan of both qd columns with shared synchronization.
-// Every thread calls this once per chunk. Replace its inputs with cumulative
-// sums including earlier chunks, then advance both totals for the next call.
-// Example for one qd column with four values per chunk:
-//   input       prior total    cumulative sums    new total
-//   1  2  3  4       0           1   3   6  10        10
-//   5  6  7  8      10          15  21  28  36        36
+/**
+ * Scan both error estimates in one block and carry the totals to the next chunk.
+ *
+ * For example, one column scanned in chunks of four gives the following totals.
+ *
+ * @verbatim
+ *   input       prior total    cumulative sums    new total
+ *   1  2  3  4       0           1   3   6  10        10
+ *   5  6  7  8      10          15  21  28  36        36
+ * @endverbatim
+ *
+ * @param[in,out] fp32          Squared FP32 estimate replaced by its inclusive prefix sum.
+ * @param[in,out] ffloat_qd     ffloat estimate replaced by its inclusive prefix sum.
+ * @param[in,out] fp32_total    Running sum of squared FP32 estimates across chunks.
+ * @param[in,out] ffloat_total  Running linear sum of ffloat estimates across chunks.
+ */
 __device__ static inline
 void block_cumsum(double &fp32, double &ffloat_qd, double &fp32_total, double &ffloat_total)
 {
@@ -1197,26 +1287,27 @@ void block_cumsum(double &fp32, double &ffloat_qd, double &fp32_total, double &f
     __syncthreads();
 }
 
-// For J_ij = sum_kl (ij|kl) D_kl, use the Hermite equivalents of the
-// Schwarz screening bounds. q_cond bounds the AO pair magnitude and qd
-// includes the density magnitude and the rounding error for each precision.
-//
-// bounds[ntiles][3] in original tile order, one row per 16 shell pairs:
-//   [0] q_cond scaled by the J error tolerance
-//   [1] cumulative qd for FP32
-//   [2] cumulative qd for ffloat, scaled to share column 0
-//
-// Scan both qd columns together in increasing FP32 qd order. Each prefix
-// includes the current tile and all earlier tiles. One block carries both
-// running totals across chunks and uses the final ffloat sum for column 0.
-//
-// Keep bounds linear because errors from many source tiles add to one J_ij.
-// This lets us sum qd directly and use the result without a log conversion.
-// For ij <- kl, test ij[0]*kl[1] < 1 for FP32 or ij[0]*kl[2] < 1 for ffloat.
-// The reverse direction kl <- ij must pass the same test.
+/**
+ * Assign precision thresholds in source-strength order, then store the results in the original
+ * tile order for direct lookup by both grids.
+ *
+ * Scan in increasing FP32 qd order. Each prefix includes the current source tile. Column 1
+ * estimates independent FP32 errors by their root sum of squares. Column 2 sums ffloat errors
+ * linearly and scales the sum by 0.10/0.70 so both tests can use column 0.
+ *
+ * Reserve 20% of the J tolerance for screening. The FP32 share starts at 10% and gains any unused
+ * part of the 70% ffloat share. Column 0 divides the tolerance-normalized target bound by this
+ * adjusted FP32 share. For each precision the target times the corresponding source column must be
+ * below one in both directions.
+ *
+ * @param[out] bounds           [ntiles,3] Scaled target and two cumulative source estimates.
+ * @param[in]  tile_bounds      [ntiles,3] Target bound and FP32 and ffloat source estimates.
+ * @param[in]  sorted_tile_ids  Tile indices sorted by increasing FP32 source estimate.
+ * @param[in]  ntiles           Number of 16-pair tiles in eligible groups.
+ */
 __global__ static
 void md_j_fp32_bounds_kernel(float *bounds, const double *tile_bounds,
-                             const int64_t *sorted_tile_ids, int ntiles, int use_ffloat)
+                             const int64_t *sorted_tile_ids, int ntiles)
 {
     setup_context();
     // Target q_cond already includes 1/j_tol. Express tolerances as
@@ -1236,36 +1327,43 @@ void md_j_fp32_bounds_kernel(float *bounds, const double *tile_bounds,
             offset = 3*sorted_tile_ids[pos];
             double v32 = tile_bounds[offset+1];
             fp32 = isfinite(v32) ? (fmin(v32, 1e40) * fmin(v32, 1e40)) : INFINITY;
-            ffloat_qd = use_ffloat ? tile_bounds[offset+2] : 0.;
+            ffloat_qd = tile_bounds[offset+2];
         }
         block_cumsum(fp32, ffloat_qd, fp32_total, ffloat_total);
         if (pos < ntiles) {
             // Statistical (RMS) accumulation across independent source tiles;
             // exact for single-tile cases while avoiding coherent O(N) blowup.
             bounds[offset+1] = float(sqrt(fp32));
-            bounds[offset+2] = use_ffloat ? float(ffloat_qd * (fp32_tol / ffloat_tol)) : INFINITY;
+            bounds[offset+2] = float(ffloat_qd * (fp32_tol / ffloat_tol));
         }
     }
 
-    // If ffloat is disabled (1:2 FP64:FP32 datacenter GPUs), assign the full
-    // roundoff budget (0.80 * j_tol) to plain FP32 and fall back directly to FP64.
+    // Add any unused ffloat tolerance to the FP32 budget.
     for (int tile = threadIdx_x; tile < ntiles; tile += PRECISION_SCAN_THREADS) {
         double target_q_cond = tile_bounds[3*tile];
-        double adjusted_fp32_tol = roundoff_tol;
-        if (use_ffloat) {
-            double ffloat_error = target_q_cond * ffloat_total;
-            adjusted_fp32_tol = roundoff_tol - fmin(ffloat_tol, ffloat_error);
-        }
+        double ffloat_error = target_q_cond * ffloat_total;
+        double adjusted_fp32_tol = roundoff_tol - fmin(ffloat_tol, ffloat_error);
         bounds[3*tile] = target_q_cond / adjusted_fp32_tol;
     }
 }
 
+/**
+ * Convert per-tile error estimates to the three factors used in the two directional precision
+ * tests.
+ *
+ * @param[out] out              [count,3] Precision factors in original tile order.
+ * @param[in]  tile_bounds      [count,3] FP64 estimates from MD_j_pair_norm.
+ * @param[in]  sorted_tile_ids  Tile indices sorted by increasing FP32 source estimate.
+ * @param[in]  count            Number of tiles in the scan.
+ * @param[in]  stream           CUDA stream for asynchronous launches.
+ * @return Zero on success, nonzero on a CUDA launch error.
+ */
 extern "C" int MD_j_precision_bounds(float *out, const double *tile_bounds,
                                      const int64_t *sorted_tile_ids, int count, cudaStream_t stream)
 {
     auto blocks = make_grid(1);
     auto threads = make_block(PRECISION_SCAN_THREADS);
     LAUNCH_KERNEL(md_j_fp32_bounds_kernel, blocks, threads, 0, stream,
-                  out, tile_bounds, sorted_tile_ids, count, md_use_ffloat());
+                  out, tile_bounds, sorted_tile_ids, count);
     return cudaGetLastError() != cudaSuccess;
 }

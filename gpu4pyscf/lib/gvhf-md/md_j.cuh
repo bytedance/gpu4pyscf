@@ -47,7 +47,7 @@ typedef unsigned int lane_mask_t;
 //
 // MD_J_QD_ALIGN
 //   Alignment unit (in elements) for the per-power-of-two strata of
-//   the qd_*_max pyramid in qd_offset_for_threads(). Set to the warp
+//   the qd_*_max pyramid in tile_maxima_offset(). Set to the warp
 //   width assumed by the kernels that consume qd_*_max so the strided
 //   accesses are warp-/cache-line-friendly. `warpSize` is a
 //   device-only built-in; this host-side constant mirrors it.
@@ -62,7 +62,7 @@ typedef unsigned int lane_mask_t;
 #define MD_J_QD_ALIGN     32
 #endif
 
-// One row of _VHFOpt._qd_groups, stored as six int32 values per shell group.
+// One row of out_pair_groups per compacted Hermite order.
 struct MDPairGroup {
     int pair0, qd0, count, tile0, li, lj;
 };
@@ -90,8 +90,8 @@ typedef struct {
     float cutoff; // cutoff to screening schwarz estimation q_ij+q_kl
     const float *q_tile_ij_max; // optional per-tile max of q_cond (2D binned order)
     const float *q_tile_kl_max;
-    const double *pdata_ij;     // optional precomputed SoA [5, npairs_ij] geometry
-    const double *pdata_kl;     // optional precomputed SoA [5, npairs_kl] geometry
+    const double *pdata_ij;     // SoA [5, npairs_ij] geometry
+    const double *pdata_kl;     // SoA [5, npairs_kl] geometry
 } MDBoundsInfo;
 
 // CUDA limits grid.y to 65535. Spread longer lists across grid.z.
@@ -110,37 +110,22 @@ __device__ static inline bool ffloat_coeff_in_range(double x)
     return hi-low < ((96+12) << 20) || (hi | __double2loint(x)) == 0;
 }
 
-// Cache the product center, 1/(ai+aj) and 1/(ai+aj)^(3/2).
-__device__ static inline void cache_pair_data(double *cache, int stride, RysIntEnvVars envs,
-                                 int *pairs, int task, int npairs)
+// Load one pair from the bucket's [5, npairs] array. Padded lanes have zero weight.
+__device__ static inline void cache_pair_data(double *out, int stride, const double *pdata,
+                                              int npairs, int i, double pad = 2e5)
 {
-    if (task >= npairs) {
-        cache[0] = cache[stride] = cache[2*stride] = 2e5;
-        cache[3*stride] = 1.;
-        cache[4*stride] = 0.; // zero prefactor for padded lanes
+    if (i >= npairs) {
+        out[0] = out[stride] = out[2*stride] = pad;
+        out[3*stride] = 1.;
+        out[4*stride] = 0.;
         return;
     }
-    int ij = pairs[task];
-    int *bi = envs.bas + (ij / envs.nbas) * BAS_SLOTS;
-    int *bj = envs.bas + (ij % envs.nbas) * BAS_SLOTS;
-    double ai = envs.env[bi[PTR_EXP]];
-    double aj = envs.env[bj[PTR_EXP]];
-    double *ri = envs.env + bi[PTR_BAS_COORD];
-    double *rj = envs.env + bj[PTR_BAS_COORD];
-    double p = rsqrt(ai + aj);
-    double p2 = p * p;
-    double weight = aj * p2;
 #pragma unroll
-    for (int d = 0; d < 3; ++d) {
-        cache[d*stride] = ri[d] + weight * (rj[d] - ri[d]);
-    }
-    cache[3*stride] = p2;
-    cache[4*stride] = p2 * p;
+    for (int j = 0; j < 5; ++j) out[j*stride] = pdata[(size_t)j * npairs + i];
 }
 
 int offset_for_Rt2_idx(int lij, int lkl);
-int qd_offset_for_threads(int npairs, int threads);
-int md_use_ffloat();
+int tile_maxima_offset(int npairs, int threads);
 
 #ifdef USE_SYCL
 #include "md_indices.cu"

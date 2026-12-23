@@ -30,12 +30,6 @@ from gpu4pyscf.scf.j_engine import (
 
 THREADS = 128
 
-_HAS_FAST_3C2E = hasattr(libvhf_md, 'MD_contract_int3c2e_auxvec_fast')
-if _HAS_FAST_3C2E:
-    libvhf_md.MD_3c2e_use_ffloat.restype = ctypes.c_int
-    libvhf_md.MD_contract_int3c2e_auxvec_fast.restype = ctypes.c_int
-    libvhf_md.MD_contract_int3c2e_dm_fast.restype = ctypes.c_int
-
 def _sort_aux_by_atom(auxmol):
     """Within each (lk, ctr == 1) block of a decontracted SortedGTO, group shells
     by (atom_id, -exp) so same-atom shells are contiguous for O(1) far-field
@@ -213,12 +207,14 @@ class Int3c2eOpt:
         # size of the pair list even when every atom has a different basis.
         u, iu = np.unique(geom[3], return_inverse=True)
         v, iv = np.unique(aux[:,3], return_inverse=True)
-        # Gate ffloat on GPUs where native FP64 is faster than FP32-pair ffloat (e.g. A100/H100).
-        use_ffloat = bool(libvhf_md.MD_3c2e_use_ffloat()) if _HAS_FAST_3C2E else True
+        # The minimum product bounds the prefactor from below. It also
+        # gives u+v >= 2*sqrt(u*v) >= 2^-15, hence theta <= 2^15.
+        # For a common single center all Boys arguments vanish. Rounding
+        # errors can add coherently across the contracted primitives.
         one_center = (mol.natm == auxmol.natm == 1 and
                       np.array_equal(mol.atom_coord(0), auxmol.atom_coord(0)))
         self._mixed_eligible = bool(
-            use_ffloat and not one_center and u.size and u[0]*v[0] >= 2.**-32 and
+            not one_center and u.size and u[0]*v[0] >= 2.**-32 and
             max(u[-1], v[-1]) < 2.**8)
 
         simple_aux = bool(aux_lmax <= 4 and auxmol.uniq_l_ctr[:,1].max() == 1)
@@ -295,15 +291,12 @@ class Int3c2eOpt:
         self._dm_ksh_offsets = asarray(dm_ksh_offsets)
         self._ao_data = None
 
-        # Build fast non-RDC M < 10 omega == 0 metadata (atom-grouped aux + LPT tasks)
         self._build_fast_3c2e(
             mol, auxmol, _bas_cpu, _env_cpu, aux,
             aux_pair_chunks, aux_pair_offsets_cpu, ksh_offsets, dm_ksh_offsets)
 
-        # Only allocate _theta_cache when fallback or omega != 0 or ffloat needs it
-        need_theta = bool(
-            not _HAS_FAST_3C2E or mol.omega != 0 or self._mixed_eligible or
-            self._fb_dm_runs or self._fb_aux_runs)
+        # Only the general kernels use the exponent cache.
+        need_theta = not self._fast_ready or self._mixed_eligible or bool(self._fallback)
         if need_theta and len(u) * len(v) <= 8 * (len(i) + len(aux)):
             self._theta_map = asarray(np.r_[iu, iv*len(u)], dtype=np.int32)
             # Store theta and the matching geometric prefactor together.
@@ -319,9 +312,8 @@ class Int3c2eOpt:
                          aux_pair_chunks, aux_pair_offsets_cpu,
                          ksh_offsets, dm_ksh_offsets):
         self._fast_ready = False
-        self._fb_dm_runs = []
-        self._fb_aux_runs = []
-        if not _HAS_FAST_3C2E or BACKEND != 'cuda':
+        self._fallback = []
+        if BACKEND != 'cuda':
             return
 
         bas_aux = _bas_cpu[mol.nbas:]
@@ -333,12 +325,13 @@ class Int3c2eOpt:
         aux_ao_off = np.ascontiguousarray(auxmol.p_ao_loc[:-1], dtype=np.int32)
 
         # Group ctr == 1 aux shells (lk <= 4) into contiguous same-atom records.
-        # Split an atom if it has more shells than STAGE_SHELLS or DM MAX_S.
         atom_xyzm = []
         atom_srange = []
         kbatches = []
         # Map each aux block index -> (lk, ctr, s0, s1, atom0, n_atoms, kb0, n_kb)
         aux_blocks = []
+        # Each atom record must fit STAGE_SHELLS in md_3c2e_auxvec_f64_kernel.
+        stage_shells = (192, 144, 96, 32, 32)
         dm_batch_s = (8, 6, 1, 1, 1)
 
         s0 = 0
@@ -354,18 +347,19 @@ class Int3c2eOpt:
                 starts = np.flatnonzero(np.r_[True, np.diff(ptr) != 0])
                 ends = np.r_[starts[1:], n]
                 bstep = dm_batch_s[lk]
+                capacity = stage_shells[lk]
                 for st, en in zip(starts, ends):
-                    gs0 = s0 + int(st)
-                    gs1 = s0 + int(en)
-                    qx, qy, qz = aux[gs0, 0], aux[gs0, 1], aux[gs0, 2]
-                    vmax = float(aux[gs0:gs1, 3].max())
-                    a_id = len(atom_xyzm)
-                    atom_xyzm.append((qx, qy, qz, vmax))
-                    atom_srange.append((gs0, gs1))
-                    # DM kbatches: same-atom shell runs of length <= bstep (zero inner-loop syncs!)
-                    for bs0 in range(gs0, gs1, bstep):
-                        bs1 = min(bs0 + bstep, gs1)
-                        kbatches.append((a_id, bs0, bs1, 0))
+                    end = s0 + int(en)
+                    for gs0 in range(s0 + int(st), end, capacity):
+                        gs1 = min(gs0 + capacity, end)
+                        qx, qy, qz = aux[gs0, :3]
+                        vmax = float(aux[gs0:gs1, 3].max())
+                        a_id = len(atom_xyzm)
+                        atom_xyzm.append((qx, qy, qz, vmax))
+                        atom_srange.append((gs0, gs1))
+                        for bs0 in range(gs0, gs1, bstep):
+                            bs1 = min(bs0 + bstep, gs1)
+                            kbatches.append((a_id, bs0, bs1, 0))
                 n_atoms = len(atom_xyzm) - atom0
                 n_kb = len(kbatches) - kb0
                 aux_blocks.append((lk, ctr, s0, s1, atom0, n_atoms, kb0, n_kb))
@@ -373,58 +367,46 @@ class Int3c2eOpt:
                 aux_blocks.append((lk, ctr, s0, s1, 0, 0, 0, 0))
             s0 = s1
 
-        # Build 128-pair tiles for auxvec matching _aux_pair_offsets chunks
+        # Both directions cover the same shell groups. Only auxvec splits
+        # orbital pairs into chunks, each of which can span multiple tiles.
         pair_tiles = []
-        group_tile_ranges = []
-        chunk_idx = 0
-        offsets = self.shl_pair_offsets
-        pair_loc = self.pair_loc
-        pair_groups = list(self.bas_pair_cache.keys())
-        group_chunk_ranges = []
-        for g_idx, ((li, lj), p0, p1) in enumerate(zip(pair_groups, offsets[:-1], offsets[1:])):
-            n_chunks = len(aux_pair_chunks[g_idx])
-            c0 = chunk_idx
-            c1 = chunk_idx + n_chunks
-            group_chunk_ranges.append((c0, c1))
-            t0 = len(pair_tiles)
-            for ci in range(c0, c1):
-                cp0 = int(aux_pair_offsets_cpu[ci])
-                cp1 = int(aux_pair_offsets_cpu[ci + 1])
-                cloc0 = int(pair_loc[cp0])
-                for sub in range(0, cp1 - cp0, THREADS):
-                    pair_tiles.append((cp0, cp1, cloc0, sub))
-            group_tile_ranges.append((t0, len(pair_tiles) - t0))
-            chunk_idx = c1
-
-        # Classify every (pair_group, aux_block) into fast M < 10 vs fallback
         fast_aux_tasks = []
         fast_dm_tasks = []
-        fb_aux_by_k = {}
-        fb_dm_by_k = {}
-        for g_idx, ((li, lj), p0, p1) in enumerate(zip(pair_groups, offsets[:-1], offsets[1:])):
-            lij = int(li + lj)
-            npairs = int(p1 - p0)
-            if npairs == 0:
+        fallback = {}
+        offsets = self.shl_pair_offsets
+        c1 = 0
+        for g, (li, lj) in enumerate(self.bas_pair_cache):
+            p0, p1 = offsets[g:g + 2]
+            c0, c1 = c1, c1 + len(aux_pair_chunks[g])
+            if p0 == p1:
                 continue
-            loc0 = int(pair_loc[p0])
-            t0, n_tiles = group_tile_ranges[g_idx]
-            nf_ij = (lij + 1) * (lij + 2) * (lij + 3) // 6
-            for k_idx, (lk, ctr, ks0, ks1, atom0, n_atoms, kb0, n_kb) in enumerate(aux_blocks):
-                ns = ks1 - ks0
-                if ns == 0:
+            t0 = len(pair_tiles)
+            for ci in range(c0, c1):
+                a, b = aux_pair_offsets_cpu[ci:ci + 2]
+                for sub in range(0, b - a, THREADS):
+                    pair_tiles.append((a, b, self.pair_loc[a], sub))
+            n_tiles = len(pair_tiles) - t0
+            lij = int(li + lj)
+            for lk, ctr, ks0, ks1, atom0, n_atoms, kb0, n_kb in aux_blocks:
+                if ks0 == ks1:
                     continue
-                if ctr == 1 and lij <= 6 and lk <= 4 and (lij + lk) < 10:
-                    nf_k = (lk + 1) * (lk + 2) * (lk + 3) // 6
-                    work = npairs * ns * nf_ij * nf_k
-                    fast_aux_tasks.append((work, (lij, lk, t0, n_tiles, atom0, n_atoms)))
-                    fast_dm_tasks.append((work, (lij, lk, int(p0), int(p1), loc0, kb0, n_kb)))
+                if ctr == 1 and lij <= 6 and lk <= 4 and lij + lk < 10:
+                    fast_aux_tasks.append((lij, lk, t0, n_tiles, atom0, n_atoms))
+                    fast_dm_tasks.append((lij, lk, p0, p1, self.pair_loc[p0], kb0, n_kb))
                 else:
-                    fb_aux_by_k.setdefault(k_idx, []).append(g_idx)
-                    fb_dm_by_k.setdefault(k_idx, []).append(g_idx)
+                    fallback.setdefault((ks0, ks1), []).append((g, c0, c1))
 
-        # LPT sort: heaviest (LIJ, LK) tasks first across the 4-stream pool
-        fast_aux_tasks.sort(key=lambda x: -x[0])
-        fast_dm_tasks.sort(key=lambda x: -x[0])
+        # Keep views of the existing device offsets for each fallback launch.
+        for (ks0, ks1), groups in fallback.items():
+            shells = (mol.nbas + ks0, mol.nbas + ks1)
+            i, j = np.searchsorted(dm_ksh_offsets, shells)
+            dm_k = self._dm_ksh_offsets[i:j + 1]
+            i, j = np.searchsorted(ksh_offsets, shells)
+            aux_k = self._ksh_offsets[i:j + 1]
+            for g, c0, c1 in groups:
+                dm_pairs = self._pair_data[1][g:g + 2]
+                aux_pairs = self._aux_pair_offsets[c0:c1 + 1]
+                self._fallback.append(((dm_pairs, dm_k), (aux_pairs, aux_k)))
 
         self._fast_atom_xyzm = asarray(
             np.asarray(atom_xyzm, dtype=np.float64).reshape(-1, 4))
@@ -438,30 +420,9 @@ class Int3c2eOpt:
         self._fast_kbatches = asarray(
             np.asarray(kbatches, dtype=np.int32).reshape(-1, 4))
         self._fast_aux_tasks = np.ascontiguousarray(
-            [t for _, t in fast_aux_tasks], dtype=np.int32).reshape(-1, 6)
+            fast_aux_tasks, dtype=np.int32).reshape(-1, 6)
         self._fast_dm_tasks = np.ascontiguousarray(
-            [t for _, t in fast_dm_tasks], dtype=np.int32).reshape(-1, 7)
-
-        # Build minimal fallback offset slices ONLY for uncovered (M >= 10 / ctr > 1 / LK >= 5) pairs
-        for k_idx, g_list in fb_dm_by_k.items():
-            _, _, ks0, ks1, _, _, _, _ = aux_blocks[k_idx]
-            kb_lo = int(np.searchsorted(dm_ksh_offsets, mol.nbas + ks0))
-            kb_hi = int(np.searchsorted(dm_ksh_offsets, mol.nbas + ks1))
-            k_slice = asarray(dm_ksh_offsets[kb_lo:kb_hi + 1])
-            # Group contiguous g_idx into minimal fallback launches
-            for g in g_list:
-                p_slice = asarray(offsets[g:g + 2])
-                self._fb_dm_runs.append((p_slice, k_slice))
-
-        for k_idx, g_list in fb_aux_by_k.items():
-            _, _, ks0, ks1, _, _, _, _ = aux_blocks[k_idx]
-            kb_lo = int(np.searchsorted(ksh_offsets, mol.nbas + ks0))
-            kb_hi = int(np.searchsorted(ksh_offsets, mol.nbas + ks1))
-            k_slice = asarray(ksh_offsets[kb_lo:kb_hi + 1])
-            for g in g_list:
-                c0, c1 = group_chunk_ranges[g]
-                p_slice = asarray(aux_pair_offsets_cpu[c0:c1 + 1])
-                self._fb_aux_runs.append((p_slice, k_slice))
+            fast_dm_tasks, dtype=np.int32).reshape(-1, 7)
 
         self._fast_ready = True
 
@@ -514,18 +475,21 @@ class Int3c2eOpt:
             dm = transpose_sum(dm)
             dm *= .5
 
+        omega = mol.omega
+        assert omega == 0
+
         nsp_lookup, shm_size = self._dm_scheme
-        if self._simple_aux and mol.omega == 0:
+        if self._simple_aux:
             shm_size = self._dm_shm_simple
         shl_pair_idx, pair_ij_offsets, pair_loc = self._pair_data
         sp_blocks = len(pair_ij_offsets) - 1
         log.debug1('sp_blocks = %d, shm_size = %d B', sp_blocks, shm_size)
 
         dm_xyz_size = int(self.pair_loc[-1])
-        omega = mol.omega
+
         if mixed_precision is None:
             mixed_precision = __config__.mixed_precision
-        mixed = bool(mixed_precision and n_dm == 1 and omega == 0 and self._mixed_eligible)
+        mixed = bool(mixed_precision and n_dm == 1 and self._mixed_eligible)
         # The optional ffloat copy starts one FP64 row after the coefficients.
         dm_xyz = cp.empty((2 if mixed else 1, dm_xyz_size))
         boys = _get_boys_table()
@@ -534,12 +498,11 @@ class Int3c2eOpt:
         vj_aux = cp.zeros((n_dm, naux))
         dm_ksh = self._dm_ksh_offsets
         theta_map_ptr = ctypes.c_void_p(self._theta_map.data.ptr if self._theta_map.size else 0)
-        use_fast = bool(self._fast_ready and omega == 0 and not mixed)
+        use_fast = bool(self._fast_ready and not mixed)
         for i_dm in range(n_dm):
             _Et_dot_dm(dm_xyz, dm[i_dm], int3c2e_envs, shl_pair_idx, pair_loc,
                        self._low_pairs, pair_ij_offsets, mixed=mixed)
             if use_fast:
-                assert omega == 0
                 ntasks = len(self._fast_dm_tasks)
                 if ntasks > 0:
                     err = libvhf_md.MD_contract_int3c2e_dm_fast(
@@ -559,7 +522,7 @@ class Int3c2eOpt:
                         ctypes.c_void_p(stream.ptr))
                     if err != 0:
                         raise RuntimeError('MD_contract_int3c2e_dm_fast kernel failed')
-                for p_slice, k_slice in self._fb_dm_runs:
+                for (p_slice, k_slice), _ in self._fallback:
                     err = libvhf_md.contract_int3c2e_dm(
                         ctypes.cast(vj_aux[i_dm].data.ptr, ctypes.c_void_p),
                         ctypes.cast(dm_xyz.data.ptr, ctypes.c_void_p),
@@ -599,7 +562,7 @@ class Int3c2eOpt:
                     ctypes.c_void_p(self._theta_cache.data.ptr),
                     ctypes.c_double(omega), boys, ctypes.c_int(mixed),
                     ctypes.c_int(_spherical), ctypes.c_int(dm_xyz_size),
-                    ctypes.c_int(self._short_blocks if omega == 0 else 0),
+                    ctypes.c_int(self._short_blocks),
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('contract_int3c2e_dm kernel failed')
@@ -623,11 +586,12 @@ class Int3c2eOpt:
         n_dm = len(auxvec)
 
         omega = mol.omega
+        assert omega == 0
         if mixed_precision is None:
             mixed_precision = __config__.mixed_precision
-        mixed = bool(mixed_precision and n_dm == 1 and omega == 0 and self._mixed_eligible)
+        mixed = bool(mixed_precision and n_dm == 1 and self._mixed_eligible)
         nsp_lookup, shm_size = self._auxvec_scheme
-        if self._simple_aux and omega == 0:
+        if self._simple_aux:
             shm_size = self._aux_shm_simple
         shl_pair_idx, _, pair_loc = self._pair_data
         pair_ij_offsets = self._mixed_pair_offsets if mixed else self._aux_pair_offsets
@@ -649,7 +613,7 @@ class Int3c2eOpt:
         aux_loc = self._aux_loc
         aux_xyz_loc = self._aux_xyz_loc
         stream = cp.cuda.get_current_stream()
-        use_fast = bool(self._fast_ready and omega == 0 and not mixed)
+        use_fast = bool(self._fast_ready and not mixed)
         theta_map_ptr = ctypes.c_void_p(self._theta_map.data.ptr if self._theta_map.size else 0)
         for i_dm in range(n_dm):
             err = libvhf_md.aux_to_Rt(
@@ -665,7 +629,6 @@ class Int3c2eOpt:
             if err:
                 raise RuntimeError('aux_to_Rt kernel failed')
             if use_fast:
-                assert omega == 0
                 ntasks = len(self._fast_aux_tasks)
                 if ntasks > 0:
                     err = libvhf_md.MD_contract_int3c2e_auxvec_fast(
@@ -685,7 +648,7 @@ class Int3c2eOpt:
                         ctypes.c_void_p(stream.ptr))
                     if err != 0:
                         raise RuntimeError('MD_contract_int3c2e_auxvec_fast kernel failed')
-                for p_slice, k_slice in self._fb_aux_runs:
+                for _, (p_slice, k_slice) in self._fallback:
                     err = libvhf_md.contract_int3c2e_auxvec(
                         ctypes.cast(vj_xyz[i_dm].data.ptr, ctypes.c_void_p),
                         ctypes.cast(aux_xyz.data.ptr, ctypes.c_void_p),
@@ -727,7 +690,7 @@ class Int3c2eOpt:
                     ctypes.c_void_p(self._theta_cache.data.ptr),
                     ctypes.c_double(omega), boys, ctypes.c_int(mixed), ctypes.c_int(_spherical),
                     ctypes.c_int(self._aux_xyz_size),
-                    ctypes.c_int(self._aux_short if omega == 0 else 0),
+                    ctypes.c_int(self._aux_short),
                     ctypes.c_void_p(stream.ptr))
                 if err != 0:
                     raise RuntimeError('contract_int3c2e_auxvec kernel failed')
@@ -784,7 +747,7 @@ def _int3c2e_auxvec_scheme(lmax=LMAX, aux_lmax=L_AUX_MAX):
 
     words = (nsp_per_block * unit)[:2*lmax+1, :aux_lmax+1]
     shm_size = int((words.max() + nf3k) * 8)
-    # try_small handles pair orders through 4, plus (5,0), (5,1) and (6,0).
+    # try_contract_low_order handles pair orders through 4, plus (5,0), (5,1) and (6,0).
     general = (li[:,None] >= 5) & (order >= 7)
     general_words = words[general[:2*lmax+1, :aux_lmax+1]]
     shm_simple = int((general_words.max() + nf3k) * 8) if general_words.size else 0

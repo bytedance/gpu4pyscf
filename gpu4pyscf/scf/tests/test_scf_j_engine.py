@@ -84,6 +84,10 @@ def test_j_mixed_precision():
     with lib.temporary_env(__config__, mixed_precision=True):
         cp.testing.assert_array_equal(mf.get_j(mol, dm, mixed_precision=False), full)
         cp.testing.assert_array_equal(mf.get_j(mol, dm), mixed)
+        batch = cp.stack((dm, -dm))
+        cp.testing.assert_array_equal(mf.get_j(mol, batch), cp.stack((mixed, -mixed)))
+        cp.testing.assert_array_equal(mf.get_j(mol, batch, mixed_precision=False),
+                                      cp.stack((full, -full)))
     assert abs(full - ref).max() < 1e-19
     assert abs(mixed - full).max() < 1e-11
 
@@ -92,7 +96,6 @@ def test_j_optimizer_reset():
     opt = j_engine._VHFOpt(mol, direct_scf_tol=1e-14)
 
     def check(mol):
-        # The multi-density path uses the original AO and Hermite transforms.
         a = np.random.default_rng(42).uniform(-.1, .1, (mol.nao, mol.nao))
         dm = cp.asarray(a + a.T)
         vj = j_engine.get_j(mol, dm, vhfopt=opt, mixed_precision=True)
