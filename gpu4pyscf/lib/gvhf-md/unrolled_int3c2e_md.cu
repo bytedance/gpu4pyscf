@@ -30,10 +30,8 @@
 // For a distant s or p batch the density kernel reduces a common far-field sum
 // before applying shell weights. The reverse kernel can first combine source weights.
 //
-// contract_int3c2e.cu handles mixed precision, other backends and remaining FP64
-// tasks. Its contract_dm_s_batch and contract_dm_p_batch cover LIJ <= 4, including
-// single-shell batches. They share moments within a center but accumulate separate
-// shell outputs in the pair loop. See try_contract_low_order for the full dispatch.
+// unrolled_int3c2e_md_mixed.cu owns mixed-precision batches. The general
+// recurrence in contract_int3c2e.cuh covers the remaining FP64 and mixed tasks.
 //
 // Factor the weights out of the recurrence. An orbital pair contributes 2*pi^(5/2)*u^(3/2)
 // with u = 1/(ai+aj), and an auxiliary shell contributes v^(3/2) with v = 1/ak.

@@ -1,6 +1,6 @@
 set(GPU_SRCS
   md_contract_j.cu unrolled_md_j.cu unrolled_md_j_sep.cu unrolled_md_j_mixed.cu
-  unrolled_int3c2e_md.cu
+  unrolled_int3c2e_md.cu unrolled_int3c2e_md_mixed.cu
   md_j_driver.cu md_pairdata.c
   contract_int3c2e.cu
   pbc_md_contract_j.cu
