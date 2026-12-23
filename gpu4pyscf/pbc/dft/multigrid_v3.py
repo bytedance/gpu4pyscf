@@ -215,6 +215,7 @@ def _eval_density_v2(ni, dm_sc, kpts=None, with_tau=False):
         kern = libmgrid.evaluate_tau_v2
         work1 = cp.empty_like(rhoG)
     mg_envs = ni.mg_envs
+    dm_shl_l1 = _compute_dm_shl_l1(ni, dm_sc)
 
     fft_buckets = ni.fft_buckets or []
     stream = cp.cuda.get_current_stream()
@@ -243,6 +244,7 @@ def _eval_density_v2(ni, dm_sc, kpts=None, with_tau=False):
                 ctypes.cast(rhoR.data.ptr, ctypes.c_void_p),
                 ctypes.cast(tauR.data.ptr, ctypes.c_void_p),
                 ctypes.cast(dm_sc.data.ptr, ctypes.c_void_p),
+                ctypes.cast(dm_shl_l1.data.ptr, ctypes.c_void_p),
                 ctypes.byref(mg_envs),
                 dxyz_dabc.ctypes,
                 ctypes.c_int(li), ctypes.c_int(lj),
@@ -263,6 +265,20 @@ def _eval_density_v2(ni, dm_sc, kpts=None, with_tau=False):
             _inv_take_fft_submesh(tauG, fft_in_place(tauR).reshape(mesh), mesh)
 
     return rhoG, tauG
+
+def _compute_dm_shl_l1(ni, dm_sc):
+    mg_envs = ni.mg_envs
+    n_blocks = mg_envs.bvk_ncells * mg_envs.nbas * mg_envs.nbas
+    dm_shl_l1 = cp.empty(n_blocks, dtype=np.float32)
+    stream = cp.cuda.get_current_stream()
+    err = libmgrid.mg_compute_dm_shl_l1(
+        ctypes.cast(dm_shl_l1.data.ptr, ctypes.c_void_p),
+        ctypes.cast(dm_sc.data.ptr, ctypes.c_void_p),
+        ctypes.byref(mg_envs),
+        ctypes.c_void_p(stream.ptr))
+    if err != 0:
+        raise RuntimeError('mg_compute_dm_shl_l1 failed')
+    return dm_shl_l1
 
 # An alternative implementation, based on multigrid_v2
 # This version is slower than _eval_density in most scenarios
@@ -529,6 +545,7 @@ def _eval_gradients(ni, dm_sc, vxcG, fft_buckets, work=None):
     weight = 1.
 
     mg_envs = ni.mg_envs
+    dm_shl_l1 = _compute_dm_shl_l1(ni, dm_sc)
 
     stream = cp.cuda.get_current_stream()
     for bucket in fft_buckets:
@@ -554,6 +571,7 @@ def _eval_gradients(ni, dm_sc, vxcG, fft_buckets, work=None):
                 ctypes.cast(grad_sigma[:-3].data.ptr, ctypes.c_void_p),
                 ctypes.cast(grad_sigma[-3:].data.ptr, ctypes.c_void_p),
                 ctypes.cast(dm_sc.data.ptr, ctypes.c_void_p),
+                ctypes.cast(dm_shl_l1.data.ptr, ctypes.c_void_p),
                 ctypes.cast(sub_vrhoR.data.ptr, ctypes.c_void_p),
                 ctypes.cast(sub_vtauR.data.ptr, ctypes.c_void_p),
                 ctypes.byref(mg_envs),

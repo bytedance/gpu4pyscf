@@ -145,6 +145,40 @@ void clip_mid_axis_range(int &range_eff_start, int &range_eff_stop, bool lane_ac
     }
 }
 
+// Tighten inclusive grid bounds [a_start..c_stop] to the reciprocal-projected
+// bounding box of the Gaussian sphere with exponent cutoff e_cutoff > theta_rr.
+__device__ __forceinline__
+void tighten_pair_abc_bounds(int &a_start, int &a_stop,
+                             int &b_start, int &b_stop,
+                             int &c_start, int &c_stop,
+                             double xij, double yij, double zij,
+                             double aij, double theta_rr, float e_cutoff,
+                             int mesh_a, int mesh_b, int mesh_c)
+{
+    double r_cut = sqrt(((double)e_cutoff - theta_rr) / aij) + 1e-3;
+    double b00 = c_reciprocal_lattice_vectors[0];
+    double b01 = c_reciprocal_lattice_vectors[1];
+    double b02 = c_reciprocal_lattice_vectors[2];
+    double b10 = c_reciprocal_lattice_vectors[3];
+    double b11 = c_reciprocal_lattice_vectors[4];
+    double b12 = c_reciprocal_lattice_vectors[5];
+    double b20 = c_reciprocal_lattice_vectors[6];
+    double b21 = c_reciprocal_lattice_vectors[7];
+    double b22 = c_reciprocal_lattice_vectors[8];
+    double xp_f = xij * b00 + yij * b01 + zij * b02;
+    double yp_f = xij * b10 + yij * b11 + zij * b12;
+    double zp_f = xij * b20 + yij * b21 + zij * b22;
+    double rx_f = r_cut * sqrt(b00*b00 + b01*b01 + b02*b02);
+    double ry_f = r_cut * sqrt(b10*b10 + b11*b11 + b12*b12);
+    double rz_f = r_cut * sqrt(b20*b20 + b21*b21 + b22*b22);
+    a_start = max(a_start, (int)ceil((xp_f - rx_f) * mesh_a));
+    a_stop  = min(a_stop,  (int)floor((xp_f + rx_f) * mesh_a));
+    b_start = max(b_start, (int)ceil((yp_f - ry_f) * mesh_b));
+    b_stop  = min(b_stop,  (int)floor((yp_f + ry_f) * mesh_b));
+    c_start = max(c_start, (int)ceil((zp_f - rz_f) * mesh_c));
+    c_stop  = min(c_stop,  (int)floor((zp_f + rz_f) * mesh_c));
+}
+
 __device__ __forceinline__
 double reduce(double val, double *swap, int thread_id)
 {

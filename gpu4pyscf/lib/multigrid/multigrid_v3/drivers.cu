@@ -15,7 +15,9 @@
  */
 
 #include <stdio.h>
+#include <cmath>
 #include "constant_objects.cuh"
+#include "gvhf-rys/vhf.cuh"
 #include <gvhf-rys/rys_constant.cu>
 
 #ifndef USE_SYCL
@@ -83,7 +85,55 @@ void fft_takebak_kernel(double2* __restrict__ out, double2* __restrict__ in,
     }
 }
 
+// Exact L1 norm of each (bvk_cell, ish, jsh) density-matrix shell block.
+__global__ static
+void mg_compute_dm_shl_l1_kernel(float* __restrict__ out, const double* __restrict__ dm,
+                                 const int* __restrict__ ao_loc, int bvk_ncells, int nbas)
+{
+    setup_context();
+    size_t total = static_cast<size_t>(bvk_ncells) * nbas * nbas;
+    size_t idx = static_cast<size_t>(blockIdx_x) * blockDim_x + threadIdx_x;
+    size_t stride = static_cast<size_t>(gridDim_x) * blockDim_x;
+    size_t nao = static_cast<size_t>(ao_loc[nbas]);
+    size_t nbas2 = static_cast<size_t>(nbas) * nbas;
+    for (size_t k = idx; k < total; k += stride) {
+        int bvk = static_cast<int>(k / nbas2);
+        size_t rem = k - static_cast<size_t>(bvk) * nbas2;
+        int ish = static_cast<int>(rem / nbas);
+        int jsh = static_cast<int>(rem - static_cast<size_t>(ish) * nbas);
+        int i0 = ao_loc[ish], i1 = ao_loc[ish + 1];
+        int j0 = ao_loc[jsh], j1 = ao_loc[jsh + 1];
+        const double* p = dm + (static_cast<size_t>(bvk) * nao + i0) * nao + j0;
+        double s = 0.0;
+        for (int i = 0; i < i1 - i0; ++i) {
+            for (int j = 0; j < j1 - j0; ++j) {
+                s += fabs(p[i * nao + j]);
+            }
+        }
+        float sf = static_cast<float>(s);
+        if (s > 0.0 && sf == 0.0f) sf = 1e-37f;
+        out[k] = sf;
+    }
+}
+
 extern "C" {
+int mg_compute_dm_shl_l1(float *out, const double *dm, PBCIntEnvVars *envs, cudaStream_t stream)
+{
+    int64_t total = static_cast<int64_t>(envs->bvk_ncells) * envs->nbas * envs->nbas;
+    int64_t nblocks = (total + 255) / 256;
+    int blocks = (nblocks > 65535) ? 65535 : static_cast<int>(nblocks);
+    auto threads = make_block(256);
+    auto grids = make_grid(blocks);
+    LAUNCH_KERNEL(mg_compute_dm_shl_l1_kernel, grids, threads, 0, stream,
+                  out, dm, envs->ao_loc, envs->bvk_ncells, envs->nbas);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "CUDA Error in mg_compute_dm_shl_l1: %s\n", cudaGetErrorString(err));
+        return 1;
+    }
+    return 0;
+}
+
 void update_lattice_vectors(double *lattice_vectors,
                             double *reciprocal_lattice_vectors, cudaStream_t stream)
 {

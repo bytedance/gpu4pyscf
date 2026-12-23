@@ -28,6 +28,7 @@
 template <int LI, int LJ, int SLICE_SIZE_I, int SLICE_SIZE_J>
 __global__ static
 void eval_mgga_grad_kernel(double *grad, double *strain, double *dm,
+                           const float * __restrict__ dm_shl_l1,
                            double *vrho_weights, double *vtau_weights,
                            int64_t *bas_ij_idx, float2 *grid_frac_ranges,
                            double da_squared, double db_squared, double dc_squared,
@@ -87,50 +88,70 @@ void eval_mgga_grad_kernel(double *grad, double *strain, double *dm,
         int ish_cell0 = ish;
         int bvk_cell_id = jsh / nbas;
         int jsh_cell0 = jsh - nbas * bvk_cell_id;
-        int ri = bas[ish*BAS_SLOTS+PTR_BAS_COORD];
-        int rj = bas[jsh*BAS_SLOTS+PTR_BAS_COORD];
-        ai = env[bas[ish_cell0*BAS_SLOTS+PTR_EXP]];
-        aj = env[bas[jsh_cell0*BAS_SLOTS+PTR_EXP]];
-        double ci = env[bas[ish_cell0*BAS_SLOTS+PTR_COEFF]];
-        double cj = env[bas[jsh_cell0*BAS_SLOTS+PTR_COEFF]];
-        cc = ci * cj;
-        if (ish_cell0 == jsh_cell0) {
-            cc *= .5;
+        float dm_scale = dm_shl_l1[((size_t)bvk_cell_id * nbas + ish_cell0) * nbas + jsh_cell0];
+        if (dm_scale <= 0.0f) {
+            a_start = 1;
+            a_stop = 0;
+        } else {
+            int ri = bas[ish*BAS_SLOTS+PTR_BAS_COORD];
+            int rj = bas[jsh*BAS_SLOTS+PTR_BAS_COORD];
+            ai = env[bas[ish_cell0*BAS_SLOTS+PTR_EXP]];
+            aj = env[bas[jsh_cell0*BAS_SLOTS+PTR_EXP]];
+            double ci = env[bas[ish_cell0*BAS_SLOTS+PTR_COEFF]];
+            double cj = env[bas[jsh_cell0*BAS_SLOTS+PTR_COEFF]];
+            cc = ci * cj;
+            if (ish_cell0 == jsh_cell0) {
+                cc *= .5;
+            }
+            aij = ai + aj;
+            double aj_aij = aj / aij;
+            xi = env[ri+0];
+            yi = env[ri+1];
+            zi = env[ri+2];
+            xj = env[rj+0] + envs.img_coords[jL*3+0];
+            yj = env[rj+1] + envs.img_coords[jL*3+1];
+            zj = env[rj+2] + envs.img_coords[jL*3+2];
+            xjxi = xj - xi;
+            yjyi = yj - yi;
+            zjzi = zj - zi;
+            double rr = distance_squared(xjxi, yjyi, zjzi);
+            xij = xjxi * aj_aij + xi;
+            yij = yjyi * aj_aij + yi;
+            zij = zjzi * aj_aij + zi;
+            theta_rr = ai * aj_aij * rr;
+            double deriv_fac = max(1.0, 4.0 * ai * ai) * max(1.0, 2.0 * aj)
+                             + max(1.0, 4.0 * aj * aj) * max(1.0, 2.0 * ai);
+            double e_base = log(fabs(cc)) - log(negligible);
+            double e_cutoff_d = fmin(e_base,
+                log(fabs(cc) * (double)dm_scale * deriv_fac) + (LI + LJ + 3) * 1.5 - log(negligible));
+            e_cutoff = (float)e_cutoff_d;
+            if (e_cutoff_d <= theta_rr) {
+                a_start = 1;
+                a_stop = 0;
+            } else {
+                float2 range = grid_frac_ranges[pair_id];
+                float xfrac_lower = range.x;
+                float xfrac_upper = range.y;
+                range = grid_frac_ranges[npairs+pair_id];
+                float yfrac_lower = range.x;
+                float yfrac_upper = range.y;
+                range = grid_frac_ranges[npairs*2+pair_id];
+                float zfrac_lower = range.x;
+                float zfrac_upper = range.y;
+                a_start = ceil(xfrac_lower * mesh_a);
+                b_start = ceil(yfrac_lower * mesh_b);
+                c_start = ceil(zfrac_lower * mesh_c);
+                a_stop = floor(xfrac_upper * mesh_a);
+                b_stop = floor(yfrac_upper * mesh_b);
+                c_stop = floor(zfrac_upper * mesh_c);
+                if (e_cutoff_d < e_base) {
+                    tighten_pair_abc_bounds(a_start, a_stop, b_start, b_stop, c_start, c_stop,
+                                            xij, yij, zij, aij, theta_rr, e_cutoff,
+                                            mesh_a, mesh_b, mesh_c);
+                }
+                exp_da_squared = exp(-2 * aij * da_squared);
+            }
         }
-        aij = ai + aj;
-        double aj_aij = aj / aij;
-        xi = env[ri+0];
-        yi = env[ri+1];
-        zi = env[ri+2];
-        xj = env[rj+0] + envs.img_coords[jL*3+0];
-        yj = env[rj+1] + envs.img_coords[jL*3+1];
-        zj = env[rj+2] + envs.img_coords[jL*3+2];
-        xjxi = xj - xi;
-        yjyi = yj - yi;
-        zjzi = zj - zi;
-        double rr = distance_squared(xjxi, yjyi, zjzi);
-        xij = xjxi * aj_aij + xi;
-        yij = yjyi * aj_aij + yi;
-        zij = zjzi * aj_aij + zi;
-        theta_rr = ai * aj_aij * rr;
-
-        float2 range = grid_frac_ranges[pair_id];
-        float xfrac_lower = range.x;
-        float xfrac_upper = range.y;
-        range = grid_frac_ranges[npairs+pair_id];
-        float yfrac_lower = range.x;
-        float yfrac_upper = range.y;
-        range = grid_frac_ranges[npairs*2+pair_id];
-        float zfrac_lower = range.x;
-        float zfrac_upper = range.y;
-        a_start = ceil(xfrac_lower * mesh_a);
-        b_start = ceil(yfrac_lower * mesh_b);
-        c_start = ceil(zfrac_lower * mesh_c);
-        a_stop = floor(xfrac_upper * mesh_a);
-        b_stop = floor(yfrac_upper * mesh_b);
-        c_stop = floor(zfrac_upper * mesh_c);
-        exp_da_squared = exp(-2 * aij * da_squared);
-        e_cutoff = (float)(log(fabs(cc)) - log(negligible));
     }
     __syncthreads();
     if (a_start > a_stop || b_start > b_stop || c_start > c_stop) {
@@ -412,14 +433,14 @@ extern "C" {
 #define eval_mgga_grad_kernel_case(li, lj, slice_i, slice_j) \
     case (li * LMAX1 + lj): { \
         LAUNCH_KERNEL((eval_mgga_grad_kernel<li,lj,slice_i,slice_j>), grids, threads, 0, stream, \
-            grad, strain, dm, vxc, tau, bas_ij_idx, grid_frac_ranges, \
+            grad, strain, dm, dm_shl_l1, vxc, tau, bas_ij_idx, grid_frac_ranges, \
             da_squared, db_squared, dc_squared, mesh_a, mesh_b, mesh_c, npairs, \
             factor, negligible, *envs, clip_geom); \
     } \
     break
 
 int evaluate_mgga_grad(double *grad, double *strain, double *dm,
-                       double *vxc, double *tau, PBCIntEnvVars *envs,
+                       float *dm_shl_l1, double *vxc, double *tau, PBCIntEnvVars *envs,
                        double *dxyz_dabc, int li, int lj, int64_t *bas_ij_idx,
                        float2 *grid_frac_ranges, int *mesh, int npairs,
                        double factor, double negligible, cudaStream_t stream)

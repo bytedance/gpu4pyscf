@@ -26,7 +26,8 @@
 
 template <int LI, int LJ, int SLICE_SIZE_I, int SLICE_SIZE_J>
 __global__ static
-void eval_density_kernel(double *rho_c, double *dm, PBCIntEnvVars envs,
+void eval_density_kernel(double *rho_c, double *dm, const float * __restrict__ dm_shl_l1,
+                         PBCIntEnvVars envs,
                          double factor, int *shl_pair_offsets, int64_t *bas_ij_idx,
                          float2 *atom_frac_ranges, int atom_mesh_a_max, int nseg, int c_stride,
                          double da_squared, double db_squared, double dc_squared,
@@ -49,7 +50,6 @@ void eval_density_kernel(double *rho_c, double *dm, PBCIntEnvVars envs,
     DECLARE_SHARED(int, b_stop);
     DECLARE_SHARED(int, c_start);
     DECLARE_SHARED(int, c_stop);
-    DECLARE_SHARED(int, c_index1);
     DYNAMIC_SHARED_PTR(double, rho_cache);
 
     float2 x_range = atom_frac_ranges[       segment_id];
@@ -83,17 +83,10 @@ void eval_density_kernel(double *rho_c, double *dm, PBCIntEnvVars envs,
     float db_squared_f = (float)db_squared;
 
 for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
-    __syncthreads();
-    if (thread_id == 0) {
-        c_index1 = min(c_stop, c_index0 + c_stride);
-    }
+    int c_index1 = min(c_stop, c_index0 + c_stride);
     int bc_offset = b_start * c_stride + c_index0;
-
     int atom_mesh_bc = atom_mesh_b * c_stride;
-    for (int n = thread_id; n < atom_mesh_bc; n += threads) {
-        rho_cache[n] = 0;
-    }
-    __syncthreads();
+    bool tile_initialized = false;
 
     for (int pair_id = shl_pair0+tx; pair_id < shl_pair1+tx; pair_id += nsp_per_block) {
         int64_t bas_ij = 0;
@@ -137,14 +130,23 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
         double zij = zjzi * aj_aij + zi;
         double theta_rr = ai * aj_aij * rr;
         double exp_db_squared = exp(-2 * aij * db_squared);
+        float dm_scale = (pair_id < shl_pair1)
+            ? dm_shl_l1[((size_t)bvk_cell_id * nbas + ish_cell0) * nbas + jsh_cell0]
+            : 0.0f;
+        bool lane_active = dm_scale > 0.0f;
         float aij_f = (float)aij;
         float theta_rr_f = (float)theta_rr;
-        float e_cutoff = (float)(log(fabs(cc)) - log(negligible));
+        double e_base = log(fabs(cc)) - log(negligible);
+        double e_cutoff_d = lane_active
+            ? fmin(e_base, log(fabs(cc) * (double)dm_scale) + (LI + LJ) * 1.5 - log(negligible))
+            : -1.0;
+        float e_cutoff = (float)e_cutoff_d;
+        lane_active = lane_active && (e_cutoff_d > theta_rr);
         cc *= factor;
         int c_pair_start, c_pair_stop;
         clip_mid_axis_range(
             c_pair_start, c_pair_stop,
-            pair_id < shl_pair1,
+            lane_active,
             (float)(a_index * c_dxyz_dabc[0] - xij),
             (float)(a_index * c_dxyz_dabc[1] - yij),
             (float)(a_index * c_dxyz_dabc[2] - zij),
@@ -153,6 +155,13 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
         int c_warp_stop  = warp_max_int(c_pair_stop);
         if (c_warp_start > c_warp_stop) {
             continue;
+        }
+        if (!tile_initialized) {
+            for (int n = thread_id; n < atom_mesh_bc; n += threads) {
+                rho_cache[n] = 0;
+            }
+            __syncthreads();
+            tile_initialized = true;
         }
         int c_first = c_index0 + ty;
         if (c_warp_start > c_first) {
@@ -271,19 +280,24 @@ for (int c_index0 = c_start; c_index0 < c_stop; c_index0 += c_stride) {
             }
         } }
     }
-    __syncthreads();
-    int64_t mesh_bc = mesh_b * mesh_c;
-    int64_t abc_idx_start = (a_index + 100 * mesh_a) % mesh_a * mesh_bc;
-    for (int n = thread_id; n < atom_mesh_bc; n += threads) {
-        int b_index = n / c_stride;
-        int c_index = n - c_stride * b_index + c_index0;
-        if (c_index >= c_stop) continue;
-        int64_t abc_idx = abc_idx_start +
-            (b_start + b_index + 100 * mesh_b) % mesh_b * mesh_c +
-            (c_index + 100 * mesh_c) % mesh_c;
-        atomicAdd(rho_c + abc_idx*2, rho_cache[n]);
+    if (tile_initialized) {
+        __syncthreads();
+        int64_t mesh_bc = mesh_b * mesh_c;
+        int64_t abc_idx_start = (a_index + 100 * mesh_a) % mesh_a * mesh_bc;
+        for (int n = thread_id; n < atom_mesh_bc; n += threads) {
+            int b_index = n / c_stride;
+            int c_index = n - c_stride * b_index + c_index0;
+            if (c_index >= c_stop) continue;
+            double val = rho_cache[n];
+            if (val != 0.0) {
+                int64_t abc_idx = abc_idx_start +
+                    (b_start + b_index + 100 * mesh_b) % mesh_b * mesh_c +
+                    (c_index + 100 * mesh_c) % mesh_c;
+                atomicAdd(rho_c + abc_idx*2, val);
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
 }
 }
 
@@ -293,14 +307,14 @@ extern "C" {
         auto _threads = make_block(threads); \
         auto _grids = make_grid(ntasks); \
         LAUNCH_KERNEL( (eval_density_kernel<li,lj,slice_i,slice_j>), _grids, _threads, shmsize, stream, \
-            rho_c, dm, *envs, factor, shl_pair_offsets, bas_ij_idx, \
+            rho_c, dm, dm_shl_l1, *envs, factor, shl_pair_offsets, bas_ij_idx, \
                         atom_frac_ranges, atom_mesh[0], nseg, c_stride, \
                         da_squared, db_squared, dc_squared, mesh_a, mesh_b, mesh_c, negligible, clip_geom); \
     } \
     break
 
 int evaluate_density_v2(double *rho_c, double *placeholder, double *dm,
-                     PBCIntEnvVars *envs, double *dxyz_dabc,
+                     float *dm_shl_l1, PBCIntEnvVars *envs, double *dxyz_dabc,
                      int i_angular, int j_angular,
                      int *shl_pair_offsets, int64_t *bas_ij_idx,
                      float2 *atom_frac_ranges, int nseg, int *atom_mesh,
