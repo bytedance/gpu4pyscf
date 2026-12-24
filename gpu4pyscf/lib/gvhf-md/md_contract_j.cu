@@ -372,7 +372,7 @@ int md_j_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, cudaStream_t stream);
 int md_j_mixed_unrolled(MDMatrix *jk, MDBoundsInfo *bounds,
                   float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
-                  const float *dm32, const float *wi, const float *wk);
+                  const float *dm32, const float *bounds_ij, const float *bounds_kl, bool use_ffloat);
 
 extern "C" {
 
@@ -381,7 +381,8 @@ int MD_build_j(double *vj, double *dm,
                int ntasks, const int (*tasks)[17],
                int *pairs, int *pair_loc, float *qd_hier, float *q_hier,
                const double *pdata, float cutoff, const BoysTaylor *boys,
-               cudaStream_t stream, const float *dm32, const float *precision_bounds)
+               cudaStream_t stream, const float *dm32, const float *precision_bounds,
+               int use_ffloat)
 {
     MDMatrix jk = {vj, dm, 1, 0.0, boys};
     for (int t = 0; t < ntasks; ++t) {
@@ -406,10 +407,10 @@ int MD_build_j(double *vj, double *dm,
 
         int launched;
         if (use_mixed) {
-            const float *wi = precision_bounds + (size_t)t_ij * 3;
-            const float *wk = precision_bounds + (size_t)t_kl * 3;
+            const float *bounds_ij = precision_bounds + (size_t)t_ij * 3;
+            const float *bounds_kl = precision_bounds + (size_t)t_kl * 3;
             launched = md_j_mixed_unrolled(&jk, &bounds, q_ij_hier, q_kl_hier,
-                                              stream, dm32, wi, wk);
+                                           stream, dm32, bounds_ij, bounds_kl, use_ffloat);
         } else {
             launched = md_j_unrolled(&jk, &bounds, q_ij_hier, q_kl_hier, stream);
         }

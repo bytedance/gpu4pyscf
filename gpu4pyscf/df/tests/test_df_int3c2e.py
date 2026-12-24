@@ -674,10 +674,11 @@ def test_contract_pair_batches(mixed):
     dm = rng.random((mol.nao, mol.nao)) - .5
     aux = rng.random(auxmol.nao) - .5
     eri = incore.aux_e2(mol, auxmol)
+    opt.mixed_precision = mixed
     rho = j_engine_3c2e.contract_int3c2e_dm(
-        mol, auxmol, dm, int3c2e_opt=opt, mixed_precision=mixed)
+        mol, auxmol, dm, int3c2e_opt=opt)
     vj = j_engine_3c2e.contract_int3c2e_auxvec(
-        mol, auxmol, aux, int3c2e_opt=opt, mixed_precision=mixed)
+        mol, auxmol, aux, int3c2e_opt=opt)
     assert abs(rho.get() - np.einsum('ijP,ji->P', eri, dm)).max() < 1e-11
     assert abs(vj.get() - np.einsum('ijP,P->ij', eri, aux)).max() < 1e-11
 
@@ -688,7 +689,9 @@ def test_contract_auxvec_split_atom(lk, nshell):
     # The p shells on each center span two shared-memory stages.
     auxmol = pyscf.M(atom=mol.atom, basis=[[lk, [a, 1.]] for a in np.geomspace(.1, 10., nshell)])
     aux = np.random.default_rng(10).random(auxmol.nao) - .5
-    vj = j_engine_3c2e.contract_int3c2e_auxvec(mol, auxmol, aux, mixed_precision=False)
+    opt = j_engine_3c2e.Int3c2eOpt(mol, auxmol).build()
+    opt.mixed_precision = False
+    vj = j_engine_3c2e.contract_int3c2e_auxvec(mol, auxmol, aux, int3c2e_opt=opt)
     ref = np.einsum('ijP,P->ij', incore.aux_e2(mol, auxmol), aux)
     assert abs(vj.get() - ref).max() < 1e-11
 

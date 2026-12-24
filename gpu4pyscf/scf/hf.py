@@ -1547,7 +1547,7 @@ class SCF(pyscf_lib.StreamObject):
         return get_jk(mol, dm, hermi, vhfopt, with_j, with_k)
 
     @pyscf_lib.with_doc(j_engine.get_j.__doc__)
-    def get_j(self, mol, dm, hermi=1, omega=None, *, mixed_precision=None):
+    def get_j(self, mol, dm, hermi=1, omega=None):
         if omega is None:
             omega = mol.omega
         jopt = self._opt_jengine.get(omega)
@@ -1555,7 +1555,7 @@ class SCF(pyscf_lib.StreamObject):
             if jopt is None:
                 jopt = j_engine._VHFOpt(mol, self.direct_scf_tol).build()
                 self._opt_jengine[omega] = jopt
-            vj = j_engine.get_j(mol, dm, hermi, jopt, mixed_precision=mixed_precision)
+            vj = j_engine.get_j(mol, dm, hermi, jopt)
         if not isinstance(dm, cupy.ndarray):
             vj = vj.get()
         return vj

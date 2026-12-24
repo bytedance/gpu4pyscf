@@ -57,8 +57,9 @@ if num_devices > 1:
                 can_access_peer = cupy.cuda.runtime.deviceCanAccessPeer(src, dst)
                 _p2p_access &= can_access_peer
 
-# Set to True to let supported kernels combine single and double precision for
-# speed. False keeps the full FP64 computation.
+# Enable ffloat in the J engines. With False, four-center J uses FP32
+# and FP64, and three-center J uses FP64. True also enables mixed
+# precision in other supported kernels.
 mixed_precision = False
 
 # Overwrite the above settings using the global pyscf configs

@@ -10,6 +10,7 @@
  * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
  * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
  * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     bounds_ij,bounds_kl  Optional ij and kl precision bounds. Skip tiles owned by FP32.
  * @param[in]     rt_tilex   Number of 16-pair ij tiles sharing one kl batch.
  */
 template<int LIJ, int LKL, int TILEY>
@@ -19,7 +20,8 @@ __global__ __maxnreg__(255) static
 __global__ static
 #endif
 void md_j_sep_f64_kernel(MDMatrix jk, MDBoundsInfo bounds,
-                         float *q_cond_ij, float *q_cond_kl, int rt_tilex)
+                         float *q_cond_ij, float *q_cond_kl, int rt_tilex,
+                         const float *bounds_ij = nullptr, const float *bounds_kl = nullptr)
 {
     static_assert(TILEY <= 32, "TILEY must fit in 32-bit ballot mask");
     static_assert(LIJ + LKL < 10, "md_j_sep_f64_kernel supports M < 10");
@@ -59,11 +61,19 @@ void md_j_sep_f64_kernel(MDMatrix jk, MDBoundsInfo bounds,
     double *Rp = meta_base + 88;
     double *scratch = Rp + 5 * N;
 
+    // Borrow Rq2 until the barrier after screening releases it for geometry.
+    float *sh_q_kl_scaled = reinterpret_cast<float *>(shm);
+    float *sh_qd_kl_fp32 = sh_q_kl_scaled + 32;
     if (tid < 96) sh_kl_mask[tid] = 0u;
     if (tid < 4) sh_ctrl[tid] = 0u;
     if (tid < TILEY) {
         int start = kl0 + tid * N;
         bool v = start < bounds.npairs_kl;
+        if (bounds_ij && v) {
+            int tile = kl_block * TILEY + tid;
+            sh_q_kl_scaled[tid] = bounds_kl[3*tile];
+            sh_qd_kl_fp32[tid] = bounds_kl[3*tile+1];
+        }
         sh_q_kl[tid] = v ? (bounds.q_tile_kl_max ? bounds.q_tile_kl_max[kl_block * TILEY + tid] : q_cond_kl[start]) : -700.f;
         sh_qd_kl[tid] = v ? bounds.qd_kl_max[kl_block * TILEY + tid] : -700.f;
     }
@@ -97,6 +107,13 @@ void md_j_sep_f64_kernel(MDMatrix jk, MDBoundsInfo bounds,
                 float a = qdij + sh_q_kl[lane];
                 float b = sh_qd_kl[lane] + qij;
                 keep = !(a < bounds.cutoff && b < bounds.cutoff);
+                // Skip this tile pair here if FP32 handles both J updates.
+                if (keep && bounds_ij) {
+                    float q_ij_scaled = bounds_ij[3*tile_ij];
+                    float qd_ij_fp32 = bounds_ij[3*tile_ij+1];
+                    keep = !(q_ij_scaled * sh_qd_kl_fp32[lane] < 1.f &&
+                             sh_q_kl_scaled[lane] * qd_ij_fp32 < 1.f);
+                }
                 if (keep) {
                     kv = (a >= dir_cut);
                     iv = (b >= dir_cut);
@@ -288,12 +305,14 @@ void md_j_sep_f64_kernel(MDMatrix jk, MDBoundsInfo bounds,
  * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
  * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
  * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     bounds_ij,bounds_kl  Precision bounds for the FP32 grid, or null for pure FP64.
  * @param[in]     stream     CUDA stream for asynchronous launches.
  * @return One to tell the dispatcher that this task was submitted.
  */
 template<int LIJ, int LKL, int TILEY>
 static int launch_md_j_sep(MDMatrix *jk, MDBoundsInfo *bounds,
-                           float *q_cond_ij, float *q_cond_kl, cudaStream_t stream)
+                           float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
+                           const float *bounds_ij, const float *bounds_kl)
 {
     constexpr int N = MD_J_TILE_THREADS;
     constexpr int kl = TILEY * N;
@@ -331,7 +350,7 @@ static int launch_md_j_sep(MDMatrix *jk, MDBoundsInfo *bounds,
     auto blocks = md_j_grid((bounds->npairs_ij + bsize_ij - 1) / bsize_ij, (bounds->npairs_kl + kl - 1) / kl);
     auto threads = make_block(N, N);
     LAUNCH_KERNEL((md_j_sep_f64_kernel<LIJ, LKL, TILEY>), blocks, threads, bytes, stream,
-                  *jk, *bounds, q_cond_ij, q_cond_kl, rt_tilex);
+                  *jk, *bounds, q_cond_ij, q_cond_kl, rt_tilex, bounds_ij, bounds_kl);
     return 1;
 }
 
@@ -343,14 +362,16 @@ static int launch_md_j_sep(MDMatrix *jk, MDBoundsInfo *bounds,
  * @param[in]     bounds     Active pair ranges, geometry, tile maxima and log cutoff.
  * @param[in]     q_cond_ij  Per-pair ij log bounds for the path without tile maxima.
  * @param[in]     q_cond_kl  Per-pair kl log bounds for the path without tile maxima.
+ * @param[in]     bounds_ij,bounds_kl  Precision bounds for the FP32 grid, or null for pure FP64.
  * @param[in]     stream     CUDA stream for asynchronous launches.
  * @return One when dispatched, zero to continue FP64 dispatch.
  */
 int md_j_unrolled_sep(MDMatrix *jk, MDBoundsInfo *bounds,
-                      float *q_cond_ij, float *q_cond_kl, cudaStream_t stream)
+                      float *q_cond_ij, float *q_cond_kl, cudaStream_t stream,
+                      const float *bounds_ij, const float *bounds_kl)
 {
     if (jk->omega != 0) return 0;
-#define LAUNCH_SEP(I, K, T) case I*11+K: return launch_md_j_sep<I, K, T>(jk, bounds, q_cond_ij, q_cond_kl, stream)
+#define LAUNCH_SEP(I, K, T) case I*11+K: return launch_md_j_sep<I, K, T>(jk, bounds, q_cond_ij, q_cond_kl, stream, bounds_ij, bounds_kl)
     switch (bounds->lij * 11 + bounds->lkl) {
     LAUNCH_SEP(5, 2, 4);
     LAUNCH_SEP(5, 3, 4);

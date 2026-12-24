@@ -18,7 +18,6 @@ import cupy as cp
 import numpy as np
 import pyscf
 from pyscf import dft, lib
-from gpu4pyscf import __config__
 from gpu4pyscf.scf import j_engine, jk
 from pyscf.scf.hf import get_jk
 
@@ -77,19 +76,12 @@ def test_j_mixed_precision():
     mf.direct_scf_tol = 1e-12
     dm = cp.array([[1.9e-6]])
     ref = 2 * dm / math.sqrt(math.pi)
-    with lib.temporary_env(__config__, mixed_precision=False):
-        mixed = mf.get_j(mol, dm, mixed_precision=True)
-        full = mf.get_j(mol, dm)
-    # Reuse the same optimizer after changing the global default.
-    with lib.temporary_env(__config__, mixed_precision=True):
-        cp.testing.assert_array_equal(mf.get_j(mol, dm, mixed_precision=False), full)
-        cp.testing.assert_array_equal(mf.get_j(mol, dm), mixed)
-        batch = cp.stack((dm, -dm))
-        cp.testing.assert_array_equal(mf.get_j(mol, batch), cp.stack((mixed, -mixed)))
-        cp.testing.assert_array_equal(mf.get_j(mol, batch, mixed_precision=False),
-                                      cp.stack((full, -full)))
-    assert abs(full - ref).max() < 1e-19
-    assert abs(mixed - full).max() < 1e-11
+    batch = cp.stack((dm, -dm))
+    for mode in (False, True):
+        with lib.temporary_env(j_engine._VHFOpt, mixed_precision=mode):
+            vj = mf.get_j(mol, dm)
+            cp.testing.assert_array_equal(mf.get_j(mol, batch), cp.stack((vj, -vj)))
+            assert abs(vj - ref).max() < 1e-11
 
 def test_j_optimizer_reset():
     mol = pyscf.M(atom='He 0 0 0', basis='def2-svp', verbose=0)
@@ -98,8 +90,10 @@ def test_j_optimizer_reset():
     def check(mol):
         a = np.random.default_rng(42).uniform(-.1, .1, (mol.nao, mol.nao))
         dm = cp.asarray(a + a.T)
-        vj = j_engine.get_j(mol, dm, vhfopt=opt, mixed_precision=True)
-        ref = j_engine.get_j(mol, cp.stack((dm, -dm)), vhfopt=opt, mixed_precision=False)
+        opt.mixed_precision = False
+        ref = j_engine.get_j(mol, cp.stack((dm, -dm)), vhfopt=opt)
+        opt.mixed_precision = True
+        vj = j_engine.get_j(mol, dm, vhfopt=opt)
         assert abs(vj - ref[0]).max() < 1e-11
 
     check(mol)
@@ -115,11 +109,12 @@ def test_j_long_range():
     mol = pyscf.M(atom=[('He', (0, 0, 0)), ('He', (0, 0, r))], unit='Bohr',
                   basis=[[0, [1., 1.]], [3, [1., 1.]]], verbose=0)
     opt = j_engine._VHFOpt(mol, direct_scf_tol=1e-12).build()
+    opt.mixed_precision = True
     assert opt._fp32_norm is not None
     dm = cp.zeros((mol.nao, mol.nao))
     for charge in (2., 1e-5):
         dm[-7:, -7:] = cp.eye(7) * (charge / 7)
-        vj = j_engine.get_j(mol, dm, vhfopt=opt, mixed_precision=True)
+        vj = j_engine.get_j(mol, dm, vhfopt=opt)
         assert abs(vj[0, 0] - charge/r) < opt.j_tol
 
 def test_j_screen_sum():

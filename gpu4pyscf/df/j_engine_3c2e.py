@@ -56,12 +56,10 @@ def _sort_aux_by_atom(auxmol):
         auxmol.p_ao_loc = auxmol.ao_loc_nr(cart=True)
     return auxmol
 
-def contract_int3c2e_dm(mol, auxmol, dm, hermi=0, int3c2e_opt=None,
-                        *, mixed_precision=None):
+def contract_int3c2e_dm(mol, auxmol, dm, hermi=0, int3c2e_opt=None):
     """Contract a density into the auxiliary basis.
 
-    mixed_precision defaults to gpu4pyscf.__config__.mixed_precision at
-    each call. All densities in a batch use the selected mode.
+    Set int3c2e_opt.mixed_precision to select the contraction precision.
     """
     opt = int3c2e_opt
     if opt is None:
@@ -72,28 +70,37 @@ def contract_int3c2e_dm(mol, auxmol, dm, hermi=0, int3c2e_opt=None,
         dm = opt._ao_transform(cp.asarray(dm, order='C'), False)
     else:
         dm = opt.mol.apply_C_mat_CT(dm)
-    # Only this immediate projection can drop Cartesian target traces.
-    auxvec = opt.contract_dm(dm, hermi, mixed_precision=mixed_precision,
-                             _spherical=not opt.auxmol.mol.cart)
+    auxvec = opt.contract_dm(dm, hermi)
     return opt._aux_transform(auxvec, True)
 
-def contract_int3c2e_auxvec(mol, auxmol, auxvec, int3c2e_opt=None,
-                            *, mixed_precision=None):
+def contract_int3c2e_auxvec(mol, auxmol, auxvec, int3c2e_opt=None):
     """Contract an auxiliary vector into an AO matrix.
 
-    mixed_precision follows the same convention as contract_int3c2e_dm.
+    Set int3c2e_opt.mixed_precision to select the contraction precision.
     """
     opt = int3c2e_opt
     if opt is None:
         opt = Int3c2eOpt(mol, auxmol).build()
     auxvec = opt._aux_transform(auxvec, False)
-    vj = opt.contract_auxvec(auxvec, mixed_precision=mixed_precision,
-                             _spherical=not opt.auxmol.mol.cart)
+    vj = opt.contract_auxvec(auxvec)
     if int3c2e_opt is not None and BACKEND == 'cuda' and vj.ndim == 2:
         return opt._ao_transform(vj, True)
     return opt.mol.apply_CT_mat_C(vj)
 
 class Int3c2eOpt:
+    """Optimizer for three-center density-fitting Coulomb contractions.
+
+    Attributes
+    ----------
+    mixed_precision : bool
+        False uses FP64 contractions. True uses ffloat (two FP32 words)
+        for supported contractions and accumulates in FP64. The general
+        kernels use FP64.
+        Defaults to gpu4pyscf.__config__.mixed_precision at module import.
+    """
+
+    mixed_precision = __config__.mixed_precision
+
     def __init__(self, mol, auxmol):
         self.mol = mol
         self.auxmol = auxmol
@@ -325,7 +332,7 @@ class Int3c2eOpt:
             raise RuntimeError('Auxiliary basis transform failed')
         return out
 
-    def contract_dm(self, dm, hermi=0, *, mixed_precision=None, _spherical=False):
+    def contract_dm(self, dm, hermi=0):
         if self.int3c2e_envs is None:
             self.build()
         log = logger.new_logger(self.mol)
@@ -348,7 +355,7 @@ class Int3c2eOpt:
         omega = mol.omega
         assert omega == 0
 
-        mixed = __config__.mixed_precision if mixed_precision is None else mixed_precision
+        mixed = self.mixed_precision
         nsp_lookup, shm_size = self._dm_scheme
         shl_pair_idx, pair_ij_offsets, pair_loc = self._pair_data
         sp_blocks = len(pair_ij_offsets) - 1
@@ -380,7 +387,7 @@ class Int3c2eOpt:
                 ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
                 ctypes.c_void_p(self._pair_geom.data.ptr), ctypes.c_int(len(shl_pair_idx)),
                 ctypes.c_double(omega), boys, ctypes.c_int(mixed),
-                ctypes.c_int(_spherical), ctypes.c_int(dm_xyz_size),
+                ctypes.c_int(not auxmol.mol.cart), ctypes.c_int(dm_xyz_size),
                 ctypes.c_int(self._dm_low_pair_blocks), ctypes.c_int(len(self._dm_tasks)),
                 ctypes.c_void_p(self._dm_tasks.ctypes.data), ctypes.c_void_p(stream.ptr))
             if err != 0:
@@ -390,7 +397,7 @@ class Int3c2eOpt:
         log.timer_debug1('processing contract_int3c2e_dm', *t0)
         return vj_aux
 
-    def contract_auxvec(self, auxvec, *, mixed_precision=None, _spherical=False):
+    def contract_auxvec(self, auxvec):
         if self.int3c2e_envs is None:
             self.build()
         log = logger.new_logger(self.mol)
@@ -406,7 +413,7 @@ class Int3c2eOpt:
 
         omega = mol.omega
         assert omega == 0
-        mixed = __config__.mixed_precision if mixed_precision is None else mixed_precision
+        mixed = self.mixed_precision
         nsp_lookup, shm_size = self._auxvec_scheme
         shl_pair_idx, _, pair_loc = self._pair_data
         pair_ij_offsets = self._mixed_pair_offsets if mixed else self._aux_pair_offsets
@@ -455,7 +462,7 @@ class Int3c2eOpt:
                 ctypes.cast(aux_xyz_loc.data.ptr, ctypes.c_void_p),
                 ctypes.cast(nsp_lookup.data.ptr, ctypes.c_void_p),
                 ctypes.c_void_p(self._pair_geom.data.ptr), ctypes.c_int(len(shl_pair_idx)),
-                ctypes.c_double(omega), boys, ctypes.c_int(mixed), ctypes.c_int(_spherical),
+                ctypes.c_double(omega), boys, ctypes.c_int(mixed), ctypes.c_int(not auxmol.mol.cart),
                 ctypes.c_int(self._aux_xyz_size),
                 ctypes.c_int(self._aux_low_pair_blocks), ctypes.c_int(len(self._aux_tasks)),
                 ctypes.c_void_p(self._aux_tasks.ctypes.data), ctypes.c_void_p(stream.ptr))

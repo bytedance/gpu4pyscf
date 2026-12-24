@@ -41,7 +41,7 @@ THREADS = 256
 
 libvhf_md = load_library('libgvhf_md')
 
-def get_j(mol, dm, hermi=1, vhfopt=None, verbose=None, *, mixed_precision=None):
+def get_j(mol, dm, hermi=1, vhfopt=None, verbose=None):
     r'''Compute the Coulomb (J) matrix on the current GPU.
 
     Quartets containing h or higher shells are evaluated on the CPU.
@@ -63,8 +63,7 @@ def get_j(mol, dm, hermi=1, vhfopt=None, verbose=None, *, mixed_precision=None):
         The optimizer sets the absolute error target per J matrix element
         to 10 times direct_scf_tol at build time. Each call uses the current
         density to screen integrals and select the arithmetic precision.
-    mixed_precision : bool, optional
-        False uses FP64 contractions with the same integral screening.
+        Set vhfopt.mixed_precision to select the contraction precision.
 
     Returns
     -------
@@ -91,7 +90,7 @@ def get_j(mol, dm, hermi=1, vhfopt=None, verbose=None, *, mixed_precision=None):
         dms = transpose_sum(dms)
         dms *= .5
 
-    vj = vhfopt.get_j(dms, log, mixed_precision=mixed_precision)
+    vj = vhfopt.get_j(dms, log)
     #:vj = cp.einsum('pi,npq,qj->nij', vhfopt.coeff, cp.asarray(vj), vhfopt.coeff)
     if sparse_ao:
         vj = vhfopt._ao_transform(vj, True)
@@ -102,6 +101,17 @@ def get_j(mol, dm, hermi=1, vhfopt=None, verbose=None, *, mixed_precision=None):
     return vj
 
 class _VHFOpt(jk._VHFOpt):
+    """Optimizer for four-center Coulomb contractions.
+
+    Attributes
+    ----------
+    mixed_precision : bool
+        False executes FP32+FP64 kernels.
+        True executes FP32+ffloat+FP64 kernels.
+    """
+
+    mixed_precision = __config__.mixed_precision
+
     def build(self, group_size=None, verbose=None):
         log = logger.new_logger(self.mol, verbose)
         cput0 = log.init_timer()
@@ -130,8 +140,8 @@ class _VHFOpt(jk._VHFOpt):
         self._log_cutoff = math.log(self.j_tol / (max(40.0, math.sqrt(mol.nao)) * norms.max()**2))
 
         self._ao_data = None if self.h_shls else _sparse_ao(mol)
-        # The source already includes shell-pair multiplicity. The remaining
-        # factor of two accounts for target symmetry in md_j_pair_norm.
+        # The source in tile_bounds[..+0] ~ q_cond * _fp32_norm, which includes
+        # a scale = shell-pair multiplicity * 1/j_tol.
         scale = np.sqrt(2 / self.j_tol)
         self._fp32_norm = cp.asarray(norms * scale)
         self._prepare_pair_buckets(mol)
@@ -261,7 +271,7 @@ class _VHFOpt(jk._VHFOpt):
         self._1dm_ws = ws
         return ws
 
-    def _get_j_1dm_compact(self, dms, vj, mixed):
+    def _get_j_1dm_compact(self, dms, vj):
         mol = self.sorted_mol
         nao = mol.ao_loc[-1]
         if self._1dm_n_tot == 0:
@@ -355,7 +365,7 @@ class _VHFOpt(jk._VHFOpt):
         boys = _get_boys_table()
         split = None
         precision_bounds = None
-        if mixed and ntile > 0:
+        if ntile > 0:
             tile_bounds = ws['tile_bounds'][:ntile]
             precision_bounds = ws['precision_bounds'][:ntile]
             split = ws['split'][:total_xyz]
@@ -401,25 +411,23 @@ class _VHFOpt(jk._VHFOpt):
                 ctypes.c_float(self._log_cutoff),
                 boys, ctypes.c_void_p(stream.ptr),
                 ctypes.c_void_p(split_ptr),
-                ctypes.c_void_p(pb_ptr))
+                ctypes.c_void_p(pb_ptr), ctypes.c_int(self.mixed_precision))
             if err:
                 raise RuntimeError('MD_build_j failed')
 
         _jengine_dot_Et(vj, vj_xyz, rys_envs, active_pairs, active_loc,
                         low_pairs, ws['out_group_offsets'])
 
-    def get_j(self, dms, verbose, *, mixed_precision=None):
+    def get_j(self, dms, verbose):
         if callable(dms):
             dms = dms()
         assert dms.ndim == 3 and dms.shape[1] == self.sorted_mol.ao_loc[-1]
         assert self.mol.omega == 0
-        if mixed_precision is None:
-            mixed_precision = __config__.mixed_precision
 
         # Reuse the single-density workspace and screen each density separately.
         vj = cp.zeros_like(dms)
         for i in range(len(dms)):
-            self._get_j_1dm_compact(dms[i:i+1], vj[i:i+1], mixed_precision)
+            self._get_j_1dm_compact(dms[i:i+1], vj[i:i+1])
         if self.h_shls:
             log = logger.new_logger(self.mol, verbose)
             self._contract_high_l(dms.get(), 1, log, vj=vj)
