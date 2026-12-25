@@ -1580,12 +1580,253 @@ def get_xc_gradient_translational_invariance_error(rhoG_spin_list, tauG_spin_lis
     total_gradient_error *= 1.0 / (ngrids * weight)
     return float(total_gradient_error)
 
+def _pad_1d_freq(arr_g, new_n, axis):
+    '''Zero-pad a 1D FFT spectrum along `axis` from `old_n` to `new_n` for real-space
+    Fourier upsampling. Preserves standard FFT frequency layout by placing non-negative
+    frequencies [0, n_pos) at the front and negative frequencies at the tail.
+    '''
+    old_n = arr_g.shape[axis]
+    if new_n == old_n:
+        return arr_g
+    shape = list(arr_g.shape)
+    shape[axis] = new_n
+    out = cp.zeros(tuple(shape), dtype=arr_g.dtype)
+    n_pos = (old_n + 1) // 2
+    n_neg = old_n - n_pos
+    s = [slice(None)] * arr_g.ndim
+    s[axis] = slice(0, n_pos)
+    out[tuple(s)] = arr_g[tuple(s)]
+    if n_neg > 0:
+        s_src = [slice(None)] * arr_g.ndim
+        s_dst = [slice(None)] * arr_g.ndim
+        s_src[axis] = slice(old_n - n_neg, old_n)
+        s_dst[axis] = slice(new_n - n_neg, new_n)
+        out[tuple(s_dst)] = arr_g[tuple(s_src)]
+    return out
+
+def _crop_1d_freq(arr_g, old_n, axis):
+    '''Crop a 1D FFT spectrum along `axis` from `new_n` back to `old_n` (inverse of
+    `_pad_1d_freq`), keeping the low-frequency non-negative [0, n_pos) and negative
+    tail modes while discarding high-frequency oversampled modes.
+    '''
+    new_n = arr_g.shape[axis]
+    if new_n == old_n:
+        return arr_g
+    shape = list(arr_g.shape)
+    shape[axis] = old_n
+    out = cp.zeros(tuple(shape), dtype=arr_g.dtype)
+    n_pos = (old_n + 1) // 2
+    n_neg = old_n - n_pos
+    s = [slice(None)] * arr_g.ndim
+    s[axis] = slice(0, n_pos)
+    out[tuple(s)] = arr_g[tuple(s)]
+    if n_neg > 0:
+        s_src = [slice(None)] * arr_g.ndim
+        s_dst = [slice(None)] * arr_g.ndim
+        s_src[axis] = slice(new_n - n_neg, new_n)
+        s_dst[axis] = slice(old_n - n_neg, old_n)
+        out[tuple(s_dst)] = arr_g[tuple(s_src)]
+    return out
+
+
+def _eval_xc_on_xslab(ni, xc_code, xctype, spin, rhoG_spin_list, tauG_spin_list,
+                      Gv_bases, weight, oversample_factor, with_stress=False):
+    '''Memory-bounded X-Slab streaming 3D FFT + XC evaluation using O(xc_xslab_target_pts) GPU memory.'''
+    n_dm = len(rhoG_spin_list)
+    nx, ny, nz = rhoG_spin_list[0].shape
+    nx_xc, ny_xc, nz_xc = nx * oversample_factor, ny * oversample_factor, nz * oversample_factor
+    nvar = _xc_var_length(xctype)
+    f3 = float(oversample_factor ** 3)
+    inv_w = f3 / weight
+    oversampled_weight = weight / f3
+    has_grad = xctype in ('GGA', 'MGGA')
+    Gx, Gy, Gz = Gv_bases
+
+    def _g_op(d):
+        return 1j * (Gx[d][:, None, None] + Gy[d][None, :, None] + Gz[d][None, None, :])
+
+    # Step 1: 1D IFFT along x to compact host hybrid arrays (nx_xc, ny, nz)
+    rho_mix = [cp.fft.ifft(_pad_1d_freq(rhoG_spin_list[s], nx_xc, axis=0), axis=0).get() for s in range(n_dm)]
+    gr_mix = [
+        [cp.fft.ifft(_pad_1d_freq(_g_op(d) * rhoG_spin_list[s], nx_xc, axis=0), axis=0).get() for d in range(3)]
+        for s in range(n_dm)
+    ] if has_grad else None
+    tau_mix = [
+        cp.fft.ifft(_pad_1d_freq(tauG_spin_list[s], nx_xc, axis=0), axis=0).get() for s in range(n_dm)
+    ] if xctype == 'MGGA' else None
+
+    vrho_mix = [np.empty((nx_xc, ny, nz), dtype=np.complex128) for _ in range(n_dm)]
+    vg_mix = [[np.empty((nx_xc, ny, nz), dtype=np.complex128) for _ in range(3)] for _ in range(n_dm)] if has_grad else None
+    vtau_mix = [np.empty((nx_xc, ny, nz), dtype=np.complex128) for _ in range(n_dm)] if xctype == 'MGGA' else None
+
+    target_pts = max(1, int(getattr(ni, 'xc_xslab_target_pts', 4_000_000)))
+    slab_x = min(nx_xc, max(1, target_pts // max(1, ny_xc * nz_xc)))
+    xc_energy_sum = 0.0
+    sigma = cp.zeros((3, 3), dtype=np.float64) if with_stress else None
+
+    # Step 2: Stream x-slabs to GPU for 2D IFFT -> eval_xc_eff -> 2D FFT crop
+    for x0 in range(0, nx_xc, slab_x):
+        x1 = min(nx_xc, x0 + slab_x)
+        sx = x1 - x0
+        npts = sx * ny_xc * nz_xc
+        density = cp.empty((n_dm, nvar, npts), dtype=np.float64)
+        for s in range(n_dm):
+            g_yz = _pad_1d_freq(_pad_1d_freq(cp.asarray(rho_mix[s][x0:x1]), ny_xc, axis=1), nz_xc, axis=2)
+            density[s, 0] = (cp.fft.ifft2(g_yz, axes=(1, 2)).real * inv_w).ravel()
+            del g_yz
+            if has_grad:
+                for d in range(3):
+                    g_yz = _pad_1d_freq(_pad_1d_freq(cp.asarray(gr_mix[s][d][x0:x1]), ny_xc, axis=1), nz_xc, axis=2)
+                    density[s, d + 1] = (cp.fft.ifft2(g_yz, axes=(1, 2)).real * inv_w).ravel()
+                    del g_yz
+            if xctype == 'MGGA':
+                g_yz = _pad_1d_freq(_pad_1d_freq(cp.asarray(tau_mix[s][x0:x1]), ny_xc, axis=1), nz_xc, axis=2)
+                density[s, 4] = (cp.fft.ifft2(g_yz, axes=(1, 2)).real * inv_w).ravel()
+                del g_yz
+
+        rho_sf = density[0, 0].copy() if n_dm == 1 else (density[0, 0] + density[1, 0])
+        exc, vxc = ni.eval_xc_eff(
+            xc_code, density if n_dm == 2 else density[0],
+            deriv=1, xctype=xctype, spin=spin, inplace=not with_stress
+        )[:2]
+        xc_energy_sub = float(vec_dot(rho_sf, exc.ravel()).get()) * oversampled_weight
+        xc_energy_sum += xc_energy_sub
+        vxc *= oversampled_weight
+        del rho_sf, exc
+
+        if with_stress:
+            sigma += xc_energy_sub * cp.eye(3)
+            if has_grad:
+                vxc = vxc.reshape(n_dm, nvar, npts)
+                for s in range(n_dm):
+                    sigma -= cp.einsum('xg,yg->xy', density[s, 1:4], vxc[s, 1:4])
+        del density
+
+        vxc = vxc.reshape(n_dm, nvar, sx, ny_xc, nz_xc)
+        for s in range(n_dm):
+            vrho_mix[s][x0:x1] = _crop_1d_freq(_crop_1d_freq(cp.fft.fft2(vxc[s, 0], axes=(1, 2)), ny, axis=1), nz, axis=2).get()
+            if has_grad:
+                for d in range(3):
+                    vg_mix[s][d][x0:x1] = _crop_1d_freq(_crop_1d_freq(cp.fft.fft2(vxc[s, d + 1], axes=(1, 2)), ny, axis=1), nz, axis=2).get()
+            if xctype == 'MGGA':
+                vtau_mix[s][x0:x1] = _crop_1d_freq(_crop_1d_freq(cp.fft.fft2(vxc[s, 4], axes=(1, 2)), ny, axis=1), nz, axis=2).get()
+        del vxc
+
+    del rho_mix, gr_mix, tau_mix
+
+    # Step 3: 1D FFT along x + crop to nx + combine -i*G_d*vgG
+    vrhoG_out = []
+    vtauG_out = [] if xctype == 'MGGA' else None
+    for s in range(n_dm):
+        vr = _crop_1d_freq(cp.fft.fft(cp.asarray(vrho_mix[s]), axis=0), nx, axis=0)
+        if has_grad:
+            for d in range(3):
+                vr -= _g_op(d) * _crop_1d_freq(cp.fft.fft(cp.asarray(vg_mix[s][d]), axis=0), nx, axis=0)
+        vrhoG_out.append(vr)
+        if xctype == 'MGGA':
+            vtauG_out.append(_crop_1d_freq(cp.fft.fft(cp.asarray(vtau_mix[s]), axis=0), nx, axis=0))
+
+    vxc_out = [(vrhoG_out[s], vtauG_out[s]) for s in range(n_dm)] if xctype == 'MGGA' else vrhoG_out
+    return xc_energy_sum, vxc_out, sigma
+
+
+def _eval_xc_on_shifted_subgrids_batched(ni, xc_code, xctype, spin, rhoG_spin_list, tauG_spin_list,
+                                         Gv_bases, weight, oversample_factor, batch_size, with_stress=False):
+    '''Batched phase-shifted subgrid XC evaluation using O(batch_size * ni.mesh) GPU memory.'''
+    n_dm = len(rhoG_spin_list)
+    mesh = rhoG_spin_list[0].shape
+    ngrids = int(np.prod(mesh))
+    nvar = _xc_var_length(xctype)
+    total_subgrids = int(oversample_factor ** 3)
+    oversampled_weight = weight / total_subgrids
+    inv_w = 1.0 / weight
+    has_grad = xctype in ('GGA', 'MGGA')
+
+    g_ops = gr_G = vgG_acc = None
+    if has_grad:
+        Gx, Gy, Gz = Gv_bases
+        g_ops = [1j * (Gx[d][:, None, None] + Gy[d][None, :, None] + Gz[d][None, None, :]) for d in range(3)]
+        gr_G = [[g_ops[d] * rhoG_spin_list[s] for d in range(3)] for s in range(n_dm)]
+        vgG_acc = [[cp.zeros(mesh, dtype=np.complex128) for _ in range(3)] for _ in range(n_dm)]
+
+    shifts = cp.arange(oversample_factor)
+    px_all = cp.exp((2j * np.pi / (oversample_factor * mesh[0])) * shifts[:, None] * cp.fft.fftfreq(mesh[0], 1. / mesh[0])[None, :])
+    py_all = cp.exp((2j * np.pi / (oversample_factor * mesh[1])) * shifts[:, None] * cp.fft.fftfreq(mesh[1], 1. / mesh[1])[None, :])
+    pz_all = cp.exp((2j * np.pi / (oversample_factor * mesh[2])) * shifts[:, None] * cp.fft.fftfreq(mesh[2], 1. / mesh[2])[None, :])
+
+    ix_idx, iy_idx, iz_idx = np.meshgrid(
+        np.arange(oversample_factor), np.arange(oversample_factor), np.arange(oversample_factor), indexing='ij'
+    )
+    ix_flat, iy_flat, iz_flat = ix_idx.ravel(), iy_idx.ravel(), iz_idx.ravel()
+
+    vrhoG_acc = [cp.zeros(mesh, dtype=np.complex128) for _ in range(n_dm)]
+    vtauG_acc = [cp.zeros(mesh, dtype=np.complex128) for _ in range(n_dm)] if xctype == 'MGGA' else None
+    xc_energy_sum = 0.0
+    sigma = cp.zeros((3, 3), dtype=np.float64) if with_stress else None
+
+    for b0 in range(0, total_subgrids, batch_size):
+        b1 = min(total_subgrids, b0 + batch_size)
+        cur_B = b1 - b0
+        npts_b = cur_B * ngrids
+        phase = (
+            px_all[ix_flat[b0:b1]][:, :, None, None]
+            * py_all[iy_flat[b0:b1]][:, None, :, None]
+            * pz_all[iz_flat[b0:b1]][:, None, None, :]
+        )
+
+        density = cp.empty((n_dm, nvar, npts_b), dtype=np.float64)
+        for s in range(n_dm):
+            density[s, 0] = (cp.fft.ifftn(rhoG_spin_list[s][None, ...] * phase, axes=(-3, -2, -1)).real * inv_w).ravel()
+            if has_grad:
+                for d in range(3):
+                    density[s, d + 1] = (cp.fft.ifftn(gr_G[s][d][None, ...] * phase, axes=(-3, -2, -1)).real * inv_w).ravel()
+            if xctype == 'MGGA':
+                density[s, 4] = (cp.fft.ifftn(tauG_spin_list[s][None, ...] * phase, axes=(-3, -2, -1)).real * inv_w).ravel()
+
+        rho_sf = density[0, 0].copy() if n_dm == 1 else (density[0, 0] + density[1, 0])
+        exc, vxc = ni.eval_xc_eff(
+            xc_code, density if n_dm == 2 else density[0],
+            deriv=1, xctype=xctype, spin=spin, inplace=not with_stress
+        )[:2]
+        xc_energy_sub = float(vec_dot(rho_sf, exc.ravel()).get()) * oversampled_weight
+        xc_energy_sum += xc_energy_sub
+        vxc *= oversampled_weight
+        del rho_sf, exc
+
+        if with_stress:
+            sigma += xc_energy_sub * cp.eye(3)
+            if has_grad:
+                vxc = vxc.reshape(n_dm, nvar, npts_b)
+                for s in range(n_dm):
+                    sigma -= cp.einsum('xg,yg->xy', density[s, 1:4], vxc[s, 1:4])
+        del density
+
+        vxc = vxc.reshape(n_dm, nvar, cur_B, *mesh)
+        cp.conj(phase, out=phase)
+        for s in range(n_dm):
+            vrhoG_acc[s] += (cp.fft.fftn(vxc[s, 0], axes=(-3, -2, -1)) * phase).sum(axis=0)
+            if has_grad:
+                for d in range(3):
+                    vgG_acc[s][d] += (cp.fft.fftn(vxc[s, d + 1], axes=(-3, -2, -1)) * phase).sum(axis=0)
+            if xctype == 'MGGA':
+                vtauG_acc[s] += (cp.fft.fftn(vxc[s, 4], axes=(-3, -2, -1)) * phase).sum(axis=0)
+        del vxc, phase
+
+    if has_grad:
+        for s in range(n_dm):
+            for d in range(3):
+                vrhoG_acc[s] -= g_ops[d] * vgG_acc[s][d]
+
+    vxc_out = [(vrhoG_acc[s], vtauG_acc[s]) for s in range(n_dm)] if xctype == 'MGGA' else vrhoG_acc
+    return xc_energy_sum, vxc_out, sigma
+
+
 def eval_xc_on_shifted_subgrids(ni, xc_code, xctype, spin, rhoG_spin_list, tauG_spin_list,
                                 Gv_bases, weight, oversample_factor, with_stress=False):
     '''
     Evaluate XC energy, potential (in G-space), and optional stress on
     oversample_factor^3 phase-shifted copies of ni.mesh. Mathematically identical to
-    an oversampled uniform XC grid, using only O(ni.mesh) memory.
+    an oversampled uniform XC grid, using only O(batch_size * ni.mesh) memory.
     '''
     n_dm = len(rhoG_spin_list)
     assert spin in (0,1)
@@ -1593,7 +1834,25 @@ def eval_xc_on_shifted_subgrids(ni, xc_code, xctype, spin, rhoG_spin_list, tauG_
     mesh = rhoG_spin_list[0].shape
     ngrids = int(np.prod(mesh))
     nvar = _xc_var_length(xctype)
-    oversampled_weight = weight / (oversample_factor ** 3)
+    total_subgrids = int(oversample_factor ** 3)
+    oversampled_weight = weight / total_subgrids
+
+    # Route to memory-bounded X-Slab streaming when a single subgrid would approach free GPU memory
+    est_subgrid_bytes = ngrids * (n_dm * nvar * 8 * 4 + (n_dm * 2 + 4) * 16)
+    free_b = cp.cuda.runtime.memGetInfo()[0] + cp.get_default_memory_pool().free_bytes()
+    if getattr(ni, 'force_xc_xslab', False) or (est_subgrid_bytes > 0.55 * free_b):
+        return _eval_xc_on_xslab(
+            ni, xc_code, xctype, spin, rhoG_spin_list, tauG_spin_list,
+            Gv_bases, weight, oversample_factor, with_stress=with_stress
+        )
+
+    batch_pts = int(getattr(ni, 'xc_subgrid_batch_pts', 2_000_000))
+    batch_size = 1 if (oversample_factor == 1 or batch_pts <= 0) else max(1, min(total_subgrids, batch_pts // max(1, ngrids)))
+    if batch_size > 1:
+        return _eval_xc_on_shifted_subgrids_batched(
+            ni, xc_code, xctype, spin, rhoG_spin_list, tauG_spin_list,
+            Gv_bases, weight, oversample_factor, batch_size, with_stress=with_stress
+        )
 
     gx = cp.fft.fftfreq(mesh[0], 1. / mesh[0])
     gy = cp.fft.fftfreq(mesh[1], 1. / mesh[1])
@@ -2180,6 +2439,9 @@ class MultiGridNumInt(multigrid_v1.MultiGridNumIntBase):
     # cell.precision. Disabled by default to match standard uniform-grid behavior.
     adaptive_xc_oversample = False
     max_xc_oversample_factor = 4
+    xc_subgrid_batch_pts = 2_000_000
+    xc_xslab_target_pts = 4_000_000
+    force_xc_xslab = False
 
     def __init__(self, cell):
         self.reset(cell)
